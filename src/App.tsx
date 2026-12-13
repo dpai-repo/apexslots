@@ -1,0 +1,332 @@
+import { useMemo, useState } from 'react';
+import type { Socket } from 'socket.io-client';
+import { TrackDefinition, officialTracks } from '../shared/trackModel.js';
+import { statsForLevels, CarStats } from '../shared/sim.js';
+import { loadSave, persistSave, SaveData } from './store/save.js';
+import { bodyById, BODIES } from './game/bodies.js';
+import { RacerSetup, RaceMode, Weather, RaceResults } from './game/types.js';
+import { audio } from './game/audio.js';
+import Garage from './screens/Garage.js';
+import Editor from './screens/Editor.js';
+import TrackHub from './screens/TrackHub.js';
+import Lobby, { OnlineSession } from './screens/Lobby.js';
+import RaceScreen from './screens/RaceScreen.js';
+
+interface RaceSetup {
+  track: TrackDefinition;
+  mode: RaceMode;
+  laps: number;
+  weather: Weather;
+  pitRule: boolean;
+  racers: RacerSetup[];
+  playerIndex: number;
+  socket: Socket | null;
+  serverCarIds: string[] | null;
+  spectator?: boolean;
+}
+
+type Screen =
+  | { name: 'menu' }
+  | { name: 'garage' }
+  | { name: 'hub' }
+  | { name: 'editor'; track: TrackDefinition | null }
+  | { name: 'lobby' }
+  | { name: 'race'; setup: RaceSetup };
+
+const AI_NAMES = ['Vex Marlowe', 'Marla Koda', 'Dex Armitage', 'Iris Bellamy', 'Nova Reyes', 'Tomas Lindqvist'];
+const AI_COLORS = ['#2e7fe3', '#f2b705', '#37b24d', '#9b59d0', '#20c2b2', '#ff7a1a'];
+const POSITION_REWARDS = [300, 180, 120, 80, 50, 30];
+
+export default function App() {
+  const [save, setSave] = useState<SaveData>(() => loadSave());
+  const [screen, setScreen] = useState<Screen>({ name: 'menu' });
+
+  // menu selections
+  const [menuTrackId, setMenuTrackId] = useState(officialTracks()[0].id);
+  const [menuLaps, setMenuLaps] = useState(3);
+  const [gpWeather, setGpWeather] = useState<Weather>('dry');
+  const [menuRacers, setMenuRacers] = useState(6);
+
+  const allPlayable = useMemo(() => [...officialTracks(), ...save.customTracks], [save.customTracks]);
+
+  const updateSave = (next: SaveData) => {
+    setSave(next);
+    persistSave(next);
+  };
+
+  const playerStats = (s: SaveData): CarStats => {
+    const u = s.upgrades;
+    const base = statsForLevels(u.top, u.acc, u.grip, u.lane);
+    const mods = bodyById(s.selectedBody).mods;
+    return {
+      ...base,
+      topSpeed: base.topSpeed + mods.top,
+      grip: base.grip + mods.grip,
+      acceleration: base.acceleration + mods.acc,
+    };
+  };
+
+  const makeRacers = (count: number, s: SaveData): { racers: RacerSetup[]; playerIndex: number } => {
+    const player: RacerSetup = {
+      name: s.name || 'Rookie', color: s.color, stats: playerStats(s), isAI: false, body: s.selectedBody,
+    };
+    const ai: RacerSetup[] = [];
+    for (let i = 0; i < count - 1; i++) {
+      const lvl = () => Math.floor(Math.random() * 4); // 0–3: near player equipment, upgrades pull ahead
+      ai.push({
+        name: AI_NAMES[i % AI_NAMES.length], color: AI_COLORS[i % AI_COLORS.length],
+        stats: statsForLevels(lvl(), lvl(), lvl(), lvl()), isAI: true,
+        body: BODIES[Math.floor(Math.random() * BODIES.length)].id,
+      });
+    }
+    const playerIndex = Math.floor(Math.random() * count);
+    const racers = [...ai];
+    racers.splice(playerIndex, 0, player);
+    return { racers, playerIndex };
+  };
+
+  const recordTrackPlay = (track: TrackDefinition, apply: (s: SaveData) => SaveData) => {
+    if (track.id.startsWith('custom-') || track.id.startsWith('community-')) {
+      const plays = { ...save.communityPlays, [track.id]: (save.communityPlays[track.id] ?? 0) + 1 };
+      let next = { ...save, communityPlays: plays };
+      if (track.author !== save.name) next = { ...next, credits: next.credits + 5 };
+      updateSave(apply(next));
+    } else if (apply) {
+      updateSave(apply(save));
+    }
+  };
+
+  const startLocalRace = (track: TrackDefinition, mode: RaceMode, laps: number, weather: Weather, pitRule: boolean, racerCount: number) => {
+    audio.ensure();
+    recordTrackPlay(track, (s) => s);
+    const { racers, playerIndex } = mode === 'timetrial'
+      ? { racers: [{ name: save.name || 'Rookie', color: save.color, stats: playerStats(save), isAI: false, body: save.selectedBody }], playerIndex: 0 }
+      : makeRacers(Math.max(2, Math.min(6, racerCount)), save);
+    setScreen({
+      name: 'race',
+      setup: { track, mode, laps, weather, pitRule, racers, playerIndex, socket: null, serverCarIds: null },
+    });
+  };
+
+  const handleRaceEnd = (results: RaceResults): number => {
+    if (results.spectator) return 0;
+    const base = POSITION_REWARDS[Math.min(5, results.playerPosition - 1)] ?? 30;
+    let reward = base;
+    if (results.playerBestLap) reward += 40;
+    const trackId = screen.name === 'race' ? screen.setup.track.id : '';
+    const prevBest = trackId ? save.bestLaps[trackId]?.lapTime : undefined;
+    if (results.playerBestLap && prevBest && results.playerBestLap < prevBest) reward += 100;
+    reward = Math.max(10, reward);
+    const next: SaveData = {
+      ...save,
+      credits: save.credits + reward,
+      races: save.races + 1,
+      wins: save.wins + (results.playerPosition === 1 && results.rows.length > 1 ? 1 : 0),
+    };
+    updateSave(next);
+    return reward;
+  };
+
+  const handleGhostLap = (g: { trackId: string; lapTime: number; samples: Array<{ t: number; s: number; lateral: number }> }) => {
+    const prev = save.bestLaps[g.trackId];
+    if (!prev || g.lapTime < prev.lapTime) {
+      updateSave({ ...save, bestLaps: { ...save.bestLaps, [g.trackId]: g } });
+    }
+  };
+
+  const exitRace = (socket: Socket | null, wasOnline: boolean) => {
+    if (socket) socket.disconnect();
+    setScreen(wasOnline ? { name: 'lobby' } : { name: 'menu' });
+  };
+
+  const toggleMute = () => {
+    const next = { ...save, muted: !save.muted };
+    audio.setMuted(next.muted);
+    updateSave(next);
+  };
+
+  const publishTrack = (track: TrackDefinition) => {
+    const exists = save.customTracks.some((t) => t.id === track.id);
+    const customTracks = exists
+      ? save.customTracks.map((t) => (t.id === track.id ? track : t))
+      : [track, ...save.customTracks];
+    updateSave({ ...save, customTracks });
+  };
+
+  const startOnline = (session: OnlineSession) => {
+    setScreen({
+      name: 'race',
+      setup: {
+        track: session.track, mode: 'online', laps: session.laps, weather: session.weather,
+        pitRule: session.weather !== 'dry',
+        racers: session.racers, playerIndex: session.playerIndex,
+        socket: session.socket, serverCarIds: session.serverCarIds, spectator: session.spectator,
+      },
+    });
+  };
+
+  // ── Screens ──
+  if (screen.name === 'race') {
+    const s = screen.setup;
+    return (
+      <RaceScreen
+        track={s.track}
+        mode={s.mode}
+        laps={s.laps}
+        weather={s.weather}
+        pitRule={s.pitRule}
+        racers={s.racers}
+        playerIndex={s.playerIndex}
+        ghost={save.bestLaps[s.track.id] ?? null}
+        socket={s.socket}
+        serverCarIds={s.serverCarIds}
+        spectator={s.spectator}
+        muted={save.muted}
+        onToggleMute={toggleMute}
+        onExit={() => exitRace(s.socket, s.mode === 'online')}
+        onRaceEnd={handleRaceEnd}
+        onGhostLap={handleGhostLap}
+        onEditTrack={() => setScreen({ name: 'editor', track: s.track })}
+      />
+    );
+  }
+
+  if (screen.name === 'garage') {
+    return <div className="app-bg"><Garage save={save} onChange={updateSave} onExit={() => setScreen({ name: 'menu' })} /></div>;
+  }
+  if (screen.name === 'editor') {
+    return (
+      <div className="app-bg">
+        <Editor
+          initial={screen.track}
+          playerName={save.name}
+          onExit={() => setScreen({ name: 'hub' })}
+          onPlay={(track) => startLocalRace(track, 'custom', 3, 'dry', false, 4)}
+          onPublish={publishTrack}
+        />
+      </div>
+    );
+  }
+  if (screen.name === 'hub') {
+    return (
+      <div className="app-bg">
+        <TrackHub
+          save={save}
+          onExit={() => setScreen({ name: 'menu' })}
+          onPlay={(track) => startLocalRace(track, 'custom', 3, 'dry', false, 6)}
+          onEdit={(track) => setScreen({ name: 'editor', track })}
+        />
+      </div>
+    );
+  }
+  if (screen.name === 'lobby') {
+    return (
+      <div className="app-bg">
+        <Lobby
+          save={save}
+          onExit={() => setScreen({ name: 'menu' })}
+          onStartOnline={startOnline}
+          onStartOffline={(track, laps, weather) => startLocalRace(track, 'quick', laps, weather, weather !== 'dry', 6)}
+        />
+      </div>
+    );
+  }
+
+  // ── Main menu ──
+  const menuTrack = allPlayable.find((t) => t.id === menuTrackId) ?? allPlayable[0];
+  return (
+    <div className="app-bg">
+      <div className="screen menu-screen">
+        <header className="menu-hero">
+          <div className="menu-hero-text">
+            <div className="logo-badge">🏎️ APEX SLOTS</div>
+            <h1>Web Edition</h1>
+            <p>Physics-driven slot car racing on a wooden table in a warm room. Pin the throttle, mind the grip, and don't deslot in the hairpin.</p>
+            <div className="menu-pills">
+              <span>🎚️ Analog throttle</span><span>⇄ Lane changers</span><span>💥 Deslot physics</span><span>🛠️ Track editor</span><span>🌐 6-player online</span>
+            </div>
+          </div>
+          <div className="credits-chip big">◆ {save.credits}<small>credits · {save.races} races · {save.wins} wins</small></div>
+        </header>
+
+        <div className="menu-track-row panel">
+          <label className="field-label grow">Circuit{menuTrack.difficulty ? ` · ${menuTrack.difficulty}` : ''}{menuTrack.blurb ? ` — ${menuTrack.blurb}` : ''}
+            <select value={menuTrackId} onChange={(e) => setMenuTrackId(e.target.value)}>
+              {allPlayable.map((t) => <option key={t.id} value={t.id}>{t.name}{t.difficulty ? ` · ${t.difficulty}` : ''} — {t.author}</option>)}
+            </select>
+          </label>
+          <label className="field-label">Laps
+            <select value={menuLaps} onChange={(e) => setMenuLaps(Number(e.target.value))}>
+              {[2, 3, 4, 5].map((n) => <option key={n} value={n}>{n}</option>)}
+            </select>
+          </label>
+          <label className="field-label">Racers
+            <select value={menuRacers} onChange={(e) => setMenuRacers(Number(e.target.value))}>
+              {[2, 3, 4, 5, 6].map((n) => <option key={n} value={n}>{n}</option>)}
+            </select>
+          </label>
+        </div>
+
+        <div className="menu-grid">
+          <section className="panel mode-card mode-quick">
+            <h2>🏁 Quick Race</h2>
+            <p>3–5 lap sprint against AI on official or your own circuits. Earn credits for every finish.</p>
+            <button className="btn btn-primary btn-block" onClick={() => startLocalRace(menuTrack, 'quick', menuLaps, 'dry', false, menuRacers)}>Start quick race</button>
+          </section>
+
+          <section className="panel mode-card mode-gp">
+            <h2>🏆 Grand Prix</h2>
+            <p>Longer race, dynamic weather grip and the pit rule: cross the blue pit zone slowly every lap or take +5s.</p>
+            <label className="field-label">Weather
+              <select value={gpWeather} onChange={(e) => setGpWeather(e.target.value as Weather)}>
+                <option value="dry">Dry</option><option value="wet">Wet</option><option value="storm">Storm</option>
+              </select>
+            </label>
+            <button className="btn btn-primary btn-block" onClick={() => startLocalRace(menuTrack, 'gp', 5, gpWeather, true, 6)}>Start Grand Prix</button>
+          </section>
+
+          <section className="panel mode-card mode-tt">
+            <h2>⏱️ Time Trial</h2>
+            <p>Solo against the clock. Your best lap becomes a translucent ghost you chase next time out.</p>
+            <button className="btn btn-primary btn-block" onClick={() => startLocalRace(menuTrack, 'timetrial', 99, 'dry', false, 1)}>Start time trial</button>
+            <p className="fine-print">{save.bestLaps[menuTrackId] ? `Record on this track: chase it!` : 'No ghost recorded on this track yet.'}</p>
+          </section>
+
+          <section className="panel mode-card mode-online">
+            <h2>🌐 Multiplayer</h2>
+            <p>Private rooms with 6-digit codes, up to 6 drivers, authoritative server physics. Or practice vs AI offline.</p>
+            <button className="btn btn-primary btn-block" onClick={() => setScreen({ name: 'lobby' })}>Go to lobby</button>
+          </section>
+
+          <section className="panel mode-card mode-editor">
+            <h2>🛠️ Track Editor & Hub</h2>
+            <p>Real catalog pieces — straights, Radius 1–4 curves, hairpins, banked bends, lane changers, ramps — validated before publishing, shareable by link or JSON.</p>
+            <div className="row-gap">
+              <button className="btn btn-primary grow" onClick={() => setScreen({ name: 'hub' })}>Track Hub</button>
+              <button className="btn grow" onClick={() => setScreen({ name: 'editor', track: null })}>New track</button>
+            </div>
+          </section>
+
+          <section className="panel mode-card mode-garage">
+            <h2>📚 The Garage Rack</h2>
+            <p>Display your collection on the shelf, tune top speed / acceleration / grip / lane-change, buy new bodies.</p>
+            <button className="btn btn-primary btn-block" onClick={() => setScreen({ name: 'garage' })}>Open garage</button>
+          </section>
+        </div>
+
+        <div className="panel controls-panel">
+          <h3>Controls</h3>
+          <div className="controls-grid">
+            <span><b>W / ↑</b> hold throttle (analog trigger)</span>
+            <span><b>S / ↓</b> brake</span>
+            <span><b>Space / A / D</b> change lane (only on yellow chevron zones)</span>
+            <span><b>R</b> reset after deslot (+3s)</span>
+            <span><b>C</b> camera · <b>Esc</b> pause · <b>M</b> mute</span>
+            <span>📱 Touch GAS / BRAKE / LANE buttons on mobile</span>
+          </div>
+          <p className="fine-print">Online play needs the game server: run <code>npm run server</code> alongside <code>npm run dev</code>. Without it, the lobby offers offline AI racing.</p>
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,231 @@
+// ── Spline-based slot-car physics foundation (spec §2.1, §5.1) ────────────
+// The centreline is a closed Catmull-Rom spline through the editor pieces'
+// sample points, resampled uniformly by arc length. Cars live on this spline:
+// their state is (distance along spline, lane offset, speed) — no rigid-body
+// physics, exactly as the spec prescribes. Curvature κ(s) drives deslotting.
+
+import {
+  TrackDefinition, walkSequence, rotateToStartingStraight, validateTrack, ValidationResult, MIN_LAP_LENGTH,
+} from './trackModel.js';
+
+export interface Sample {
+  x: number; y: number; z: number;
+  tx: number; ty: number; tz: number; // unit tangent
+  px: number; py: number; pz: number; // unit perpendicular (left of travel)
+  curvature: number;                    // 1/world-unit, smoothed, >= 0
+  laneField: boolean;                   // inside a lane-changer piece
+  pit: boolean;
+  banked: boolean;                      // inside a banked curve (extra grip)
+}
+
+export interface Interval { start: number; end: number; }
+
+export class TrackSpline {
+  readonly samples: Sample[] = [];
+  readonly spacing: number;
+  readonly length: number;
+  readonly laneZones: Interval[] = [];
+  readonly pitZones: Interval[] = [];
+  readonly bankedZones: Interval[] = [];
+  readonly def: TrackDefinition;
+
+  constructor(def: TrackDefinition, step = 0.75) {
+    this.def = def;
+    // The start/finish line sits at the Starting Straight when one is placed.
+    const cps = walkSequence(rotateToStartingStraight(def)).points;
+    if (cps.length < 8) throw new Error('Cannot build spline: not enough pieces.');
+
+    // Closed Catmull-Rom through control points, sampled finely, then
+    // resampled uniformly so 's' advances at constant world speed.
+    const fine: Array<{ x: number; y: number; z: number; lane: boolean; pit: boolean; banked: boolean }> = [];
+    const n = cps.length;
+    const sub = 6;
+    for (let i = 0; i < n; i++) {
+      const p0 = cps[(i - 1 + n) % n], p1 = cps[i], p2 = cps[(i + 1) % n], p3 = cps[(i + 2) % n];
+      for (let j = 0; j < sub; j++) {
+        const t = j / sub, t2 = t * t, t3 = t2 * t;
+        const cr = (a: number, b: number, c: number, d: number) =>
+          0.5 * ((2 * b) + (-a + c) * t + (2 * a - 5 * b + 4 * c - d) * t2 + (-a + 3 * b - 3 * c + d) * t3);
+        fine.push({
+          x: cr(p0.x, p1.x, p2.x, p3.x),
+          y: cr(p0.y, p1.y, p2.y, p3.y),
+          z: cr(p0.z, p1.z, p2.z, p3.z),
+          lane: p1.lane, pit: p1.pit, banked: p1.banked,
+        });
+      }
+    }
+    // Arc-length table
+    const cum: number[] = [0];
+    let total = 0;
+    for (let i = 1; i <= fine.length; i++) {
+      const a = fine[i - 1], b = fine[i % fine.length];
+      total += Math.hypot(b.x - a.x, b.y - a.y, b.z - a.z);
+      cum.push(total);
+    }
+    this.length = total;
+    this.spacing = step;
+    const count = Math.max(16, Math.round(total / step));
+
+    const raw: Array<{ x: number; y: number; z: number; lane: boolean; pit: boolean; banked: boolean }> = [];
+    let seg = 0;
+    for (let i = 0; i < count; i++) {
+      const d = (i / count) * total;
+      while (seg < cum.length - 2 && cum[seg + 1] < d) seg++;
+      const a = fine[seg % fine.length], b = fine[(seg + 1) % fine.length];
+      const segLen = Math.max(1e-6, cum[seg + 1] - cum[seg]);
+      const t = (d - cum[seg]) / segLen;
+      raw.push({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, z: a.z + (b.z - a.z) * t, lane: a.lane, pit: a.pit, banked: a.banked });
+    }
+
+    // Tangents, perpendiculars, curvature (finite differences + smoothing)
+    const m = raw.length;
+    const tangents: Array<[number, number, number]> = [];
+    for (let i = 0; i < m; i++) {
+      const prev = raw[(i - 2 + m) % m], next = raw[(i + 2) % m];
+      let tx = next.x - prev.x, ty = next.y - prev.y, tz = next.z - prev.z;
+      const l = Math.hypot(tx, ty, tz) || 1;
+      tangents.push([tx / l, ty / l, tz / l]);
+    }
+    const curvRaw: number[] = new Array(m).fill(0);
+    for (let i = 0; i < m; i++) {
+      // Lateral curvature from plan-view tangents only — bridge ramps and
+      // hills change pitch, not lateral demand, so they must not deslot cars.
+      const hp = (t: [number, number, number]): [number, number] => {
+        const l = Math.hypot(t[0], t[2]) || 1;
+        return [t[0] / l, t[2] / l];
+      };
+      const tPrev = hp(tangents[(i - 3 + m) % m]), tNext = hp(tangents[(i + 3) % m]);
+      const ds = 6 * step;
+      curvRaw[i] = Math.hypot(tNext[0] - tPrev[0], tNext[1] - tPrev[1]) / ds;
+    }
+    // Moving-average smoothing (two passes) — slot track joints are smooth.
+    const smooth = (arr: number[], w: number) => {
+      const out = new Array(arr.length);
+      for (let i = 0; i < arr.length; i++) {
+        let s = 0, c = 0;
+        for (let k = -w; k <= w; k++) { s += arr[(i + k + arr.length) % arr.length]; c++; }
+        out[i] = s / c;
+      }
+      return out;
+    };
+    const curvature = smooth(smooth(curvRaw, 4), 4);
+
+    for (let i = 0; i < m; i++) {
+      const [tx, ty, tz] = tangents[i];
+      // left perpendicular = up × tangent  (horizontal plane dominant)
+      let px = -tz, py = 0, pz = tx;
+      const pl = Math.hypot(px, pz) || 1;
+      px /= pl; pz /= pl; py = 0;
+      this.samples.push({
+        x: raw[i].x, y: raw[i].y, z: raw[i].z,
+        tx, ty, tz, px, py, pz,
+        curvature: curvature[i], laneField: raw[i].lane, pit: raw[i].pit, banked: raw[i].banked,
+      });
+    }
+    this.laneZones = this.zonesOf('laneField');
+    this.pitZones = this.zonesOf('pit');
+    this.bankedZones = this.zonesOf('banked');
+  }
+
+  private zonesOf(field: 'laneField' | 'pit' | 'banked'): Interval[] {
+    const zones: Interval[] = [];
+    const m = this.samples.length;
+    let runStart = -1;
+    for (let i = 0; i <= m; i++) {
+      const on = i < m && this.samples[i][field];
+      if (on && runStart < 0) runStart = i;
+      if (!on && runStart >= 0) {
+        const endIdx = i % m;
+        zones.push({ start: runStart * this.spacing, end: endIdx * this.spacing });
+        runStart = -1;
+      }
+    }
+    // A zone wrapping past index 0 is represented as start>end; callers use inZone().
+    return zones;
+  }
+
+  inLaneZone(s: number): boolean { return this.inAny(s, this.laneZones); }
+  inPitZone(s: number): boolean { return this.inAny(s, this.pitZones); }
+  inBankedZone(s: number): boolean { return this.inAny(s, this.bankedZones); }
+
+  inAny(s: number, zones: Interval[]): boolean {
+    const L = this.length;
+    const x = ((s % L) + L) % L;
+    for (const z of zones) {
+      if (z.start <= z.end) { if (x >= z.start && x <= z.end) return true; }
+      else if (x >= z.start || x <= z.end) return true;
+    }
+    return false;
+  }
+
+  sampleAt(s: number): Sample {
+    const L = this.length;
+    const x = ((s % L) + L) % L;
+    const f = x / this.spacing;
+    const i0 = Math.floor(f) % this.samples.length;
+    const i1 = (i0 + 1) % this.samples.length;
+    const t = f - Math.floor(f);
+    const a = this.samples[i0], b = this.samples[i1];
+    const lerp = (u: number, v: number) => u + (v - u) * t;
+    // curvature: take max of the pair so joints never hide a tight bend
+    return {
+      x: lerp(a.x, b.x), y: lerp(a.y, b.y), z: lerp(a.z, b.z),
+      tx: lerp(a.tx, b.tx), ty: lerp(a.ty, b.ty), tz: lerp(a.tz, b.tz),
+      px: lerp(a.px, b.px), py: lerp(a.py, b.py), pz: lerp(a.pz, b.pz),
+      curvature: Math.max(a.curvature, b.curvature),
+      laneField: a.laneField, pit: a.pit, banked: a.banked || b.banked,
+    };
+  }
+
+  curvatureAt(s: number): number { return this.sampleAt(s).curvature; }
+
+  /** World position for a car at distance s with lateral lane offset. */
+  positionAt(s: number, lateral: number): { x: number; y: number; z: number; heading: number } {
+    const smp = this.sampleAt(s);
+    return {
+      x: smp.x + smp.px * lateral,
+      y: smp.y,
+      z: smp.z + smp.pz * lateral,
+      heading: Math.atan2(smp.tx, smp.tz),
+    };
+  }
+
+  maxCurvature(): number {
+    let m = 0;
+    for (const s of this.samples) m = Math.max(m, s.curvature);
+    return m;
+  }
+}
+
+// Spec §4.2 step 4: physics check — can a ghost car get around at all?
+// A curve is "impossible" only if even at 35% of top speed the required
+// grip exceeds the best achievable car grip.
+export function physicsCheck(spline: TrackSpline, stockGrip: number): { ok: boolean; tightestRadius: number; minCornerSpeed: number } {
+  const kappaMax = spline.maxCurvature();
+  const radius = kappaMax > 1e-6 ? 1 / kappaMax : Infinity;
+  const minCornerSpeed = kappaMax > 1e-6 ? Math.sqrt(stockGrip / kappaMax) : Infinity;
+  return { ok: minCornerSpeed >= 6, tightestRadius: radius, minCornerSpeed };
+}
+
+export function fullValidation(def: TrackDefinition, stockGrip = 26): ValidationResult & { tightestRadius: number; minCornerSpeed: number } {
+  const base = validateTrack(def);
+  if (!base.ok && base.lapLength === 0) return { ...base, tightestRadius: 0, minCornerSpeed: 0 };
+  try {
+    const spline = new TrackSpline(def);
+    const phys = physicsCheck(spline, stockGrip);
+    const issues = [...base.issues];
+    const warnings = [...base.warnings];
+    if (!phys.ok) issues.push(`Physics check failed: the tightest curve (radius ${phys.tightestRadius.toFixed(1)}) is impossibly tight even at low speed.`);
+    else if (phys.minCornerSpeed < 11) warnings.push(`Very tight hairpin (radius ${phys.tightestRadius.toFixed(1)}) — only a high-grip car will hold it above walking pace.`);
+    const tooShort = base.lapLength < MIN_LAP_LENGTH;
+    return {
+      ...base, ok: issues.length === 0, issues, warnings,
+      tightestRadius: tooShort ? 0 : phys.tightestRadius,
+      minCornerSpeed: tooShort ? 0 : phys.minCornerSpeed,
+    };
+  } catch (e) {
+    return { ...base, ok: false, issues: [...base.issues, String(e)], tightestRadius: 0, minCornerSpeed: 0 };
+  }
+}
+
+export const LANE_OFFSET = 1.9; // world units from centreline to each lane groove

@@ -1,0 +1,1050 @@
+// ── Track model v2: catalog piece sequence ────────────────────────────────
+// Tracks are built the way real plastic slot-track sets are built: a chain
+// of catalog pieces snapped end-to-end. Straights come in full / half /
+// quarter lengths; bends are specified by radius (1 = tightest … 4 = widest)
+// and angle (22.5° / 45° / 90°). Specials model the classic set pieces:
+// hairpins, banked curves, side-swipe straights, lane-change straights and
+// curves, pit-lane straights, and elevation ramps. All names here are plain
+// functional descriptors — no brand or part-number references.
+
+export type Radius = 1 | 2 | 3 | 4;
+export type TurnDir = 'L' | 'R';
+
+export interface SeqPiece {
+  id: string;
+  kind: string;      // catalog key (see CATALOG)
+  dir: TurnDir;      // bend direction for curve pieces
+}
+
+export interface TrackDefinition {
+  id: string;
+  name: string;
+  author: string;
+  version: 2;
+  pieces: SeqPiece[]; // ordered head-to-tail; the loop must close
+  createdAt: number;
+  difficulty?: 'Beginner' | 'Easy' | 'Medium' | 'Technical' | 'Expert';
+  blurb?: string;
+}
+
+export const STRAIGHT_LEN = 16;              // "standard straight" world units
+// Radii sit on the 0.5 straight-length grid (corner displacements 13/27/41/55),
+// so hand-built orthogonal loops can close *exactly* instead of accumulating
+// 0.2-per-corner residuals.
+export const RADII: Record<Radius, number> = { 1: 6.27, 2: 13.44, 3: 20.53, 4: 27.5 }; // centreline radii, guide-exact (13.7 / 29.4 / 44.9 cm at 35cm=16u)
+export const LEVEL_HEIGHT = 4.2;
+const DEG = Math.PI / 180;
+
+export type PieceGroup = 'Straights' | 'Curves' | 'Specials';
+
+export interface CatalogEntry {
+  key: string;
+  label: string;        // plain descriptor, e.g. "Standard Curve" (no brand names)
+  descriptor: string;   // e.g. "Radius 2 · 45°"
+  ref?: string;         // catalog part number shown in tooltips, e.g. "C151"
+  group: PieceGroup;
+  kind: 'straight' | 'curve';
+  length?: number;      // straights (also lane/pit/ramp/side-swipe)
+  radius?: Radius;      // curves
+  radiusUnits?: number; // exact centreline radius override (e.g. banked piece)
+  angle?: number;       // curves, degrees
+  zone?: 'lane' | 'pit' | 'banked' | 'bridge' | null;
+  elevation?: -1 | 0 | 1;
+  sway?: boolean;       // S-bend chicane wiggle
+  swayAmp?: number;     // lateral amplitude of the wiggle (world units)
+  bulge?: boolean;      // skid chicane: single lateral hump instead of an S
+}
+
+// The editor palette mirrors the reference guide's page-3 piece list exactly
+// (generic descriptors; 3-digit catalog numbers shown in tooltips only).
+export const CATALOG: CatalogEntry[] = [
+  // Straights — full / half / quarter / short, plus the starting straight
+  { key: 'straight', label: 'Straight', descriptor: 'Full-length straight · 35 cm', ref: 'C160', group: 'Straights', kind: 'straight', length: STRAIGHT_LEN },
+  { key: 'starting-straight', label: 'Starting Straight', descriptor: 'Start/finish straight — sets the start line', ref: 'C168', group: 'Straights', kind: 'straight', length: STRAIGHT_LEN },
+  { key: 'straight-half', label: 'Half Straight', descriptor: 'Half-length straight · 17.5 cm', ref: 'C159', group: 'Straights', kind: 'straight', length: STRAIGHT_LEN / 2 },
+  { key: 'straight-quarter', label: 'Quarter Straight', descriptor: 'Fine adjustment · 8.7 cm', ref: 'C158', group: 'Straights', kind: 'straight', length: STRAIGHT_LEN / 4 },
+  { key: 'straight-short', label: 'Short Straight', descriptor: 'Shortest straight · 7.8 cm', ref: 'C157', group: 'Straights', kind: 'straight', length: 3.5 },
+
+  // Curves — inner / standard / outer radii and their half pieces, double inner, banked
+  { key: 'curve-r1-45', label: 'Inner Curve', descriptor: 'Radius 1 · 45° — tightest bend', ref: 'C152', group: 'Curves', kind: 'curve', radius: 1, angle: 45 },
+  { key: 'curve-r2-45', label: 'Standard Curve', descriptor: 'Radius 2 · 45°', ref: 'C151', group: 'Curves', kind: 'curve', radius: 2, angle: 45 },
+  { key: 'curve-r2-22', label: 'Half Standard Curve', descriptor: 'Radius 2 · 22.5°', ref: 'C154', group: 'Curves', kind: 'curve', radius: 2, angle: 22.5 },
+  { key: 'curve-r3-22', label: 'Outer Curve', descriptor: 'Radius 3 · 22.5° — gentle sweeper', ref: 'C153', group: 'Curves', kind: 'curve', radius: 3, angle: 22.5 },
+  { key: 'double-inner', label: 'Double Inner Curve', descriptor: 'Radius 1 · 90° — double-width inner bend', ref: 'C156', group: 'Curves', kind: 'curve', radius: 1, angle: 90 },
+  { key: 'banked', label: 'Banked Curve', descriptor: '60° · 10° banking — extra grip', ref: 'C187', group: 'Curves', kind: 'curve', radius: 2, radiusUnits: 12.8, angle: 60, zone: 'banked' },
+
+  // Specials — the changeover track. (Chicanes are built from standard
+  // curve/straight assemblies, as in the guide's plans — no dedicated pieces.)
+  { key: 'changeover', label: 'Changeover Track', descriptor: 'Lane-change crossover straight · 35 cm', ref: 'C182', group: 'Specials', kind: 'straight', length: STRAIGHT_LEN, zone: 'lane' },
+];
+
+/** Pre-guide pieces kept so older saved/uploaded tracks still load and race identically. */
+export const LEGACY_CATALOG: CatalogEntry[] = [
+  { key: 'pit-straight', label: 'Pit Lane Straight', descriptor: 'Half-length pit piece — slow zone', group: 'Specials', kind: 'straight', length: STRAIGHT_LEN / 2, zone: 'pit' },
+  { key: 'curve-r4-22', label: 'Widest Curve', descriptor: 'Radius 4 · 22.5°', group: 'Curves', kind: 'curve', radius: 4, angle: 22.5 },
+  { key: 'curve-r1-22', label: 'Inner Curve · 22½°', descriptor: 'Radius 1 · 22.5°', group: 'Curves', kind: 'curve', radius: 1, angle: 22.5 },
+  { key: 'curve-r2-90', label: 'Standard Curve · 90°', descriptor: 'Radius 2 · 90°', group: 'Curves', kind: 'curve', radius: 2, angle: 90 },
+  { key: 'hairpin', label: 'Hairpin Curve', descriptor: 'Radius 1 · 90°', group: 'Curves', kind: 'curve', radius: 1, angle: 90 },
+  { key: 'banked-r2', label: 'Banked Curve · 45°', descriptor: 'Radius 2 · 45° · 10° banking', group: 'Curves', kind: 'curve', radius: 2, angle: 45, zone: 'banked' },
+  { key: 'banked-r3', label: 'Banked Curve · Outer', descriptor: 'Radius 3 · 45° · 10° banking', group: 'Curves', kind: 'curve', radius: 3, angle: 45, zone: 'banked' },
+  { key: 'lane-straight', label: 'Lane-Change Straight', descriptor: 'Overtaking crossover (long)', ref: 'C182', group: 'Specials', kind: 'straight', length: STRAIGHT_LEN * 1.5, zone: 'lane' },
+  { key: 'side-swipe', label: 'Straight Chicane', descriptor: 'S-bend chicane piece', group: 'Specials', kind: 'straight', length: STRAIGHT_LEN, sway: true, swayAmp: 1.35 },
+  { key: 'chicane-short', label: 'Short Chicane', descriptor: 'Compact S-bend chicane piece', group: 'Specials', kind: 'straight', length: 10, sway: true, swayAmp: 0.75 },
+  { key: 'skid-chicane', label: 'Skid Chicane', descriptor: 'Offset kink chicane piece', group: 'Specials', kind: 'straight', length: STRAIGHT_LEN, bulge: true, swayAmp: 2.0 },
+  { key: 'chicane-curved', label: 'Curved Chicane', descriptor: 'Radius 2 · 45° bend with a wiggle', group: 'Specials', kind: 'curve', radius: 2, angle: 45, swayAmp: 1.1 },
+  { key: 'lane-curve', label: 'Lane-Change Curve', descriptor: 'Radius 2 · 90° bend with crossover', group: 'Specials', kind: 'curve', radius: 2, angle: 90, zone: 'lane' },
+  { key: 'crossover', label: 'Elevated Crossover', descriptor: 'Bridge deck straight', group: 'Specials', kind: 'straight', length: 12, zone: 'bridge' },
+  { key: 'ramp-up', label: 'Ramp Straight · Up', descriptor: 'Climb one elevation level', group: 'Specials', kind: 'straight', length: STRAIGHT_LEN, elevation: 1 },
+  { key: 'ramp-down', label: 'Ramp Straight · Down', descriptor: 'Descend one elevation level', group: 'Specials', kind: 'straight', length: STRAIGHT_LEN, elevation: -1 },
+];
+
+export const catalogByKey = (key: string): CatalogEntry =>
+  CATALOG.find((c) => c.key === key) ?? LEGACY_CATALOG.find((c) => c.key === key) ?? CATALOG[0];
+export const isKnownKind = (key: string): boolean =>
+  CATALOG.some((c) => c.key === key) || LEGACY_CATALOG.some((c) => c.key === key);
+export const isCurve = (p: SeqPiece) => catalogByKey(p.kind).kind === 'curve';
+
+// ── Sequence walk: head-to-tail geometry ──────────────────────────────────
+// Start at origin heading east (+x, screen coords with y growing southward).
+// Right turns rotate the heading clockwise on screen.
+
+export interface ControlPoint {
+  x: number; y: number; z: number; // world coords (y up) — z is the plan-view "south"
+  lane: boolean;
+  pit: boolean;
+  banked: boolean;
+  pieceId: string;
+}
+
+const rotCW = (x: number, y: number, aRad: number) => {
+  const c = Math.cos(aRad), s = Math.sin(aRad);
+  return [x * c - y * s, x * s + y * c] as const;
+};
+
+export interface PieceSpan {
+  piece: SeqPiece;
+  startIndex: number; // index into points[]
+  endIndex: number;   // inclusive index of last point of this piece
+  startS: number;     // approx distance along centreline at piece start
+}
+
+export interface SequenceWalk {
+  points: ControlPoint[];
+  spans: PieceSpan[];
+  endX: number; endY: number;         // plan-view end position (should be 0,0)
+  endHeadingDeg: number;               // should be ≡ 0 (mod 360)
+  closureError: number;                // distance from start point
+  headingErrorDeg: number;             // smallest angle back to start heading
+  totalLength: number;
+  minLevel: number;
+  maxLevel: number;
+  startLevel: number;                  // 0 by construction
+  jointBlendFrom: number;              // first point index shifted by joint smoothing (-1 = none applied)
+}
+
+export function walkSequence(def: TrackDefinition): SequenceWalk {
+  const points: ControlPoint[] = [];
+  const spans: PieceSpan[] = [];
+  let px = 0, py = 0;       // plan position
+  let heading = 0;          // radians, screen-clockwise positive
+  let level = 0;
+  let minLevel = 0, maxLevel = 0;
+  let dist = 0;
+
+  const push = (x: number, y: number, lv: number, entry: CatalogEntry, id: string) => {
+    points.push({
+      x, z: y, y: lv * LEVEL_HEIGHT,
+      lane: entry.zone === 'lane', pit: entry.zone === 'pit', banked: entry.zone === 'banked',
+      pieceId: id,
+    });
+  };
+
+  def.pieces.forEach((piece, pi) => {
+    const entry = catalogByKey(piece.kind);
+    const startIndex = points.length === 0 ? 0 : points.length - 1;
+    const startS = dist;
+
+    if (entry.kind === 'straight') {
+      const len = entry.length ?? STRAIGHT_LEN;
+      const steps = Math.max(2, Math.round(len / 2));
+      const elev = entry.elevation ?? 0;
+      const lateralSign = piece.dir === 'L' ? -1 : 1;
+      for (let i = points.length === 0 ? 0 : 1; i <= steps; i++) {
+        const t = i / steps;
+        let lx = px + Math.cos(heading) * len * t;
+        let ly = py + Math.sin(heading) * len * t;
+        if (entry.bulge) {
+          // Skid chicane: single lateral hump with smooth joints.
+          const sway = Math.pow(Math.sin(t * Math.PI), 2) * (entry.swayAmp ?? 2.0) * lateralSign;
+          lx += -Math.sin(heading) * sway;
+          ly += Math.cos(heading) * sway;
+        } else if (entry.sway) {
+          // Chicane: lateral S with a smooth envelope (zero tangent wiggle at
+          // both joints, so the editor polyline and the spline agree).
+          const sway = Math.sin(t * Math.PI * 2) * Math.sin(t * Math.PI) * (entry.swayAmp ?? 1.35) * 1.45 * lateralSign;
+          lx += -Math.sin(heading) * sway;
+          ly += Math.cos(heading) * sway;
+        }
+        push(lx, ly, level + elev * t, entry, piece.id);
+      }
+      px += Math.cos(heading) * len;
+      py += Math.sin(heading) * len;
+      level += elev;
+      minLevel = Math.min(minLevel, level);
+      maxLevel = Math.max(maxLevel, level);
+      dist += len;
+    } else {
+      const R = entry.radiusUnits ?? RADII[entry.radius ?? 2];
+      const ang = (entry.angle ?? 45) * DEG;
+      const sgn = piece.dir === 'R' ? 1 : -1;
+      const h = [Math.cos(heading), Math.sin(heading)] as const;
+      const rightPerp = [-h[1] * sgn, h[0] * sgn] as const; // toward turn centre when sgn applied below
+      const cx = px + rightPerp[0] * R;
+      const cy = py + rightPerp[1] * R;
+      const steps = Math.max(3, Math.round((entry.angle ?? 45) / 5));
+      let rvx = px - cx, rvy = py - cy;
+      for (let i = points.length === 0 ? 0 : 1; i <= steps; i++) {
+        const [rx, ry] = rotCW(rvx, rvy, sgn * ang * (i / steps));
+        // Curved chicane: radial wiggle with a smooth envelope, vanishing at both ends.
+        const t = i / steps;
+        const off = entry.swayAmp ? Math.sin(t * Math.PI * 2) * Math.sin(t * Math.PI) * entry.swayAmp * 1.45 : 0;
+        const rl = Math.hypot(rx, ry) || 1;
+        const rr = R + off;
+        push(cx + (rx / rl) * rr, cy + (ry / rl) * rr, level, entry, piece.id);
+      }
+      const [erx, ery] = rotCW(rvx, rvy, sgn * ang);
+      px = cx + erx; py = cy + ery;
+      heading += sgn * ang;
+      dist += R * ang;
+    }
+
+    spans.push({ piece, startIndex, endIndex: points.length - 1, startS });
+    void pi;
+  });
+
+  let headingErrorDeg = ((heading / DEG) % 360 + 360) % 360;
+  if (headingErrorDeg > 180) headingErrorDeg -= 360;
+
+  // Auto-bridge: where the centreline crosses itself at (nearly) the same
+  // level, smoothly raise the later strand by one level over the crossing —
+  // no ramp pieces required. Plan geometry (x,z) is untouched.
+  applyAutoBridges(points);
+
+  // Smooth the closing joint: distribute any residual closure gap over the
+  // last ~28 units of approach instead of leaving the spline a sideways
+  // jog/kink at the start line (cars would jolt right/left there).
+  // Only once the layout is at least minimum lap length (and the gap is
+  // small): while a chain is still being built below that, leave the tail
+  // exactly where the pieces put it — no phantom bends mid-edit. The editor
+  // renders the smoothed tail as a ghost projection.
+  let jointBlendFrom = -1;
+  if (points.length >= 8 && dist >= MIN_LAP_LENGTH) {
+    const firstP = points[0];
+    const lastP = points[points.length - 1];
+    const gx = firstP.x - lastP.x, gy = firstP.y - lastP.y, gz = firstP.z - lastP.z;
+    const gapLen = Math.hypot(gx, gy, gz);
+    // Below 0.5u residual the wrap is already smooth — no projection needed
+    // (and the editor must not ghost-overlay a properly closed loop).
+    if (gapLen > 0.5 && gapLen <= 12) {
+      const cumJ: number[] = [0];
+      for (let i = 1; i < points.length; i++) {
+        cumJ.push(cumJ[i - 1] + Math.hypot(points[i].x - points[i - 1].x, points[i].z - points[i - 1].z));
+      }
+      const totalJ = cumJ[cumJ.length - 1];
+      const W = 28;
+      for (let i = points.length - 1; i >= 0; i--) {
+        const d = totalJ - cumJ[i];
+        if (d >= W) break;
+        const t = 1 - d / W;
+        const wgt = t * t * (3 - 2 * t);
+        points[i].x += gx * wgt;
+        points[i].y += gy * wgt;
+        points[i].z += gz * wgt;
+        jointBlendFrom = i;
+      }
+    }
+  }
+  let levelMin = Infinity, levelMax = -Infinity;
+  for (const p of points) {
+    const lv = p.y / LEVEL_HEIGHT;
+    levelMin = Math.min(levelMin, lv);
+    levelMax = Math.max(levelMax, lv);
+  }
+  if (points.length > 0) { minLevel = Math.min(minLevel, levelMin); maxLevel = Math.max(maxLevel, levelMax); }
+
+  return {
+    points, spans,
+    endX: px, endY: py,
+    endHeadingDeg: (heading / DEG),
+    closureError: Math.hypot(px, py),
+    headingErrorDeg,
+    totalLength: dist,
+    minLevel, maxLevel,
+    startLevel: 0,
+    jointBlendFrom,
+  };
+}
+
+/** Rotate the piece list so a Starting Straight (if any) begins the lap. */
+export function rotateToStartingStraight(def: TrackDefinition): TrackDefinition {
+  const idx = def.pieces.findIndex((p) => p.kind === 'starting-straight');
+  if (idx <= 0) return def;
+  return { ...def, pieces: [...def.pieces.slice(idx), ...def.pieces.slice(0, idx)] };
+}
+
+function applyAutoBridges(points: ControlPoint[]): void {
+  const n = points.length;
+  if (n < 12) return;
+  const cum: number[] = [0];
+  for (let i = 1; i < n; i++) {
+    cum.push(cum[i - 1] + Math.hypot(points[i].x - points[i - 1].x, points[i].z - points[i - 1].z));
+  }
+  const closed = Math.hypot(points[n - 1].x - points[0].x, points[n - 1].z - points[0].z) < 3;
+  const totalArc = cum[n - 1] + Math.hypot(points[n - 1].x - points[0].x, points[n - 1].z - points[0].z);
+  // Strands within 30u of arc length of each other are the same neighbourhood
+  // (the closing joint) — never auto-bridge those, or every start line floats.
+  const circDist = (a: number, b: number) => {
+    const d = Math.abs(a - b);
+    return Math.min(d, totalArc - d);
+  };
+  interface Raw { sB: number; x: number; z: number }
+  const raws: Raw[] = [];
+  const segHit = (a: ControlPoint, b: ControlPoint, c: ControlPoint, d: ControlPoint) => {
+    const rX = b.x - a.x, rZ = b.z - a.z;
+    const sX = d.x - c.x, sZ = d.z - c.z;
+    const denom = rX * sZ - rZ * sX;
+    if (Math.abs(denom) < 1e-9) return null;
+    const t = ((c.x - a.x) * sZ - (c.z - a.z) * sX) / denom;
+    const u = ((c.x - a.x) * rZ - (c.z - a.z) * rX) / denom;
+    if (t < 0 || t > 1 || u < 0 || u > 1) return null;
+    return { t, u };
+  };
+  for (let i = 0; i < n - 1; i++) {
+    const a = points[i], b = points[i + 1];
+    for (let j = i + 2; j < n - 1; j++) {
+      if (closed && i === 0 && j === n - 2) continue; // the closing joint itself
+      if (circDist(cum[i], cum[j]) < 30) continue; // same neighbourhood as the joint
+      const hit = segHit(a, b, points[j], points[j + 1]);
+      if (!hit) continue;
+      const levelA = (a.y + (b.y - a.y) * hit.t) / LEVEL_HEIGHT;
+      const c = points[j], d = points[j + 1];
+      const levelB = (c.y + (d.y - c.y) * hit.u) / LEVEL_HEIGHT;
+      if (Math.abs(levelA - levelB) >= 0.5) continue; // already a bridge
+      raws.push({
+        sB: cum[j] + hit.u * (cum[j + 1] - cum[j]),
+        x: a.x + (b.x - a.x) * hit.t,
+        z: a.z + (b.z - a.z) * hit.t,
+      });
+    }
+  }
+  // Collinear / endpoint-touch overlaps evade segment intersection tests:
+  // catch them by proximity (later-strand points within 2.5u of an earlier
+  // strand at the same level get bridged too).
+  for (let j = 12; j < n; j++) {
+    const pj = points[j];
+    for (let i = 0; i < j - 12; i++) {
+      if (circDist(cum[i], cum[j]) < 30) continue; // closing-joint neighbourhood
+      const pi = points[i];
+      if (Math.abs(pi.y - pj.y) >= LEVEL_HEIGHT * 0.5) continue;
+      const dx = pi.x - pj.x, dz = pi.z - pj.z;
+      if (dx * dx + dz * dz < 6.25) { raws.push({ sB: cum[j], x: pj.x, z: pj.z }); break; }
+    }
+  }
+  if (raws.length === 0) return;
+  // Cluster triggers by location; per cluster elevate only the LATEST strand
+  // (otherwise both strands at a crossing would rise together and still clash).
+  raws.sort((p, q) => q.sB - p.sB);
+  const selected: Raw[] = [];
+  for (const raw of raws) {
+    if (!selected.some((s) => Math.hypot(s.x - raw.x, s.z - raw.z) < 8)) selected.push(raw);
+  }
+  raws.length = 0;
+  raws.push(...selected);
+  for (let k = 0; k < n; k++) {
+    let bump = 0;
+    for (const raw of raws) {
+      // Circular distance along the loop so bridges near the start joint
+      // elevate continuously through it instead of cliff-edging.
+      const linear = Math.abs(cum[k] - raw.sB);
+      const dist = Math.min(linear, totalArc - linear);
+      if (dist >= 20) continue;
+      const t = dist <= 5 ? 1 : (20 - dist) / 15;
+      const prof = t >= 1 ? 1 : t * t * (3 - 2 * t);
+      if (prof > bump) bump = prof;
+    }
+    if (bump > 0) points[k].y += bump * LEVEL_HEIGHT;
+  }
+}
+
+/** Approximate centreline polyline length from sampled points (for validation display). */
+export function polylineLength(points: ControlPoint[]): number {
+  let L = 0;
+  for (let i = 0; i < points.length; i++) {
+    const a = points[i], b = points[(i + 1) % points.length];
+    L += Math.hypot(b.x - a.x, b.y - a.y, b.z - a.z);
+  }
+  return L;
+}
+
+function segmentsCross(a: ControlPoint, b: ControlPoint, c: ControlPoint, d: ControlPoint): boolean {
+  const orient = (p: ControlPoint, q: ControlPoint, r: ControlPoint) =>
+    (q.x - p.x) * (r.z - p.z) - (q.z - p.z) * (r.x - p.x);
+  const d1 = orient(c, d, a), d2 = orient(c, d, b), d3 = orient(a, b, c), d4 = orient(a, b, d);
+  return ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0));
+}
+
+export interface Crossing {
+  x: number; z: number;
+  levelA: number; levelB: number;   // elevation levels of the two strands at the crossing
+  clearance: number;                 // |levelA − levelB| in levels
+  bridged: boolean;                  // clearance ≥ 0.5 level — one strand passes safely over the other
+  indexA: number;                    // centreline point index on strand A (for editor markers)
+  indexB: number;
+}
+
+/** All centreline crossings with the elevation of each strand — bridges allowed, clashes flagged. */
+export function findCrossings(points: ControlPoint[]): Crossing[] {
+  const out: Crossing[] = [];
+  if (points.length < 8) return out;
+  const step = 2;
+  const idxs: number[] = [];
+  for (let i = 0; i < points.length; i += step) idxs.push(i);
+  const n = idxs.length;
+  const intersect = (a: ControlPoint, b: ControlPoint, c: ControlPoint, d: ControlPoint) => {
+    const rX = b.x - a.x, rZ = b.z - a.z;
+    const sX = d.x - c.x, sZ = d.z - c.z;
+    const denom = rX * sZ - rZ * sX;
+    if (Math.abs(denom) < 1e-9) return null;
+    const t = ((c.x - a.x) * sZ - (c.z - a.z) * sX) / denom;
+    const u = ((c.x - a.x) * rZ - (c.z - a.z) * rX) / denom;
+    if (t <= 0.02 || t >= 0.98 || u <= 0.02 || u >= 0.98) return null;
+    return {
+      x: a.x + rX * t, z: a.z + rZ * t,
+      levelA: (a.y + (b.y - a.y) * t) / LEVEL_HEIGHT,
+      levelB: (c.y + (d.y - c.y) * u) / LEVEL_HEIGHT,
+    };
+  };
+  for (let i = 0; i < n; i++) {
+    const ia = idxs[i], ib = idxs[(i + 1) % n];
+    const a = points[ia], b = points[ib];
+    for (let j = i + 2; j < n; j++) {
+      if (i === 0 && j === n - 1) continue;
+      const ja = idxs[j], jb = idxs[(j + 1) % n];
+      const hit = intersect(a, b, points[ja], points[jb]);
+      if (hit) {
+        const clearance = Math.abs(hit.levelA - hit.levelB);
+        out.push({ ...hit, clearance, bridged: clearance >= 0.5, indexA: ia, indexB: ja });
+      }
+    }
+  }
+  return out;
+}
+
+/** Self-intersection of the centreline (excluding neighbouring segments). */
+export function detectSelfIntersection(points: ControlPoint[]): boolean {
+  const step = 2;
+  const idxs: number[] = [];
+  for (let i = 0; i < points.length; i += step) idxs.push(i);
+  const n = idxs.length;
+  for (let i = 0; i < n; i++) {
+    const a = points[idxs[i]], b = points[idxs[(i + 1) % n]];
+    for (let j = i + 2; j < n; j++) {
+      if (i === 0 && j === n - 1) continue; // closing segment neighbours the first
+      const c = points[idxs[j]], d = points[idxs[(j + 1) % n]];
+      if (segmentsCross(a, b, c, d)) return true;
+    }
+  }
+  return false;
+}
+
+// ── Validation (spec §4.2, adapted to the piece-sequence model) ────────────
+
+export interface ValidationResult {
+  ok: boolean;
+  issues: string[];
+  warnings: string[];
+  lapLength: number;
+  curveCount: number;
+  laneChangerCount: number;
+  closureError: number;
+  headingErrorDeg: number;
+  selfIntersects: boolean;      // true when strands clash at the same level (bridged crossings are OK)
+  bridgedCrossings: number;
+  clashCrossings: number;
+  pieceCount: number;
+}
+
+export const MIN_LAP_LENGTH = 240; // guide's smallest simple plans are ~5.9 m ≈ 270u at our scale
+export const CLOSURE_TOLERANCE = 2.0; // world units — pieces must meet cleanly (spline bridges the remainder invisibly)
+
+export function validateTrack(def: TrackDefinition): ValidationResult {
+  const issues: string[] = [];
+  const warnings: string[] = [];
+  const base = {
+    lapLength: 0, curveCount: 0, laneChangerCount: 0,
+    closureError: 0, headingErrorDeg: 0, selfIntersects: false,
+    bridgedCrossings: 0, clashCrossings: 0, pieceCount: def.pieces.length,
+  };
+  if (!def.pieces || def.pieces.length === 0) {
+    return { ok: false, issues: ['No pieces placed yet — add track pieces from the catalog.'], warnings, ...base };
+  }
+  for (const p of def.pieces) {
+    if (!isKnownKind(p.kind)) issues.push(`Unknown piece kind “${p.kind}”.`);
+  }
+  if (issues.length) return { ok: false, issues, warnings, ...base };
+
+  const walk = walkSequence(def);
+  const lapLength = polylineLength(walk.points);
+  const curveCount = def.pieces.filter((p) => isCurve(p)).length;
+  const laneChangerCount = def.pieces.filter((p) => catalogByKey(p.kind).zone === 'lane').length;
+  const crossings = findCrossings(walk.points);
+  const clashes = crossings.filter((c) => !c.bridged);
+  const bridged = crossings.filter((c) => c.bridged);
+  const selfIntersects = clashes.length > 0;
+
+  // 1) Loop closure — end meets start, heading matches.
+  if (walk.headingErrorDeg > 1.5 || walk.headingErrorDeg < -1.5) {
+    issues.push(`Heading does not close: the loop ends ${Math.abs(walk.headingErrorDeg).toFixed(1)}° off the start direction. Add or swap curve pieces to make a full 360°.`);
+  }
+  if (walk.closureError > CLOSURE_TOLERANCE) {
+    issues.push(`Loop does not close: a gap of ${walk.closureError.toFixed(1)} units remains between the last and first piece. Adjust straight lengths (quarter pieces help) until the gap is < ${CLOSURE_TOLERANCE}.`);
+  }
+  if (selfIntersects) {
+    issues.push('The track crosses itself at the same level — cars would collide. Carry one strand over the other: ramp up before the crossing (Elevated Crossover deck pieces help), then ramp down after.');
+  }
+  if (bridged.some((c) => c.clearance < 1)) {
+    warnings.push('A bridge crossover has tight clearance (< 1 level). Raise the upper strand another ramp for safety.');
+  }
+
+  // Elevation must stay within 0..2 levels and return to the table.
+  if (walk.minLevel < 0) issues.push('A ramp-down piece drops below the table (level 0).');
+  if (walk.maxLevel > 2) issues.push('Track rises above the maximum of 3 elevation levels.');
+  if (def.pieces.some((p) => catalogByKey(p.kind).elevation)) {
+    let net = 0;
+    for (const p of def.pieces) net += catalogByKey(p.kind).elevation ?? 0;
+    if (net !== 0) issues.push('Elevation does not return to the starting level — ramp down what you ramped up.');
+  }
+
+  // Abrupt closure: the loop meets its own start at a sharp angle or with a
+  // sideways offset (the spline jolts there even when the gap is in tolerance).
+  if (walk.points.length > 3) {
+    const pts = walk.points;
+    const last = pts[pts.length - 1], prev = pts[pts.length - 2];
+    const first = pts[0], second = pts[1];
+    const ax = last.x - prev.x, az = last.z - prev.z;
+    const bx = second.x - first.x, bz = second.z - first.z;
+    const la = Math.hypot(ax, az), lb = Math.hypot(bx, bz);
+    if (la > 1e-6 && lb > 1e-6) {
+      const cos = Math.max(-1, Math.min(1, (ax * bx + az * bz) / (la * lb)));
+      const jointAngle = Math.acos(cos) * 180 / Math.PI;
+      // Lateral component of the closure gap (from the integrated end pose,
+      // unaffected by joint smoothing) relative to the start direction.
+      const gx = -walk.endX, gz = -walk.endY;
+      const lateral = Math.abs(gx * (bz / lb) - gz * (bx / lb));
+      if (jointAngle > 25 || lateral > 0.6) {
+        warnings.push(`Abrupt closure at start/finish (${jointAngle.toFixed(0)}° kink, ${lateral.toFixed(1)}u sideways offset) — adjust the final pieces or use Finish Circuit.`);
+      }
+    }
+  }
+
+  // 2) Lane connectivity is structural in a sequence; warn if no overtaking exists.
+  if (laneChangerCount === 0) warnings.push('No lane-change piece: cars can never overtake. Add a lane-change straight or curve.');
+
+  // 3) Minimum length.
+  if (lapLength < MIN_LAP_LENGTH) {
+    issues.push(`Lap is too short (${Math.round(lapLength)} units, minimum ${MIN_LAP_LENGTH}). Build a bigger circuit.`);
+  }
+
+  return {
+    ok: issues.length === 0, issues, warnings,
+    lapLength, curveCount, laneChangerCount,
+    closureError: walk.closureError, headingErrorDeg: walk.headingErrorDeg,
+    selfIntersects, bridgedCrossings: bridged.length, clashCrossings: clashes.length,
+    pieceCount: def.pieces.length,
+  };
+}
+
+// ── Helpers for building tracks from catalog keys ─────────────────────────
+
+let seqCounter = 0;
+export function piece(kind: string, dir: TurnDir = 'R'): SeqPiece {
+  return { id: `p${++seqCounter}-${kind}`, kind, dir };
+}
+/** e.g. seq('straight', 'curve-r2-45:R', 'curve-r2-45:R', …) — suffix :L/:R sets bend direction. */
+export function seq(...items: Array<string | [string, TurnDir]>): SeqPiece[] {
+  return items.map((it) => {
+    if (Array.isArray(it)) return piece(it[0], it[1]);
+    const m = it.match(/^(.+):([LR])$/);
+    return m ? piece(m[1], m[2] as TurnDir) : piece(it);
+  });
+}
+
+export function makeTrack(name: string, author: string, pieces: SeqPiece[], id?: string): TrackDefinition {
+  return {
+    id: id ?? `${name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${Date.now().toString(36)}`,
+    name, author, version: 2, pieces, createdAt: Date.now(),
+  };
+}
+
+/** Reverse the direction of travel: start/finish runs the circuit the other way. */
+export function reverseTrack(def: TrackDefinition): TrackDefinition {
+  const pieces = [...def.pieces].reverse().map((p) => {
+    const entry = catalogByKey(p.kind);
+    let kind = p.kind;
+    if (kind === 'ramp-up') kind = 'ramp-down';
+    else if (kind === 'ramp-down') kind = 'ramp-up';
+    const dir: TurnDir = (isCurve(p) || entry.sway)
+      ? (p.dir === 'L' ? 'R' : 'L')
+      : p.dir;
+    return { ...p, kind, dir };
+  });
+  return { ...def, pieces };
+}
+
+const many = (kind: string, n: number, dir: TurnDir = 'R'): SeqPiece[] =>
+  Array.from({ length: n }, () => piece(kind, dir));
+export { many as repeatPieces };
+
+/** Double-back layout that crosses itself once on a bridge (ramps up/down around the crossing). */
+export function doubleBackPieces(): SeqPiece[] {
+  return [
+    piece('lane-straight'), ...many('straight', 2), piece('straight-half'),   // top 64, heading east
+    ...many('curve-r2-90', 2),                                                 // U-turn → west
+    ...many('straight', 9), piece('straight-half'), piece('straight-short'),  // middle 155.5, heading west
+    ...many('curve-r2-90', 2, 'L'),                                            // U-turn → east
+    ...many('straight', 3), piece('ramp-up'),                                  // bottom 64, climbing onto the bridge
+    ...many('curve-r2-45', 2, 'L'),                                            // corner → north (elevated)
+    piece('crossover'), piece('ramp-down'),                                    // bridge deck over the middle straight, then descend
+    ...many('curve-r2-45', 2),                                                 // corner → east, closes at the start
+  ];
+}
+
+// ── Default layouts rebuilt from guide plan archetypes ────────────────────
+// Stadium (long sweepers), folded slinky with a bridge return, dented
+// paperclip, centre-bridge figure-eight, and a big featured crossover GP.
+
+/**
+ * A chicane assembled from standard pieces (as in the guide's plans):
+ * curve out, short straight, curve back — twice mirrored, net lateral zero.
+ * Advances ~27.1 units along the heading (R2-22 curves) or ~23.3 (R1-45).
+ */
+function chicaneAssembly(first: TurnDir, curve = 'curve-r2-22'): SeqPiece[] {
+  const opp: TurnDir = first === 'R' ? 'L' : 'R';
+  return [
+    piece(curve, first), piece('straight-short'),
+    piece(curve, opp), piece(curve, opp),
+    piece('straight-short'), piece(curve, first),
+  ];
+}
+
+function doubledOvalPieces(): SeqPiece[] {
+  return [
+    piece('starting-straight'), piece('straight'), piece('straight'), piece('straight-half'), piece('straight-half'), // top 64
+    ...many('curve-r3-22', 8),                                                              // east sweeper 180°
+    ...many('straight', 11), piece('straight-short'),                                      // middle 179.5 west
+    ...many('curve-r1-45', 4, 'L'),                                                         // west inner U-turn → east
+    ...chicaneAssembly('R'), piece('changeover'), piece('straight'), piece('straight'), piece('straight-half'), piece('straight-quarter'), // bottom east with assembled chicane
+    ...many('curve-r2-45', 2, 'L'),                                                         // corner → north (auto-bridges over the middle straight)
+    piece('straight'), piece('straight-half'), piece('straight-short'),                    // north leg 27.5
+    ...many('curve-r2-45', 2),                                                              // corner → east, closes
+  ];
+}
+
+function plan1Pieces(): SeqPiece[] {
+  // Faithful reproduction of the guide's Plan 1/3 shape (from a hand-built
+  // attempt in the editor, corrected to true 35 cm changeover lengths).
+  const c = () => piece('curve-r2-45');
+  return [
+    piece('starting-straight'), piece('straight'), piece('straight'),
+    c(), c(),
+    piece('straight-half'),
+    c(), c(),
+    piece('straight-half'),
+    piece('straight'), piece('straight'), piece('straight'),
+    c(), c(), c(), c(),
+    piece('changeover'),
+    piece('straight'),
+    piece('straight-half'),
+    c(), c(),
+    piece('crossover'), // legacy deck piece at the crossing (auto-bridge lifts this strand)
+    c(), c(),
+    piece('straight'), piece('straight'), piece('straight'), piece('straight'),
+    piece('straight-half'),
+    c(), c(),
+    piece('straight-half'), piece('straight-quarter'), piece('straight-half'),
+    c(), c(),
+    piece('changeover'),
+    piece('lane-straight'), // legacy 24-unit changeover: balances the pair to the guide's geometry
+  ];
+}
+
+export function hairpinFallsPieces(): SeqPiece[] {
+  return [
+    piece('changeover'), ...many('straight', 3), piece('straight-half'), piece('straight-half'), // top 80
+    ...many('banked', 3),                                                                   // banked sweeper 180° → west
+    ...many('straight', 10), piece('straight-half'), piece('straight-short'),              // middle 171.5 west
+    ...many('curve-r1-45', 4, 'L'),                                                         // tight inner hairpin → east
+    ...chicaneAssembly('R'), piece('straight'), piece('straight-half'), piece('straight-half'), piece('straight-quarter'), // bottom east with assembled chicane
+    ...many('curve-r2-45', 2, 'L'),                                                         // corner → north (auto-bridges over the middle straight)
+    piece('straight-half'), piece('straight-quarter'),                                     // north leg 12
+    ...many('curve-r2-45', 2),                                                              // corner → east, closes
+  ];
+}
+
+function plan14Pieces(): SeqPiece[] {
+  // Guide Plan 14/3 shape: long oval with a loop-the-loop circle on the bottom straight.
+  return [
+    piece('starting-straight'), ...many('straight', 3), piece('straight-half'), piece('straight-half'), // top 80
+    ...many('curve-r3-22', 8),                    // east sweeper U → west
+    ...many('straight', 10), piece('straight-half'), piece('straight-short'), // middle 171.5 west
+    ...many('curve-r3-22', 8, 'L'),               // west sweeper U → east
+    piece('straight'), ...many('curve-r2-45', 8), piece('straight'), piece('straight-half'), piece('straight-half'), piece('straight'), // bottom with loop-the-loop
+    ...many('curve-r2-45', 2, 'L'),               // corner → north (auto-bridges middle)
+    ...many('straight', 3), piece('straight-half'), // north 56
+    ...many('curve-r2-45', 2),                    // corner → east, closes
+  ];
+}
+
+function plan8Pieces(): SeqPiece[] {
+  // Guide Plan 8/3 shape: dented paperclip with a banked kink on the top
+  // straight and an assembled chicane through the dent.
+  return [
+    piece('starting-straight'), piece('straight'), piece('banked'), piece('straight-quarter'), piece('banked', 'L'), piece('straight'), piece('straight'), piece('straight'), piece('straight-half'), // top with banked kink
+    ...many('curve-r2-45', 2),                    // TR corner → south
+    piece('straight'), piece('straight-half'), piece('straight-half'), // right 40
+    ...many('curve-r2-45', 2),                    // BR corner → west
+    piece('straight'), piece('straight-quarter'), piece('straight-quarter'), // bottom1 24
+    ...many('curve-r2-45', 2),                    // dent-in corner → north
+    piece('straight'),                            // dent up 16
+    ...many('curve-r1-45', 2, 'L'),               // dent-top corner → west
+    ...chicaneAssembly('L'),                      // dent-top west with assembled chicane
+    ...many('curve-r1-45', 2, 'L'),               // dent-out corner → south
+    piece('straight-half'),                       // dent down 8
+    ...many('curve-r2-45', 2),                    // resume corner → west
+    piece('straight'), piece('straight-half'), piece('straight-short'), // bottom2 27.5
+    ...many('curve-r2-45', 2),                    // BL corner → north
+    piece('straight'), piece('straight-half'), piece('straight-half'), // left 32
+    ...many('curve-r3-22', 4),                    // TL sweeper corner → east, closes
+  ];
+}
+
+function lamikayaPieces(): SeqPiece[] {
+  // Corrected reproduction of the Kyalami layout (guide Plan 35/3), from a
+  // hand-built attempt in the editor: one missing Quarter Straight restored
+  // (piece 22) and one Outer Curve corrected to Half Standard (piece 38+).
+  const L: TurnDir = 'L';
+  return [
+    piece('starting-straight'), piece('straight'), piece('straight'), piece('curve-r2-45', L), piece('curve-r2-22', L),
+    piece('straight'), piece('straight-half'), piece('curve-r2-45', L), piece('straight-quarter'), piece('curve-r2-45', L),
+    piece('curve-r2-45', L), piece('straight'), piece('straight'), piece('straight'), piece('curve-r2-45'),
+    piece('curve-r2-45'), piece('straight'), piece('curve-r3-22', L), piece('double-inner', L), piece('straight-half'),
+    piece('straight'), piece('straight-quarter'), piece('curve-r3-22', L), piece('curve-r3-22'), piece('curve-r3-22'),
+    piece('curve-r3-22'), piece('straight-half'), piece('changeover'), piece('straight'), piece('curve-r2-45', L),
+    piece('double-inner', L), piece('curve-r2-45', L), piece('straight'), piece('changeover'), piece('straight'),
+    piece('curve-r3-22', L), piece('curve-r3-22', L), piece('curve-r2-22', L), piece('straight-short'), piece('curve-r2-45'),
+    piece('curve-r2-45'), piece('curve-r2-45'), piece('straight-half'), piece('curve-r3-22', L), piece('curve-r3-22', L),
+    piece('curve-r3-22', L),
+  ];
+}
+
+/**
+ * Official circuits as a progression, rebuilt from guide plan archetypes:
+ * doubled oval → Plan 1 → Lamikaya (Kyalami) → Plan 14 loop → Plan 8 paperclip.
+ */
+export function officialTracks(): TrackDefinition[] {
+  const doubled = makeTrack('Doubled Oval', 'Apex Studios', doubledOvalPieces(), 'official-doubled-oval');
+  doubled.difficulty = 'Beginner';
+  doubled.blurb = 'Folded oval with gentle sweepers — a bridge on the way home.';
+
+  const plan1 = makeTrack('Plan 1', 'Apex Studios', plan1Pieces(), 'official-plan-1');
+  plan1.difficulty = 'Easy';
+  plan1.blurb = 'The guide’s opening layout, faithfully rebuilt piece for piece.';
+
+  const lamikaya = makeTrack('Lamikaya GP', 'Rookie', lamikayaPieces(), 'official-lamikaya-gp');
+  lamikaya.difficulty = 'Medium';
+  lamikaya.blurb = 'The Kyalami layout piece for piece — sweepers, hairpins and a hill climb.';
+
+  const plan14 = makeTrack('Lollipop Loop', 'Apex Studios', plan14Pieces(), 'official-lollipop-loop');
+  plan14.difficulty = 'Technical';
+  plan14.blurb = 'Long oval with a loop-the-loop circle and a bridge return.';
+
+  const plan8 = makeTrack('Paperclip Chicane', 'Apex Studios', plan8Pieces(), 'official-paperclip-chicane');
+  plan8.difficulty = 'Expert';
+  plan8.blurb = 'Dented paperclip: banked kink up top, assembled chicane in the dent.';
+
+  return [doubled, plan1, lamikaya, plan14, plan8];
+}
+
+/** Simple starter layouts (guide-style beginner shapes), one click in the editor. */
+export function templateTracks(): TrackDefinition[] {
+  return [
+    makeTrack('Doubled Oval', 'Template', doubledOvalPieces(), 'template-doubled-oval'),
+    makeTrack('Plan 1', 'Template', plan1Pieces(), 'template-plan-1'),
+    makeTrack('Lamikaya GP', 'Template', lamikayaPieces(), 'template-lamikaya-gp'),
+    makeTrack('Lollipop Loop', 'Template', plan14Pieces(), 'template-lollipop-loop'),
+    makeTrack('Paperclip Chicane', 'Template', plan8Pieces(), 'template-paperclip-chicane'),
+  ];
+}
+/** A playable starter layout dropped into the editor for first-time builders (the doubled-oval shape). */
+export function starterTrack(): TrackDefinition {
+  return makeTrack('My First Circuit', 'You', doubledOvalPieces());
+}
+
+// ── "Finish circuit": beam-search a closing sequence back to the start ────
+// Finds a short run of catalog pieces that drives from the current end pose
+// back to the origin heading east, without crossing the existing track.
+// Returns [] if already closed, or null if no clean closure was found.
+
+interface PlanNode {
+  x: number; y: number; heading: number; level: number;
+  pieces: SeqPiece[]; pts: Array<{ x: number; z: number; y: number }>;
+  addedLen: number; lastKey: string; lastDir: TurnDir; score: number;
+  crossPenalty: number; // accumulated cost of same-level crossings (auto-bridge will lift them, but prefer clean routes)
+}
+
+const FINISH_ACTIONS: string[] = [
+  'straight', 'straight-half', 'straight-quarter', 'straight-short', 'starting-straight',
+  'curve-r1-45', 'curve-r2-45', 'curve-r2-22', 'curve-r3-22', 'double-inner', 'banked',
+];
+const FINISH_COINS: Array<{ key: string; units: number }> = [
+  { key: 'straight', units: 32 }, { key: 'straight-half', units: 16 },
+  { key: 'straight-quarter', units: 8 }, { key: 'straight-short', units: 7 },
+];
+
+const norm360 = (h: number) => ((h % 360) + 360) % 360;
+const angDiff = (a: number, b: number) => Math.abs(((a - b + 540) % 360) - 180);
+
+function simulatePiece(entry: CatalogEntry, dir: TurnDir, st: { x: number; y: number; heading: number; level: number }) {
+  const pts: Array<{ x: number; z: number; y: number }> = [];
+  let { x, y, heading, level } = st;
+  if (entry.kind === 'straight') {
+    const len = entry.length ?? STRAIGHT_LEN;
+    const steps = Math.max(2, Math.round(len / 3));
+    const hRad = heading * DEG;
+    const elev = entry.elevation ?? 0;
+    for (let i = 1; i <= steps; i++) {
+      pts.push({ x: x + Math.cos(hRad) * len * (i / steps), z: y + Math.sin(hRad) * len * (i / steps), y: (level + elev * (i / steps)) * LEVEL_HEIGHT });
+    }
+    x += Math.cos(hRad) * len;
+    y += Math.sin(hRad) * len;
+    level += entry.elevation ?? 0;
+    return { pts, x, y, heading, level, len };
+  }
+  const R = entry.radiusUnits ?? RADII[entry.radius ?? 2];
+  const ang = entry.angle ?? 45;
+  const sgn = dir === 'R' ? 1 : -1;
+  const hRad = heading * DEG;
+  const hx = Math.cos(hRad), hy = Math.sin(hRad);
+  const cx = x + -hy * sgn * R;
+  const cy = y + hx * sgn * R;
+  const steps = Math.max(3, Math.round(ang / 5));
+  const rvx = x - cx, rvy = y - cy;
+  for (let i = 1; i <= steps; i++) {
+    const [rx, ry] = rotCW(rvx, rvy, sgn * ang * DEG * (i / steps));
+    pts.push({ x: cx + rx, z: cy + ry, y: level * LEVEL_HEIGHT });
+  }
+  const [erx, ery] = rotCW(rvx, rvy, sgn * ang * DEG);
+  x = cx + erx; y = cy + ery;
+  heading = norm360(heading + sgn * ang);
+  return { pts, x, y, heading, level, len: R * ang * DEG };
+}
+
+/** Straight-piece combo (16/8/4/3.5) that lands closest to covering `target` units. */
+function coinCombo(target: number): SeqPiece[] | null {
+  const targetUnits = Math.round(target * 2);
+  const maxUnits = targetUnits + 4;
+  if (maxUnits < 0) return null;
+  const parent = new Map<number, { prev: number; key: string }>();
+  parent.set(0, { prev: -1, key: '' });
+  for (let u = 0; u <= maxUnits; u++) {
+    if (!parent.has(u)) continue;
+    for (const coin of FINISH_COINS) {
+      const nu = u + coin.units;
+      if (nu <= maxUnits && !parent.has(nu)) parent.set(nu, { prev: u, key: coin.key });
+    }
+  }
+  let best: number | null = null;
+  let bestErr = Infinity;
+  for (const u of parent.keys()) {
+    const err = Math.abs(u - targetUnits) / 2;
+    if (err < bestErr) { bestErr = err; best = u; }
+  }
+  if (best === null) return null;
+  const out: SeqPiece[] = [];
+  let cur = best;
+  while (cur > 0) {
+    const rel = parent.get(cur)!;
+    out.unshift(piece(rel.key));
+    cur = rel.prev;
+  }
+  return out;
+}
+
+export function planFinish(def: TrackDefinition): SeqPiece[] | null {
+  if (def.pieces.length < 2) return null;
+  const walk = walkSequence(def);
+  let netLevel = 0;
+  for (const p of def.pieces) netLevel += catalogByKey(p.kind).elevation ?? 0;
+
+  const startHeading = norm360(walk.endHeadingDeg);
+  if (walk.closureError <= CLOSURE_TOLERANCE && angDiff(startHeading, 0) < 0.01 && netLevel === 0) return [];
+
+  // Spatial hash of the existing centreline for collision checks.
+  const cell = 6;
+  const grid = new Map<string, Array<{ x: number; z: number; y: number }>>();
+  const gkey = (x: number, z: number) => `${Math.floor(x / cell)}:${Math.floor(z / cell)}`;
+  for (const p of walk.points) {
+    const k = gkey(p.x, p.z);
+    const arr = grid.get(k);
+    if (arr) arr.push({ x: p.x, z: p.z, y: p.y }); else grid.set(k, [{ x: p.x, z: p.z, y: p.y }]);
+  }
+  const hitsBase = (pt: { x: number; z: number; y: number }): boolean => {
+    if (pt.x * pt.x + pt.z * pt.z < 400) return false; // final-approach corridor near the start line
+    const gx = Math.floor(pt.x / cell), gz = Math.floor(pt.z / cell);
+    for (let ix = gx - 1; ix <= gx + 1; ix++) {
+      for (let iz = gz - 1; iz <= gz + 1; iz++) {
+        const arr = grid.get(`${ix}:${iz}`);
+        if (!arr) continue;
+        for (const q of arr) {
+          // Same-level proximity is a clash; different elevation is a bridge.
+          if (Math.abs(q.y - pt.y) >= LEVEL_HEIGHT * 0.5) continue;
+          const dx = q.x - pt.x, dz = q.z - pt.z;
+          if (dx * dx + dz * dz < 21.2) return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  const tryFinish = (node: PlanNode): SeqPiece[] | null => {
+    if (node.level !== 0) return null;
+    if (angDiff(node.heading, 0) > 0.01) return null;
+    // Landed on the origin (the natural rectangle closure). The walk's
+    // joint smoothing spreads any residual gap over the approach, so
+    // landings up to ~1.8u drive smoothly.
+    if (Math.hypot(node.x, node.y) <= 1.8) return [...node.pieces];
+    if (Math.abs(node.y) > 1.1 || node.x > -1 || node.x < -340) return null;
+    const coins = coinCombo(-node.x);
+    if (!coins) return null;
+    const sumLen = coins.reduce((s, c) => s + (catalogByKey(c.kind).length ?? 0), 0);
+    if (Math.hypot(node.x + sumLen, node.y) > 1.8) return null;
+    return [...node.pieces, ...coins];
+  };
+
+  const scoreOf = (n: { x: number; y: number; heading: number; level: number; addedLen: number; pieces: SeqPiece[]; crossPenalty: number }): number => {
+    const dist = Math.hypot(n.x, n.y);
+    const bearing = norm360(Math.atan2(-n.y, -n.x) * 180 / Math.PI);
+    // Near home, either facing home or facing east is fine — cap the penalty
+    // so gateway poses (e.g. heading west at the hairpin) aren't pruned.
+    const headPen = dist > 28
+      ? angDiff(n.heading, bearing) * 0.16
+      : Math.min(18, Math.min(angDiff(n.heading, 0), angDiff(n.heading, bearing)) * 0.25);
+    return dist + n.addedLen * 0.22 + headPen + n.level * 30 + n.pieces.length * 0.5 + n.crossPenalty;
+  };
+
+  const start: PlanNode = {
+    x: walk.endX, y: walk.endY, heading: startHeading, level: netLevel,
+    pieces: [], pts: [], addedLen: 0, lastKey: '', lastDir: 'R', score: 0, crossPenalty: 0,
+  };
+  start.score = scoreOf(start);
+  const direct = tryFinish(start);
+  if (direct) return direct;
+
+  const dist0 = Math.hypot(start.x, start.y);
+  const maxDepth = Math.max(16, Math.min(26, Math.round(14 + dist0 / 35)));
+  const BEAM = 400;
+  let beam: PlanNode[] = [start];
+  let expansions = 0;
+
+  interface MacroAction { keys: string[]; dir: TurnDir; entry: CatalogEntry }
+  const actionsFor = (level: number): MacroAction[] => {
+    const out: MacroAction[] = [];
+    for (const key of FINISH_ACTIONS) {
+      const entry = catalogByKey(key);
+      if (entry.kind === 'curve') {
+        out.push({ keys: [key], dir: 'R', entry }, { keys: [key], dir: 'L', entry });
+        // Double bends (the classic 90° corner) as one macro step.
+        if (entry.angle === 45) {
+          out.push({ keys: [key, key], dir: 'R', entry }, { keys: [key, key], dir: 'L', entry });
+        }
+      } else out.push({ keys: [key], dir: 'R', entry });
+    }
+    void level; // elevation is handled by auto-bridges; the planner stays plan-view at level 0
+    return out;
+  };
+
+  for (let depth = 0; depth < maxDepth; depth++) {
+    const candidates: PlanNode[] = [];
+    for (const node of beam) {
+      for (const action of actionsFor(node.level)) {
+        const { entry, dir } = action;
+        // Prune immediate undo: same bend reversed right after.
+        if (entry.kind === 'curve' && node.lastKey === entry.key && node.lastDir !== dir) continue;
+        // Simulate the piece (or double piece) as one expansion.
+        let sim = simulatePiece(entry, dir, node);
+        const firstLen = sim.len;
+        let allPts = sim.pts;
+        let addedPieces: SeqPiece[] = [piece(entry.key, dir)];
+        if (action.keys.length === 2) {
+          const sim2 = simulatePiece(entry, dir, sim);
+          allPts = [...sim.pts, ...sim2.pts];
+          addedPieces = [piece(entry.key, dir), piece(entry.key, dir)];
+          sim = sim2;
+        }
+        // Crossings vs base track / own path are no longer pruned: the
+        // auto-bridge pass will lift this strand over them. Count them and
+        // penalize so clean routes still win.
+        let crossHits = 0;
+        for (let i = 1; i < allPts.length; i++) {
+          if (hitsBase(allPts[i])) crossHits++;
+        }
+        for (let i = 1; i < allPts.length; i++) {
+          const pt = allPts[i];
+          if (pt.x * pt.x + pt.z * pt.z < 400) continue;
+          const own = node.pts;
+          for (let j = 0; j < own.length - 6; j++) {
+            if (Math.abs(own[j].y - pt.y) >= LEVEL_HEIGHT * 0.5) continue;
+            const dx = own[j].x - pt.x, dz = own[j].z - pt.z;
+            if (dx * dx + dz * dz < 21.2) { crossHits++; break; }
+          }
+        }
+        const child: PlanNode = {
+          x: sim.x, y: sim.y, heading: sim.heading, level: sim.level,
+          pieces: [...node.pieces, ...addedPieces],
+          pts: [...node.pts, ...allPts],
+          addedLen: node.addedLen + firstLen + (action.keys.length === 2 ? sim.len : 0),
+          lastKey: entry.key, lastDir: dir, score: 0,
+          crossPenalty: node.crossPenalty + crossHits * 42,
+        };
+        child.score = scoreOf(child);
+        candidates.push(child);
+        if (++expansions > 420000) return null;
+      }
+    }
+    if (candidates.length === 0) return null;
+    // Goal check on the whole generation, best scores first. (Bridge routes
+    // carry crossing penalties and may not rank in the top few by score.)
+    candidates.sort((a, b) => a.score - b.score);
+    for (const cand of candidates) {
+      const fin = tryFinish(cand);
+      if (fin) return fin;
+    }
+    // Dedupe by quantized pose. Keep the best-scoring core of the beam plus
+    // a strided sample of the remainder — gateway poses (e.g. driving the
+    // long way around the outside) often score poorly mid-search.
+    const seen = new Map<string, PlanNode>();
+    for (const cand of candidates) {
+      const k = `${Math.round(cand.x / 2)}:${Math.round(cand.y / 2)}:${Math.round(norm360(cand.heading) / 22.5)}:${cand.level}`;
+      if (!seen.has(k)) seen.set(k, cand);
+    }
+    const deduped = [...seen.values()]; // candidates were score-sorted
+    const core = deduped.slice(0, BEAM);
+    const rest = deduped.slice(BEAM);
+    if (rest.length > 0) {
+      const stride = Math.max(1, Math.floor(rest.length / 160));
+      for (let i = 0; i < rest.length; i += stride) core.push(rest[i]);
+    }
+    beam = core;
+  }
+  return null;
+}

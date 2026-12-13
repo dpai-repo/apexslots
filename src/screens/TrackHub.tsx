@@ -1,0 +1,145 @@
+import { useMemo, useState } from 'react';
+import { TrackDefinition, officialTracks, makeTrack, repeatPieces, piece, hairpinFallsPieces } from '../../shared/trackModel.js';
+import { TrackSpline } from '../../shared/spline.js';
+import { SaveData } from '../store/save.js';
+
+interface Props {
+  save: SaveData;
+  onExit: () => void;
+  onPlay: (track: TrackDefinition) => void;
+  onEdit: (track: TrackDefinition | null) => void;
+}
+
+function communityTracks(): TrackDefinition[] {
+  // Neon Docks — wide Radius-4 sweepers all round, lane-change straight up top, pit at the back.
+  const a = makeTrack('Neon Docks', 'vex.mp4', [
+    piece('lane-straight'), piece('straight'), piece('straight'), piece('straight-half'),
+    ...repeatPieces('curve-r4-22', 4),
+    piece('straight'), piece('straight-half'), piece('straight-half'),
+    ...repeatPieces('curve-r4-22', 4),
+    piece('pit-straight'), ...repeatPieces('straight', 3), piece('straight-half'),
+    ...repeatPieces('curve-r4-22', 4),
+    piece('straight'), piece('straight-half'), piece('straight-half'),
+    ...repeatPieces('curve-r4-22', 4),
+  ], 'community-neon-docks');
+  a.difficulty = 'Medium';
+  a.blurb = 'Wide Radius-4 sweepers — flat out if you dare.';
+  // Hairpin Falls — folded layout with a tight inner hairpin and bridge return.
+  const b = makeTrack('Hairpin Falls', 'marla', hairpinFallsPieces(), 'community-hairpin-falls');
+  b.difficulty = 'Medium';
+  b.blurb = 'Banked sweeper, tight inner hairpin, assembled chicane and a bridge return.';
+  return [a, b];
+}
+
+function MiniTrack({ track }: { track: TrackDefinition }) {
+  const { path, len } = useMemo(() => {
+    try {
+      const spline = new TrackSpline(track);
+      const pts = spline.samples.filter((_, i) => i % 8 === 0);
+      const xs = pts.map((p) => p.x), zs = pts.map((p) => p.z);
+      const minX = Math.min(...xs), maxX = Math.max(...xs), minZ = Math.min(...zs), maxZ = Math.max(...zs);
+      const sx = (x: number) => 6 + ((x - minX) / Math.max(1, maxX - minX)) * 148;
+      const sz = (z: number) => 6 + ((z - minZ) / Math.max(1, maxZ - minZ)) * 88;
+      return { path: pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${sx(p.x).toFixed(1)},${sz(p.z).toFixed(1)}`).join(' ') + ' Z', len: spline.length };
+    } catch { return { path: '', len: 0 }; }
+  }, [track]);
+  return (
+    <svg viewBox="0 0 160 100" className="hub-mini">
+      <path d={path} fill="none" stroke="#e8e4d8" strokeWidth="5" strokeLinejoin="round" opacity="0.9" />
+      <path d={path} fill="none" stroke="#33353a" strokeWidth="3" strokeLinejoin="round" />
+      <span className="hub-len">{len ? `${Math.round(len)}u` : ''}</span>
+    </svg>
+  );
+}
+
+export default function TrackHub(props: Props) {
+  const [sort, setSort] = useState<'played' | 'rated' | 'new' | 'name'>('played');
+  const [query, setQuery] = useState('');
+  const [toast, setToast] = useState<string | null>(null);
+
+  const all = useMemo(() => {
+    const officials = officialTracks().map((t) => ({ track: t, kind: 'Official' as const }));
+    const mine = props.save.customTracks.map((t) => ({ track: t, kind: 'Yours' as const }));
+    const comm = communityTracks().map((t) => ({ track: t, kind: 'Community' as const }));
+    return [...officials, ...mine, ...comm];
+  }, [props.save.customTracks]);
+
+  const ratingOf = (id: string) => {
+    let h = 0;
+    for (let i = 0; i < id.length; i++) h = (h * 31 + id.charCodeAt(i)) >>> 0;
+    return 3.8 + (h % 120) / 100;
+  };
+
+  const filtered = all
+    .filter(({ track }) => `${track.name} ${track.author}`.toLowerCase().includes(query.toLowerCase()))
+    .sort((a, b) => {
+      const plays = (t: TrackDefinition) => props.save.communityPlays[t.id] ?? (t.id.startsWith('official') ? 1200 : t.id.startsWith('community') ? 300 : 0);
+      switch (sort) {
+        case 'rated': return ratingOf(b.track.id) - ratingOf(a.track.id);
+        case 'new': return b.track.createdAt - a.track.createdAt;
+        case 'name': return a.track.name.localeCompare(b.track.name);
+        default: return plays(b.track) - plays(a.track);
+      }
+    });
+
+  const download = (track: TrackDefinition) => {
+    const blob = new Blob([JSON.stringify(track, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = `${track.name.toLowerCase().replace(/\s+/g, '-')}.apex-track.json`; a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  return (
+    <div className="screen">
+      <header className="screen-head">
+        <button className="btn" onClick={props.onExit}>← Menu</button>
+        <div className="head-title">
+          <h1>Track Hub</h1>
+          <p>Official circuits, community creations and your published tracks.</p>
+        </div>
+        <button className="btn btn-primary" onClick={() => props.onEdit(null)}>+ Build a track</button>
+      </header>
+
+      <div className="hub-toolbar">
+        <input className="hub-search" placeholder="Search tracks or authors…" value={query} onChange={(e) => setQuery(e.target.value)} />
+        <label className="field-label inline">Sort
+          <select value={sort} onChange={(e) => setSort(e.target.value as typeof sort)}>
+            <option value="played">Most played</option>
+            <option value="rated">Highest rated</option>
+            <option value="new">Newest</option>
+            <option value="name">Name A–Z</option>
+          </select>
+        </label>
+      </div>
+
+      <div className="hub-grid">
+        {filtered.map(({ track, kind }) => {
+          const plays = props.save.communityPlays[track.id] ?? (track.id.startsWith('official') ? 1200 : track.id.startsWith('community') ? 300 : 0);
+          const mine = kind === 'Yours';
+          return (
+            <article key={track.id} className="hub-card panel">
+              <div className="hub-card-head">
+                <span className={`tag tag-${kind.toLowerCase()}`}>{kind}</span>
+                {track.difficulty && <span className="tag tag-difficulty">{track.difficulty}</span>}
+                <span className="hub-plays">▶ {plays.toLocaleString()}</span>
+              </div>
+              <MiniTrack track={track} />
+              <h3>{track.name}</h3>
+              <p className="fine-print">by {track.author} · {track.pieces.length} pieces · ★ {ratingOf(track.id).toFixed(1)}</p>
+              {track.blurb && <p className="fine-print hub-blurb">{track.blurb}</p>}
+              <div className="hub-actions">
+                <button className="btn btn-primary" onClick={() => props.onPlay(track)}>Race</button>
+                <button className="btn" onClick={() => props.onEdit(mine ? track : { ...structuredClone(track), id: `custom-${Date.now().toString(36)}`, name: `${track.name} (remix)` })}>{mine ? 'Edit' : 'Remix'}</button>
+                <button className="btn" onClick={() => download(track)}>JSON</button>
+              </div>
+            </article>
+          );
+        })}
+        {filtered.length === 0 && <p className="empty-note">No tracks match “{query}”. Build the first one!</p>}
+      </div>
+      {toast && <div className="toast">{toast}</div>}
+      <p className="fine-print center">Creators earn ◆5 whenever their track is raced from the Hub.</p>
+    </div>
+  );
+}

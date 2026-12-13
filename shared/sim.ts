@@ -1,0 +1,318 @@
+// ── Deterministic race simulation (shared by client prediction & server) ──
+// Fixed-step, pure math, no rendering dependencies. The authoritative server
+// steps this; the client steps a prediction copy for the local player and
+// reconciles against server snapshots. Clients only ever send inputs
+// (throttle 0..1, brake, lane-change request) — anti-cheat by construction.
+
+import { TrackSpline, LANE_OFFSET } from './spline.js';
+
+export interface CarStats {
+  topSpeed: number;      // world units / s
+  acceleration: number;  // world units / s² at full trigger
+  grip: number;          // max lateral "g" units before deslotting
+  laneChangeSpeed: number; // lanes per second
+}
+
+export const STOCK_STATS: CarStats = { topSpeed: 34, acceleration: 26, grip: 27, laneChangeSpeed: 1.6 };
+
+/** Stat level 0..10 → derived stats. Upgrades stay inside a fair band (no pay-to-win). */
+export function statsForLevels(top: number, acc: number, grip: number, lane: number): CarStats {
+  return {
+    topSpeed: 30 + top * 1.1,          // 30 … 41
+    acceleration: 22 + acc * 1.6,      // 22 … 38
+    grip: 25 + grip * 1.4,             // 25 … 39
+    laneChangeSpeed: 1.2 + lane * 0.18, // 1.2 … 3.0
+  };
+}
+
+export interface CarInput {
+  throttle: number; // 0..1 analog trigger
+  brake: number;    // 0..1
+  laneChange: boolean; // edge-triggered request this step
+}
+
+export const IDLE_INPUT: CarInput = { throttle: 0, brake: 0, laneChange: false };
+
+export type SimEvent =
+  | { type: 'deslot'; carId: string }
+  | { type: 'reset'; carId: string }
+  | { type: 'lanechange-blocked'; carId: string }
+  | { type: 'lap'; carId: string; lap: number; lapTime: number }
+  | { type: 'finish'; carId: string; position: number };
+
+export interface CarState {
+  id: string;
+  name: string;
+  color: string;
+  stats: CarStats;
+  isAI: boolean;
+  // race state
+  s: number;            // distance along spline (unwrapped; laps derived from it)
+  speed: number;
+  lane: 0 | 1;          // current target lane
+  laneT: number;        // 0..1 progress of an in-flight lane change
+  fromLane: 0 | 1;
+  lateral: number;      // current lateral offset (world units)
+  throttle: number;     // smoothed trigger actually applied
+  deslothed: boolean;
+  deslotTimer: number;  // counts up while off track; auto-reset at 3s
+  gripRatio: number;    // lateral demand / grip limit, for HUD + AI warnings
+  overGripTime: number; // sustained over-limit time before deslotting
+  lap: number;          // completed laps
+  lapStart: number;     // race time at current lap start
+  lastLapTime: number | null;
+  bestLapTime: number | null;
+  finished: boolean;
+  finishTime: number | null;
+  finishPosition: number | null;
+  deslotCount: number;
+  penaltyTime: number;  // accumulated penalties (seconds) added to total time
+  pitIllegalTime: number; // time spent speeding in the pit zone
+  pitVisitedThisLap: boolean;
+  wrongWay: boolean;
+}
+
+export interface RaceConfig {
+  laps: number;
+  weather: 'dry' | 'wet' | 'storm';
+  pitRule: boolean; // Grand Prix: must pass pit zone below the limit each lap
+}
+
+export const WEATHER_GRIP: Record<RaceConfig['weather'], number> = { dry: 1, wet: 0.78, storm: 0.62 };
+export const PIT_SPEED_LIMIT = 9; // world units/s inside the pit zone
+export const DESLOT_AUTO_RESET = 3; // seconds (spec §2.1)
+
+let carCounter = 0;
+
+export class RaceSim {
+  readonly spline: TrackSpline;
+  readonly cars: CarState[] = [];
+  readonly config: RaceConfig;
+  time = 0;
+  started = false;
+  finished = false;
+  events: SimEvent[] = [];
+  private finishCounter = 0;
+
+  constructor(spline: TrackSpline, config: RaceConfig) {
+    this.spline = spline;
+    this.config = config;
+  }
+
+  addCar(name: string, color: string, stats: CarStats, isAI: boolean, gridIndex: number): CarState {
+    const L = this.spline.length;
+    // Grid slots stagger behind the start line (s = 0), alternating lanes.
+    const back = 6 + gridIndex * 5;
+    const s = (((-back) % L) + L) % L;
+    const car: CarState = {
+      id: `car-${++carCounter}`, name, color, stats, isAI,
+      s, speed: 0, lane: (gridIndex % 2) as 0 | 1, laneT: 1, fromLane: (gridIndex % 2) as 0 | 1,
+      lateral: (gridIndex % 2 === 0 ? -LANE_OFFSET : LANE_OFFSET),
+      throttle: 0, deslothed: false, deslotTimer: 0, gripRatio: 0, overGripTime: 0,
+      lap: -1, lapStart: 0, lastLapTime: null, bestLapTime: null,
+      finished: false, finishTime: null, finishPosition: null,
+      deslotCount: 0, penaltyTime: 0, pitIllegalTime: 0, pitVisitedThisLap: false, wrongWay: false,
+    };
+    this.cars.push(car);
+    return car;
+  }
+
+  start() { this.started = true; this.time = 0; for (const c of this.cars) c.lapStart = 0; }
+
+  totalProgress(car: CarState): number {
+    // Unwrapped progress for standings: laps completed * L + s, but before the
+    // first crossing lap=-1 with s near L (grid behind line) → normalise.
+    const L = this.spline.length;
+    let sMod = ((car.s % L) + L) % L;
+    if (car.lap < 0) sMod -= L; // still on the out-lap behind the line
+    return car.lap * L + sMod + L; // +L keeps early values positive; monotonic either way
+  }
+
+  standings(): CarState[] {
+    return [...this.cars].sort((a, b) => {
+      if (a.finished && b.finished) return (a.finishTime ?? 0) - (b.finishTime ?? 0);
+      if (a.finished) return -1;
+      if (b.finished) return 1;
+      return this.totalProgress(b) - this.totalProgress(a);
+    });
+  }
+
+  positionOf(car: CarState): number {
+    return this.standings().indexOf(car) + 1;
+  }
+
+  /** Manual reset (player presses R, or auto after 3 s). −3 s-equivalent penalty. */
+  resetCar(car: CarState) {
+    if (!car.deslothed) return;
+    car.deslothed = false;
+    car.deslotTimer = 0;
+    car.overGripTime = 0;
+    car.speed = 0;
+    car.throttle = 0;
+    car.penaltyTime += 3;
+    // Respawn snapped to the centre of its lane at the nearest spline point
+    // slightly behind where it left the road — but never back across the
+    // start/finish line (that would grant a bogus lap). car.s is unwrapped,
+    // so the relevant boundary is floor(s / L) * L.
+    const L = this.spline.length;
+    let ns = car.s - 4;
+    const boundary = Math.floor(car.s / L) * L;
+    if (car.lap >= 0 && ns < boundary) ns = boundary + 2;
+    car.s = ns;
+    car.laneT = 1;
+    car.fromLane = car.lane;
+    car.lateral = car.lane === 0 ? -LANE_OFFSET : LANE_OFFSET;
+    this.events.push({ type: 'reset', carId: car.id });
+  }
+
+  step(dt: number, inputs: Map<string, CarInput>) {
+    if (!this.started || this.finished) return;
+    this.time += dt;
+    const L = this.spline.length;
+    const gripWeather = WEATHER_GRIP[this.config.weather];
+
+    for (const car of this.cars) {
+      const input = inputs.get(car.id) ?? IDLE_INPUT;
+      const st = car.stats;
+
+      // ── Deslotted: tumbling off-track, waiting for reset ──
+      if (car.deslothed) {
+        car.deslotTimer += dt;
+        car.speed = Math.max(0, car.speed - 40 * dt);
+        if (car.deslotTimer >= DESLOT_AUTO_RESET) this.resetCar(car);
+        continue;
+      }
+
+      // ── Throttle smoothing: the trigger has travel (analog feel) ──
+      const target = input.throttle;
+      const rate = target > car.throttle ? 6 : 14; // pull-in fast, release faster
+      car.throttle += Math.sign(target - car.throttle) * Math.min(Math.abs(target - car.throttle), rate * dt);
+
+      // ── Longitudinal ──
+      const inPit = this.spline.inPitZone(car.s);
+      let topSpeed = st.topSpeed;
+      if (this.config.pitRule && inPit) topSpeed = Math.min(topSpeed, PIT_SPEED_LIMIT + 2);
+      const engine = st.acceleration * car.throttle * Math.max(0, 1 - car.speed / Math.max(1, topSpeed));
+      const brakeForce = 34 * input.brake;
+      const drag = 0.18 * car.speed + 0.004 * car.speed * car.speed;
+      car.speed += (engine - brakeForce - drag) * dt;
+      car.speed = Math.max(0, Math.min(car.speed, topSpeed * 1.05));
+
+      // Pit rule: speeding in the pit zone banks a penalty. (Only active
+      // when the track actually has pit pieces.)
+      if (this.config.pitRule && this.spline.pitZones.length > 0) {
+        car.pitVisitedThisLap = car.pitVisitedThisLap || inPit;
+        if (inPit && car.speed > PIT_SPEED_LIMIT) car.pitIllegalTime += dt;
+      }
+
+      // ── Lane change (only inside lane-changer pieces, spec §2.1) ──
+      if (input.laneChange && car.laneT >= 1) {
+        if (this.spline.inLaneZone(car.s)) {
+          car.fromLane = car.lane;
+          car.lane = (car.lane === 0 ? 1 : 0) as 0 | 1;
+          car.laneT = 0;
+        } else {
+          this.events.push({ type: 'lanechange-blocked', carId: car.id });
+        }
+      }
+      if (car.laneT < 1) {
+        car.laneT = Math.min(1, car.laneT + dt * st.laneChangeSpeed);
+        const e = car.laneT * car.laneT * (3 - 2 * car.laneT); // smoothstep
+        const from = car.fromLane === 0 ? -LANE_OFFSET : LANE_OFFSET;
+        const to = car.lane === 0 ? -LANE_OFFSET : LANE_OFFSET;
+        car.lateral = from + (to - from) * e;
+      } else {
+        car.lateral = car.lane === 0 ? -LANE_OFFSET : LANE_OFFSET;
+      }
+
+      // ── Advance along spline + lap bookkeeping ──
+      const prevS = ((car.s % L) + L) % L;
+      car.s += car.speed * dt;
+      const newS = ((car.s % L) + L) % L;
+      if (car.speed > 0.5) car.wrongWay = false;
+
+      // ── Cornering grip / deslot ──
+      const kappa = this.spline.curvatureAt(car.s);
+      const demand = car.speed * car.speed * kappa;
+      // Banked curves (10° banking in the catalog) carry real extra grip.
+      const banked = this.spline.inBankedZone(car.s);
+      const limit = st.grip * gripWeather * (inPit ? 0.9 : 1) * (banked ? 1.3 : 1);
+      car.gripRatio = limit > 0 ? demand / limit : 0;
+      if (car.gripRatio > 1 && car.speed > 4) {
+        car.overGripTime += dt;
+        // Brief over-limit excursions slide rather than deslot (0.22 s grace).
+        if (car.overGripTime > 0.22) {
+          car.deslothed = true;
+          car.deslotTimer = 0;
+          car.deslotCount++;
+          car.overGripTime = 0;
+          this.events.push({ type: 'deslot', carId: car.id });
+          continue;
+        }
+      } else {
+        car.overGripTime = Math.max(0, car.overGripTime - dt * 2);
+      }
+
+      // ── Start-line crossing ──
+      if (prevS > L * 0.75 && newS < L * 0.25 && car.speed > 0.5) {
+        if (car.lap < 0) {
+          car.lap = 0; car.lapStart = this.time;
+        } else {
+          const lapTime = this.time - car.lapStart;
+          car.lastLapTime = lapTime;
+          if (car.bestLapTime === null || lapTime < car.bestLapTime) car.bestLapTime = lapTime;
+          car.lap++;
+          car.lapStart = this.time;
+          this.events.push({ type: 'lap', carId: car.id, lap: car.lap, lapTime });
+          // Pit penalties apply on every lap including the final one (they
+          // were previously skipped at the finish, so speeding on the last
+          // lap was free). Assessed before finishTime is stamped.
+          if (this.config.pitRule && this.spline.pitZones.length > 0) {
+            if (!car.pitVisitedThisLap) car.penaltyTime += 5;
+            if (car.pitIllegalTime > 0.25) car.penaltyTime += 5;
+            car.pitVisitedThisLap = false;
+            car.pitIllegalTime = 0;
+          }
+          if (car.lap >= this.config.laps && !car.finished) {
+            car.finished = true;
+            car.finishTime = this.time + car.penaltyTime;
+            car.finishPosition = ++this.finishCounter;
+            this.events.push({ type: 'finish', carId: car.id, position: car.finishPosition });
+          }
+        }
+      }
+    }
+
+    if (this.cars.every((c) => c.finished)) this.finished = true;
+  }
+
+  drainEvents(): SimEvent[] {
+    const e = this.events;
+    this.events = [];
+    return e;
+  }
+
+  // ── Serialisation for the network (small, input-trusted DTOs) ──
+  snapshot() {
+    return this.cars.map((c) => ({
+      id: c.id, name: c.name, color: c.color,
+      s: ((c.s % this.spline.length) + this.spline.length) % this.spline.length,
+      speed: c.speed, lateral: c.lateral, lane: c.lane, laneT: c.laneT,
+      deslothed: c.deslothed, lap: c.lap, finished: c.finished,
+      finishTime: c.finishTime, penaltyTime: c.penaltyTime,
+      bestLapTime: c.bestLapTime, deslotCount: c.deslotCount,
+      gripRatio: c.gripRatio, throttle: c.throttle,
+    }));
+  }
+
+  applySnapshotCar(id: string, snap: ReturnType<RaceSim['snapshot']>[number]) {
+    const car = this.cars.find((c) => c.id === id);
+    if (!car) return;
+    car.s = snap.s; car.speed = snap.speed; car.lateral = snap.lateral;
+    car.lane = snap.lane; car.laneT = snap.laneT;
+    car.deslothed = snap.deslothed; car.lap = snap.lap;
+    car.finished = snap.finished; car.finishTime = snap.finishTime;
+    car.penaltyTime = snap.penaltyTime; car.bestLapTime = snap.bestLapTime;
+    car.deslotCount = snap.deslotCount; car.gripRatio = snap.gripRatio;
+  }
+}

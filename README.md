@@ -1,0 +1,191 @@
+# Apex Slots: Web Edition 🏎️
+
+A browser-based, **physics-driven digital slot car racing game** — the tactile
+feel of Scalextric/Carrera on your wooden table, with real-time multiplayer
+and a community track editor. Built to the game design specification:
+spline-bound slot physics, grip-based deslotting, lane changers, a
+snap-to-grid editor with automated validation, an authoritative multiplayer
+server, and a tabletop "macro photography" art direction.
+
+## Quick start
+
+```bash
+npm install
+npm run server   # authoritative game server on :3001 (terminal 1)
+npm run dev      # Vite dev client on :5173     (terminal 2)
+```
+
+Open <http://localhost:5173>. The client proxies `/socket.io` to the game
+server in dev. No server? The lobby detects it and offers offline AI racing.
+
+Production build (client only; serve `dist/` and run the server separately,
+pointing the client at it):
+
+```bash
+npm run build
+```
+
+## How to play
+
+| Input | Action |
+|---|---|
+| `W` / `↑` (hold) | Analog throttle trigger |
+| `S` / `↓` | Brake |
+| `Space` / `A` / `D` | Change lane — **only** inside yellow lane-changer zones |
+| `R` | Reset after deslotting (+3 s; auto-reset after 3 s) |
+| `C` | Camera: broadcast → chase → driver → leader |
+| `Esc` / `P` | Pause |
+| Touch | On-screen GAS / BRAKE / LANE / RESET buttons |
+
+**Grip is the whole game.** Each car computes lateral demand `v²·κ` against
+its grip limit on the spline. The GRIP meter in the HUD shows how close you
+are — exceed it for more than a moment and you **deslot**: the car tumbles
+off the table and you lose time. Full throttle everywhere is a guarantee to
+crash in the first hairpin, exactly like the real thing.
+
+## Default circuits (a progression)
+
+Official tracks escalate from gentle to technical, labelled by difficulty:
+
+1. **Doubled Oval** (Beginner) — folded oval, gentle sweepers, bridge on the way home.
+2. **Plan 1** (Easy) — the guide's opening layout, faithfully rebuilt piece for piece.
+3. **Lamikaya GP** (Medium) — the Kyalami layout (guide Plan 35/3): flowing sweepers and hairpins.
+4. **Lollipop Loop** (Technical) — long oval with a loop-the-loop circle and a bridge return.
+5. **Paperclip Chicane** (Expert) — dented paperclip: banked kink up top, assembled chicane in the dent.
+
+AI drivers use a fraction of their own grip limit (skill-scaled margins,
+early braking, occasional overdrive mistakes) on near-player equipment, so
+races are winnable with clean driving and upgrades pull ahead over time;
+brief over-limit excursions slide for 0.22 s before a deslot. In pit-rule
+races the AI brakes *before* the zone to the limit (compliant, no penalty);
+speeding through the pit zone banks a +5 s penalty assessed at each lap
+crossing — including the final lap.
+
+## Race modes
+
+- **Quick Race** — 2–5 laps vs AI (2–6 racers) on official or your tracks.
+- **Grand Prix** — longer race, weather grip multipliers (Wet ×0.78,
+  Storm ×0.62) and the **pit rule**: cross the blue pit zone below the speed
+  limit every lap or take +5 s.
+- **Time Trial** — solo against the clock; your best lap is stored as a
+  translucent **ghost** you chase on the next run.
+- **Custom Track** — anything from the Track Hub or the editor.
+- **Multiplayer** — private rooms (6-digit codes), quick-match that drops
+  you into an open lobby or auto-starts a race, and **spectator joins**
+  mid-race with unlimited viewers.
+
+## Track Editor & Hub
+
+The editor is modelled on real plastic slot-track sets: tracks are a
+**head-to-tail sequence of catalog pieces**, snapped together like physical
+sections. The catalog (plain functional descriptors, no brand names) has:
+
+- **Straights** — Straight, Starting Straight, Half, Quarter, and Short pieces.
+- **Curves** — Inner (Radius 1), Standard (Radius 2), Outer (Radius 3), their
+  half pieces, the 90° Double Inner, and the 60° **Banked Curve** (10°
+  banking = real extra grip in the physics).
+- **Specials** — the **Changeover** track (lane-change crossover). Chicanes
+  are built by players from standard curve/straight assemblies, as in the
+  guide's plans. Wherever the centreline crosses itself, the later strand
+  is **automatically elevated as a bridge** — no ramp pieces needed
+  (validation checks bridge clearance per crossing). Legacy pieces
+  (pit lane, ramps, Radius 4, …) still load from older saved tracks.
+  Part numbers from the reference catalog (e.g. C151 for the Standard Curve)
+  appear in piece tooltips; piece names stay generic descriptors.
+
+The palette is a searchable, collapsible tile grid (no scrolling hunts).
+Hover a catalog piece to see a dashed **ghost preview** where it will land;
+click to place it after the selected piece. **Simple-layout templates**
+(Doubled Oval, Plan 1, Lamikaya GP, Lollipop Loop, Paperclip Chicane — the
+guide's beginner shapes) load in one click, and your working layout
+autosaves as a draft. The **Build Order** strip
+below the canvas mirrors the physical chain — drag to reorder, flip bend
+direction (`F`), duplicate, delete. Full **undo/redo** (`Ctrl/⌘+Z`,
+`Ctrl/⌘+Shift+Z`) covers every edit. And if the loop won't close by hand,
+**⛓ Finish Circuit** searches for a short run of pieces that links the end
+of your chain cleanly back to the start/finish line (without crossing the
+existing track) and appends it — undoable like everything else. The live
+closure readout (gap distance + heading error) is still there when you
+prefer to close it yourself, exactly like building on the table. **⇄ Reverse**
+flips the whole circuit so start/finish runs the other way.
+
+Every track is validated before it can be raced or published
+(spec §4.2, adapted to sequences):
+
+1. **Loop closure** — the final piece must meet the first within tolerance,
+   with matching heading.
+2. **Lane connectivity** — sequence pieces connect structurally; lane
+   changers are counted (warns if there is no overtaking).
+3. **Minimum length** — 240 world units (≈5¼ m at set scale; the guide's
+   smallest simple plans are ~5.9 m), no spam-click tracks.
+4. **Physics check** — tightest curve radius vs. a ghost car's grip; no
+   impossible corners. Crossings are allowed only as bridges (≥½ level of
+   elevation clearance between strands); same-level crossings are rejected.
+
+Tracks are lightweight JSON: **export/import files, or copy a share link**
+(`#track=…`) that opens the layout straight in the editor. The Hub lists
+official, community, and your published tracks with play counts; creators
+earn ◆5 credits each time their track is raced from the Hub.
+
+## Garage & progression
+
+Earn credits for finishes (win = ◆300 down to ◆30 for 6th, + best-lap and
+record bonuses). Spend them on four upgrade lines — **Top Speed,
+Acceleration, Cornering Grip, Lane Change Speed** (10 levels each, fair
+bands: everything is earnable, no pay-to-win) — and on five car bodies
+(Studio GT, 1967 Grand Prix, Group C Prototype, DTM Tourenwagen, Vortex
+Concept) with paint swatches, on a 3D display rack. Progress persists in
+`localStorage`.
+
+## Architecture
+
+```
+shared/            deterministic core, runs identically on client & server
+  trackModel.ts    piece catalog, sequence walk, closure checks, officials
+  spline.ts        closed Catmull-Rom centreline, curvature κ(s), zones
+  sim.ts           fixed-step RaceSim: throttle, grip/deslot, laps, penalties
+  ai.ts            racing-line AI (curvature braking lookahead, overtakes)
+server/server.ts   Node + Socket.io authoritative server
+src/game/          Three.js tabletop scene, cars, procedural audio, prediction
+src/screens/       Menu, Garage, Editor, Track Hub, Lobby, Race HUD/results
+scripts/simtest.ts headless validation + AI-lap + deslot checks
+scripts/socktest.ts two-client authoritative race to the finish
+```
+
+**Physics:** cars live on the spline as *(distance, lane offset, speed)* —
+no rigid-body engine, per spec. The shared `RaceSim` is pure math:
+the server steps it authoritatively at 60 Hz and broadcasts 18 Hz
+snapshots; clients send **inputs only** (throttle/brake/lane-change edge),
+predict locally, and reconcile against snapshots (anti-cheat by
+construction, spec §3.2). A dropped player is taken over by AI.
+
+Deliberate simplifications vs. the spec's aspirational stack (documented,
+not hidden): Three.js instead of Babylon (spec allows either); the shared
+TypeScript sim instead of a Wasm core (identical client/server code path,
+same determinism guarantees, no toolchain friction); in-memory rooms +
+`localStorage` instead of Postgres/Redis/S3 (single-node deployment);
+CSS vignette instead of a DOF post-pass for the tilt-shift feel.
+
+## Development
+
+```bash
+npm run test:sim        # headless physics/validation checks
+npm run typecheck
+npm run build
+tsx scripts/socktest.ts # needs `npm run server` running; full 2-client race
+```
+
+## Spec coverage map
+
+| Spec section | Status |
+|---|---|
+| §2.1 Slot physics, lane binding, lane changers, deslotting | ✅ |
+| §2.2 Car stats (top speed / accel / grip / lane change) | ✅ upgradeable |
+| §2.3 Quick Race / Grand Prix (weather + pit) / Time Trial ghost / Custom | ✅ |
+| §3.1 6-player lobbies, codes, spectators, quick match | ✅ |
+| §3.2 Authoritative server, prediction, input-only clients | ✅ |
+| §4 Editor grid, elevation, ghost preview, §4.2 validation, JSON/URL sharing, Hub | ✅ |
+| §5 Three.js, spline physics, React UI, Socket.io server | ✅ (see simplifications) |
+| §6 Macro-photography tabletop, warm light, procedural “ASMR” audio | ✅ |
+| §7 Garage rack, bodies/decals-by-paint, no pay-to-win | ✅ (no battle pass) |
+| §8 Phases 1–3 | ✅ playable end-to-end |

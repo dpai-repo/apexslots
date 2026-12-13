@@ -1,0 +1,217 @@
+import { useEffect, useRef, useState } from 'react';
+import { io, Socket } from 'socket.io-client';
+import { TrackDefinition, officialTracks } from '../../shared/trackModel.js';
+import { SaveData } from '../store/save.js';
+import { CarStats, statsForLevels } from '../../shared/sim.js';
+import { bodyById } from '../game/bodies.js';
+import { RacerSetup, Weather } from '../game/types.js';
+
+export interface OnlineSession {
+  socket: Socket;
+  code: string;
+  track: TrackDefinition;
+  laps: number;
+  weather: Weather;
+  racers: RacerSetup[];
+  playerIndex: number;
+  serverCarIds: string[];
+  spectator: boolean;
+}
+
+interface LobbySeat {
+  slot: number; name: string; color: string; ready: boolean;
+  connected: boolean; isAI: boolean; you: boolean;
+}
+interface LobbyData {
+  code: string; hostId: string; laps: number; weather: Weather;
+  trackName: string; trackId: string; seats: LobbySeat[];
+}
+
+interface Props {
+  save: SaveData;
+  onExit: () => void;
+  onStartOnline: (session: OnlineSession) => void;
+  onStartOffline: (track: TrackDefinition, laps: number, weather: Weather) => void;
+}
+
+const OFFICIAL = officialTracks();
+
+export default function Lobby(props: Props) {
+  const socketRef = useRef<Socket | null>(null);
+  const startedRef = useRef(false);
+  const [status, setStatus] = useState<'connecting' | 'online' | 'offline'>('connecting');
+  const [lobby, setLobby] = useState<LobbyData | null>(null);
+  const [code, setCode] = useState('');
+  const [joinCode, setJoinCode] = useState('');
+  const [trackId, setTrackId] = useState(OFFICIAL[0].id);
+  const [laps, setLaps] = useState(3);
+  const [weather, setWeather] = useState<Weather>('dry');
+  const [msg, setMsg] = useState<string | null>(null);
+  const [myReady, setMyReady] = useState(false);
+  const mySocketId = useRef<string>('');
+
+  useEffect(() => {
+    const socket = io('/', { transports: ['websocket', 'polling'], timeout: 6000 });
+    socketRef.current = socket;
+    socket.on('connect', () => { setStatus('online'); mySocketId.current = socket.id ?? ''; setMsg(null); });
+    socket.on('connect_error', () => setStatus('offline'));
+    socket.on('disconnect', () => { if (!startedRef.current) setStatus('offline'); });
+    socket.on('room-created', ({ code: c, playerId }) => { setCode(c); mySocketId.current = playerId; });
+    socket.on('room-joined', ({ code: c, playerId }) => { setCode(c); mySocketId.current = playerId; });
+    socket.on('lobby', (data: LobbyData) => {
+      setLobby(data);
+      setCode(data.code);
+      setTrackId(data.trackId);
+      setLaps(data.laps);
+      setWeather(data.weather);
+      const me = data.seats.find((s) => s.you);
+      if (me) setMyReady(me.ready);
+    });
+    socket.on('error-msg', (m: string) => setMsg(m));
+    socket.on('race-start', (payload: {
+      track: TrackDefinition; laps: number; weather: Weather;
+      carIds: string[]; mySlot: number;
+      grid: Array<{ name: string; color: string; isAI: boolean }>;
+    }) => {
+      startedRef.current = true;
+      const playerStats: CarStats = (() => {
+        const u = props.save.upgrades;
+        const base = statsForLevels(u.top, u.acc, u.grip, u.lane);
+        const mods = bodyById(props.save.selectedBody).mods;
+        return { ...base, topSpeed: base.topSpeed + mods.top, grip: base.grip + mods.grip, acceleration: base.acceleration + mods.acc };
+      })();
+      const spectator = payload.mySlot < 0;
+      const racers: RacerSetup[] = payload.grid.map((g, i) => ({
+        name: g.name, color: g.color, isAI: spectator ? true : g.isAI,
+        stats: i === payload.mySlot ? playerStats : g.isAI ? statsForLevels(2, 2, 2, 2) : statsForLevels(4, 4, 4, 4),
+        body: i === payload.mySlot ? props.save.selectedBody : 'studio-gt',
+      }));
+      props.onStartOnline({
+        socket, code: code || '', track: payload.track, laps: payload.laps, weather: payload.weather,
+        racers, playerIndex: Math.max(0, payload.mySlot), serverCarIds: payload.carIds, spectator,
+      });
+    });
+    return () => {
+      if (!startedRef.current) socket.disconnect();
+      socketRef.current = null;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const levels = (): [number, number, number, number] => {
+    const u = props.save.upgrades;
+    return [u.top, u.acc, u.grip, u.lane];
+  };
+
+  const create = () => {
+    socketRef.current?.emit('create-room', { name: props.save.name, levels: levels(), trackId, laps, weather });
+  };
+  const join = () => {
+    socketRef.current?.emit('join-room', { code: joinCode.toUpperCase().trim(), name: props.save.name, levels: levels() });
+  };
+  const isHost = lobby?.seats.find((s) => s.you) ? lobby.hostId === mySocketId.current || lobby.seats.findIndex((s) => s.you) === 0 : false;
+  const mySeat = lobby?.seats.find((s) => s.you);
+
+  const offlineRace = () => {
+    const track = OFFICIAL.find((t) => t.id === trackId) ?? OFFICIAL[0];
+    props.onStartOffline(track, laps, weather);
+  };
+
+  return (
+    <div className="screen">
+      <header className="screen-head">
+        <button className="btn" onClick={props.onExit}>← Menu</button>
+        <div className="head-title">
+          <h1>Multiplayer Lobby</h1>
+          <p>Up to 6 racers · private rooms with 6-digit codes · server-authoritative racing</p>
+        </div>
+        <div className={`conn-chip ${status}`}>{status === 'online' ? '● Server connected' : status === 'connecting' ? '● Connecting…' : '● Server offline'}</div>
+      </header>
+
+      {msg && <div className="inline-alert">⚠ {msg}</div>}
+      {status === 'offline' && (
+        <div className="offline-note panel">
+          <p><b>No game server reachable.</b> Start one with <code>npm run server</code> (port 3001, proxied by Vite in dev) — or just race the AI offline right now:</p>
+          <button className="btn btn-primary" onClick={offlineRace}>Race offline vs AI</button>
+        </div>
+      )}
+
+      <div className="lobby-layout">
+        <section className="panel">
+          <h2>Create or join</h2>
+          <label className="field-label">Track
+            <select value={trackId} disabled={!isHost && !!lobby} onChange={(e) => { setTrackId(e.target.value); if (isHost) socketRef.current?.emit('set-track', e.target.value); }}>
+              {OFFICIAL.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
+            </select>
+          </label>
+          <div className="row-gap">
+            <label className="field-label grow">Laps
+              <select value={laps} disabled={!isHost && !!lobby} onChange={(e) => setLaps(Number(e.target.value))}>
+                {[1, 2, 3, 4, 5, 6, 8].map((n) => <option key={n} value={n}>{n} laps</option>)}
+              </select>
+            </label>
+            <label className="field-label grow">Weather
+              <select value={weather} disabled={!isHost && !!lobby} onChange={(e) => setWeather(e.target.value as Weather)}>
+                <option value="dry">Dry</option>
+                <option value="wet">Wet</option>
+                <option value="storm">Storm</option>
+              </select>
+            </label>
+          </div>
+          <p className="fine-print">Weather sets grip (Wet ×0.78, Storm ×0.62) and enables the Grand Prix pit rule on the server.</p>
+          <button className="btn btn-primary btn-block" disabled={status !== 'online' || !!lobby} onClick={create}>Create private room</button>
+          <button className="btn btn-block" disabled={status !== 'online' || !!lobby} onClick={() => { setMsg('Searching for racers… you will be dropped into an open lobby, or a race will start shortly.'); socketRef.current?.emit('quick-match', { name: props.save.name, levels: levels(), laps, weather }); }}>
+            ⚡ Quick match — jump into a race
+          </button>
+          <p className="fine-print">Already racing? Join any room code mid-race to spectate live (press C to change camera).</p>
+          <div className="row-gap" style={{ marginTop: 12 }}>
+            <input className="code-input" placeholder="6-DIGIT CODE" maxLength={6} value={joinCode}
+              onChange={(e) => setJoinCode(e.target.value.toUpperCase())}
+              onKeyDown={(e) => { if (e.key === 'Enter') join(); }} />
+            <button className="btn" disabled={status !== 'online' || !!lobby || joinCode.length < 4} onClick={join}>Join room</button>
+          </div>
+          {!lobby && <p className="fine-print">Tip: create a room, share the code, and friends join from their Lobby screen.</p>}
+        </section>
+
+        <section className="panel">
+          <h2>Room {code ? <span className="room-code">{code}</span> : '—'}</h2>
+          {lobby ? (
+            <>
+              <div className="seat-list">
+                {Array.from({ length: 6 }, (_, i) => {
+                  const seat = lobby.seats[i];
+                  return (
+                    <div key={i} className={`seat-row ${seat ? '' : 'empty'}`}>
+                      <span className="seat-slot">P{i + 1}</span>
+                      {seat ? (
+                        <>
+                          <span className="standing-dot" style={{ background: seat.color }} />
+                          <span className="seat-name">{seat.name}{seat.you ? ' (you)' : ''}</span>
+                          <span className="seat-state">{seat.isAI ? '🤖 AI' : seat.connected ? (seat.ready ? 'Ready ✓' : 'Waiting…') : 'AI takeover'}</span>
+                        </>
+                      ) : <span className="seat-name dim">Open slot</span>}
+                    </div>
+                  );
+                })}
+              </div>
+              <div className="seat-actions">
+                <button className={`btn ${myReady ? 'btn-primary' : ''}`} onClick={() => { const v = !myReady; setMyReady(v); socketRef.current?.emit('set-ready', v); }}>
+                  {myReady ? 'Ready ✓' : 'Mark ready'}
+                </button>
+                {isHost && (
+                  <>
+                    <button className="btn" onClick={() => socketRef.current?.emit('add-bots', 6)}>Fill with AI bots</button>
+                    <button className="btn btn-primary" disabled={lobby.seats.length < 1} onClick={() => socketRef.current?.emit('start-race')}>Start race</button>
+                  </>
+                )}
+              </div>
+              <p className="fine-print">{lobby.trackName} · {lobby.laps} laps · {lobby.weather} · Host starts when ready. If a player drops, AI takes over their car.</p>
+            </>
+          ) : (
+            <p className="fine-print">Create a room or join with a code to see seats here. Racers who drop mid-race are taken over by AI so the show never stops.</p>
+          )}
+        </section>
+      </div>
+    </div>
+  );
+}

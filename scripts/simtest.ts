@@ -1,0 +1,134 @@
+// Headless checks: official tracks validate, AI can complete laps,
+// full-throttle driving deslots, lane zones gate lane changes.
+import { officialTracks, starterTrack, makeTrack, piece, planFinish, validateTrack, walkSequence } from '../shared/trackModel.js';
+import { TrackSpline, fullValidation } from '../shared/spline.js';
+import { RaceSim, STOCK_STATS, statsForLevels } from '../shared/sim.js';
+import { AiDriver } from '../shared/ai.js';
+
+let failures = 0;
+const check = (name: string, cond: boolean, extra = '') => {
+  console.log(`${cond ? 'PASS' : 'FAIL'}  ${name} ${extra}`);
+  if (!cond) failures++;
+};
+
+const tracks = [...officialTracks(), starterTrack()];
+for (const t of tracks) {
+  const v = fullValidation(t);
+  check(`validate ${t.name}`, v.ok, v.ok ? `len=${Math.round(v.lapLength)} tightest=${v.tightestRadius.toFixed(1)}` : v.issues.join('; '));
+}
+
+for (const t of officialTracks()) {
+  const spline = new TrackSpline(t);
+  const sim = new RaceSim(spline, { laps: 2, weather: 'dry', pitRule: false });
+  const drivers = new Map<string, AiDriver>();
+  for (let i = 0; i < 6; i++) {
+    const car = sim.addCar(`AI${i}`, '#888', statsForLevels(2, 2, 2, 2), true, i);
+    drivers.set(car.id, new AiDriver(0.85));
+  }
+  sim.start();
+  const dt = 1 / 60;
+  let steps = 0;
+  while (!sim.finished && steps < 60 * 300) {
+    const inputs = new Map([...drivers.entries()].map(([id, d]) => {
+      const car = sim.cars.find((c) => c.id === id)!;
+      return [id, d.drive(sim, car, dt)];
+    }));
+    sim.step(dt, inputs);
+    steps++;
+  }
+  const finished = sim.cars.every((c) => c.finished);
+  check(`AI finishes 2 laps: ${t.name}`, finished, `time=${sim.time.toFixed(1)}s deslots=${sim.cars.map((c) => c.deslotCount).join(',')}`);
+  check(`AI no stuck cars: ${t.name}`, !sim.cars.some((c) => c.speed < 0.1 && !c.finished && !c.deslothed), '');
+}
+
+// Full throttle everywhere should deslot in the first tight corner.
+{
+  const spline = new TrackSpline(officialTracks()[0]);
+  const sim = new RaceSim(spline, { laps: 3, weather: 'dry', pitRule: false });
+  const car = sim.addCar('Maniac', '#f00', STOCK_STATS, false, 0);
+  sim.start();
+  let deslothed = false;
+  for (let i = 0; i < 60 * 30; i++) {
+    sim.step(1 / 60, new Map([[car.id, { throttle: 1, brake: 0, laneChange: false }]]));
+    if (car.deslothed) { deslothed = true; break; }
+  }
+  check('full-throttle deslots', deslothed, `speed=${car.speed.toFixed(1)} gripRatio=${car.gripRatio.toFixed(2)}`);
+}
+
+// Lane change outside a zone is blocked, inside works (event scan by zone membership).
+{
+  const spline = new TrackSpline(officialTracks()[0]);
+  check('track has lane zones', spline.laneZones.length > 0, JSON.stringify(spline.laneZones.map((z) => [Math.round(z.start), Math.round(z.end)])));
+  const midZone = spline.laneZones[0];
+  const mid = (midZone.start + 5) % spline.length;
+  check('inLaneZone mid-zone', spline.inLaneZone(mid));
+  const outside = (midZone.end + 30) % spline.length;
+  check('inLaneZone outside', !spline.inLaneZone(outside));
+}
+
+// Pit rule: compliant AI pays nothing; a deliberate speeder pays +5s —
+// including on a 1-lap race (final-lap penalties were previously skipped).
+// Uses a legacy pit-piece rectangle (page-3 catalog has no pit piece).
+{
+  const pitTrack = makeTrack('Pit Test', 'test', [
+    piece('straight'), piece('straight'), piece('straight'),
+    piece('curve-r2-45'), piece('curve-r2-45'),
+    piece('straight'), piece('straight'),
+    piece('curve-r2-45'), piece('curve-r2-45'),
+    piece('pit-straight'), piece('straight'), piece('straight'), piece('straight-half'),
+    piece('curve-r2-45'), piece('curve-r2-45'),
+    piece('straight'), piece('straight'),
+    piece('curve-r2-45'), piece('curve-r2-45'),
+  ]);
+  const spline = new TrackSpline(pitTrack);
+  check('pit test track has pit zone', spline.pitZones.length > 0, JSON.stringify(spline.pitZones.map((z) => [Math.round(z.start), Math.round(z.end)])));
+  const sim = new RaceSim(spline, { laps: 1, weather: 'dry', pitRule: true });
+  const good = sim.addCar('Compliant', '#0f0', statsForLevels(2, 2, 2, 2), true, 0);
+  const bad = sim.addCar('Speeder', '#f00', statsForLevels(2, 2, 2, 2), true, 1);
+  const drivers = new Map<string, AiDriver>([[good.id, new AiDriver(0.85)], [bad.id, new AiDriver(0.85)]]);
+  sim.start();
+  const dt = 1 / 60;
+  let steps = 0;
+  while (!sim.finished && steps < 60 * 240) {
+    const inputs = new Map<string, { throttle: number; brake: number; laneChange: boolean }>();
+    for (const car of sim.cars) {
+      const inp = drivers.get(car.id)!.drive(sim, car, dt);
+      if (car === bad && spline.inPitZone(car.s)) inputs.set(car.id, { throttle: 1, brake: 0, laneChange: false });
+      else inputs.set(car.id, inp);
+    }
+    sim.step(dt, inputs);
+    steps++;
+  }
+  check('pit race finished', sim.finished, `t=${sim.time.toFixed(1)}`);
+  check('compliant AI: no pit penalty', Math.round(good.penaltyTime) === 0, `penalty=${good.penaltyTime} illegal=${good.pitIllegalTime.toFixed(2)}`);
+  check('pit speeder penalized (incl. final lap)', bad.penaltyTime >= 5, `penalty=${bad.penaltyTime}`);
+}
+
+// Finish Circuit planner: cut tails on two officials must re-close validly
+// (with any crossings auto-bridged, never clashing).
+{
+  for (const t of officialTracks()) {
+    const cut = { ...t, pieces: t.pieces.slice(0, -6) };
+    const plan = planFinish(cut);
+    const done = plan ? { ...cut, pieces: [...cut.pieces, ...plan] } : null;
+    const v = done ? validateTrack(done) : null;
+    check(`planFinish closes ${t.name}`, !!plan && !!v?.ok && v.clashCrossings === 0,
+      plan ? `+${plan.length} gap=${v!.closureError.toFixed(2)} bridged=${v!.bridgedCrossings}` : 'no plan');
+  }
+}
+
+// Empty / single-piece tracks must not crash the walk (Clear canvas regression).
+{
+  try {
+    const w = walkSequence(makeTrack('Empty', 'test', []));
+    const v = validateTrack(makeTrack('Empty', 'test', []));
+    check('empty track walks safely', w.points.length === 0 && w.closureError === 0 && !v.ok, v.issues.join('; '));
+    const one = walkSequence(makeTrack('One', 'test', [piece('straight')]));
+    check('single-piece walk ok', one.points.length >= 2 && one.endX === 16, `endX=${one.endX}`);
+  } catch (e) {
+    check('empty track walks safely', false, String(e));
+  }
+}
+
+console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`);
+process.exit(failures ? 1 : 0);

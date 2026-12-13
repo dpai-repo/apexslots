@@ -1,0 +1,95 @@
+// ── AI opponents (spec Phase 2) ────────────────────────────────────────────
+// Simple racing-line drivers: they look ahead along the spline, brake for
+// curvature they cannot hold at their grip limit (with a personal safety
+// margin), and change lanes inside lane-changer zones to overtake.
+
+import { RaceSim, CarState, CarInput } from './sim.js';
+import { LANE_OFFSET } from './spline.js';
+
+export class AiDriver {
+  private laneCooldown = 0;
+  private aggression: number; // corner-speed factor vs. the car's own grip limit
+  private gripMargin: number; // fraction of the car's grip the driver plans to use
+  private brakeDecel: number; // assumed comfortable decel in the lookahead model
+  private clock = 0;
+  private overdriveUntil = -1;
+
+  constructor(skill = 0.9) {
+    // Wider, beatable spread: cautious drivers use ~79% of their grip and
+    // brake early; the best use ~88% and brake later. Humans can use 100%.
+    this.aggression = 0.68 + skill * 0.2;
+    this.gripMargin = 0.8 + skill * 0.08;
+    this.brakeDecel = 10 + skill * 4;
+  }
+
+  drive(sim: RaceSim, car: CarState, dt: number): CarInput {
+    this.laneCooldown -= dt;
+    this.clock += dt;
+    const spline = sim.spline;
+    // Occasional human moments: a brief overdrive (carrying too much speed)
+    // that can tip the car over its limit on a tight bend.
+    if (this.clock > this.overdriveUntil && Math.random() < dt * 0.035) {
+      this.overdriveUntil = this.clock + 1.1;
+    }
+    const overdrive = this.clock < this.overdriveUntil ? 1.14 : 1;
+    const gripLimit = car.stats.grip * this.gripMargin * overdrive;
+
+    // Feasible speed through the upcoming corner complex: scan ahead and
+    // require we can slow for the tightest point within braking distance.
+    // Lookahead window grows with speed.
+    const lookAhead = 14 + car.speed * 1.35;
+    let targetSpeed = car.stats.topSpeed;
+    const steps = 26;
+    for (let i = 0; i <= steps; i++) {
+      const ahead = (i / steps) * lookAhead;
+      // Pit rule: brake *before* the zone, not inside it — treat the pit
+      // limit like a corner speed at the zone entry.
+      if (sim.config.pitRule && spline.inPitZone(car.s + ahead)) {
+        const pitAllowed = Math.sqrt(8.5 * 8.5 + 2 * this.brakeDecel * Math.max(0, ahead - 2));
+        if (pitAllowed < targetSpeed) targetSpeed = pitAllowed;
+      }
+      const kappa = spline.curvatureAt(car.s + ahead);
+      if (kappa < 1e-4) continue;
+      const cornerSpeed = Math.sqrt(gripLimit / kappa) * this.aggression;
+      // Speed we may carry at this point and still brake down to cornerSpeed
+      // by the time we reach it (comfortable decel by driver skill).
+      const allowedHere = Math.sqrt(cornerSpeed * cornerSpeed + 2 * this.brakeDecel * Math.max(0, ahead - 2));
+      if (allowedHere < targetSpeed) targetSpeed = allowedHere;
+    }
+
+    let throttle = 0;
+    let brake = 0;
+    if (car.speed < targetSpeed - 0.4) throttle = Math.min(1, (targetSpeed - car.speed) / 6 + 0.35);
+    else if (car.speed > targetSpeed + 1.2) brake = Math.min(1, (car.speed - targetSpeed) / 8);
+
+    // Pit rule compliance for Grand Prix AI.
+    if (sim.config.pitRule && spline.inPitZone(car.s) && car.speed > 8) { throttle = 0; brake = 0.8; }
+
+    // Overtaking: slower car ahead in my lane within reach + a lane zone near.
+    let laneChange = false;
+    if (this.laneCooldown <= 0 && car.laneT >= 1 && !car.deslothed) {
+      const L = spline.length;
+      let blocked = false;
+      for (const other of sim.cars) {
+        if (other === car) continue;
+        let gap = (((other.s - car.s) % L) + L) % L;
+        if (gap > L / 2) gap -= L; // signed gap, ahead positive
+        const otherLane = other.lane;
+        if (gap > 2 && gap < 16 && otherLane === car.lane && other.speed < car.speed + 3 && !other.deslothed) {
+          blocked = true; break;
+        }
+      }
+      const inZoneNow = spline.inLaneZone(car.s);
+      const zoneSoon = spline.inLaneZone(car.s + 10);
+      if (blocked && (inZoneNow || zoneSoon)) {
+        laneChange = true;
+        this.laneCooldown = 1.6;
+      }
+    }
+
+    // Occasionally the "other lane" is blocked too — stay put. (Deslots still
+    // happen if the margin is misjudged on a tight hairpin at 100% skill.)
+    void LANE_OFFSET;
+    return { throttle, brake, laneChange };
+  }
+}
