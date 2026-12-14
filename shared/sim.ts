@@ -105,7 +105,9 @@ export class RaceSim {
   addCar(name: string, color: string, stats: CarStats, isAI: boolean, gridIndex: number): CarState {
     const L = this.spline.length;
     // Grid slots stagger behind the start line (s = 0), alternating lanes.
-    const back = 6 + gridIndex * 5;
+    // Spacing is tight (2.6u) so a full 6-car grid fits within one
+    // full-length starting straight behind the line.
+    const back = 1.5 + gridIndex * 2.6;
     const s = (((-back) % L) + L) % L;
     const car: CarState = {
       id: `car-${++carCounter}`, name, color, stats, isAI,
@@ -144,8 +146,13 @@ export class RaceSim {
     return this.standings().indexOf(car) + 1;
   }
 
-  /** Manual reset (player presses R, or auto after 3 s). −3 s-equivalent penalty. */
-  resetCar(car: CarState) {
+  /**
+   * Reset a deslotted car back onto its slot. Manual resets (player presses
+   * R / tap RESET, or the server's reset-request) cost +3 s — resetting
+   * instantly must never beat waiting out the auto-reset. Cars that wait
+   * for the 3 s auto-reset are reset free (`penalize = false`).
+   */
+  resetCar(car: CarState, penalize = true) {
     if (!car.deslothed) return;
     car.deslothed = false;
     car.deslotTimer = 0;
@@ -154,7 +161,7 @@ export class RaceSim {
     car.overGripTime = 0;
     car.speed = 0;
     car.throttle = 0;
-    car.penaltyTime += 3;
+    if (penalize) car.penaltyTime += 3;
     // Respawn snapped to the centre of its lane at the nearest spline point
     // slightly behind where it left the road — but never back across the
     // start/finish line (that would grant a bogus lap). car.s is unwrapped,
@@ -186,7 +193,7 @@ export class RaceSim {
         car.speed = Math.max(0, car.speed - 40 * dt);
         car.slipAngle *= Math.exp(-4 * dt);
         car.drift = Math.min(1, Math.abs(car.slipAngle) / MAX_SLIP);
-        if (car.deslotTimer >= DESLOT_AUTO_RESET) this.resetCar(car);
+        if (car.deslotTimer >= DESLOT_AUTO_RESET) this.resetCar(car, false); // waiting it out is free
         continue;
       }
 

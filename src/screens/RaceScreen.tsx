@@ -223,7 +223,7 @@ export default function RaceScreen(props: Props) {
       {hud?.deslothed && !results && !props.spectator && (
         <div className="deslot-overlay">
           <div className="deslot-title">💥 DESLOTTED</div>
-          <div>Press <b>R</b> or tap RESET — auto-reset in {Math.max(0, 3 - hud.deslotTimer).toFixed(1)}s (+3s penalty)</div>
+          <div>Press <b>R</b> / tap RESET to reset now (<b>+3s penalty</b>) — or wait {Math.max(0, 3 - hud.deslotTimer).toFixed(1)}s for a <b>free</b> auto-reset</div>
         </div>
       )}
 

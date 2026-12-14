@@ -41,6 +41,23 @@ for (const t of templateTracks()) {
   check('startHeading preserves lap length', Math.abs(s1 - s0) < 15, `${s0.toFixed(0)} vs ${s1.toFixed(0)}`);
 }
 
+// Starting grid: all six slots sit on the starting straight (C168) behind
+// the line — never wrapped onto the corner before it.
+for (const t of officialTracks()) {
+  const spline = new TrackSpline(t);
+  const sim = new RaceSim(spline, { laps: 1, weather: 'dry', pitRule: false });
+  const L = spline.length;
+  let ok = true;
+  for (let i = 0; i < 6; i++) {
+    const car = sim.addCar(`G${i}`, '#888', STOCK_STATS, true, i);
+    const behind = L - (((car.s % L) + L) % L);
+    // <=16.5u behind the line = on the C168 piece; curvature threshold allows
+    // smoothing bleed from the corners adjoining the straight (max ~0.031).
+    if (behind < 1 || behind > 16.5 || spline.curvatureAt(car.s) > 0.04) ok = false;
+  }
+  check(`grid sits on starting straight: ${t.name}`, ok);
+}
+
 // Banking: signed curvature exists both ways; bank angle is smooth & bounded.
 {
   const spline = new TrackSpline(officialTracks()[0]);
@@ -97,6 +114,22 @@ for (const t of officialTracks()) {
   }
   check('full-throttle deslots', deslothed, `speed=${car.speed.toFixed(1)} gripRatio=${car.gripRatio.toFixed(2)}`);
   check('slip angle develops before deslot', maxDrift > 0.2, `maxDrift=${maxDrift.toFixed(2)}`);
+}
+
+// Reset penalties: manual reset (R) costs +3 s; waiting for the 3 s
+// auto-reset is free — so barreling in and tapping R is never the fast line.
+{
+  const spline = new TrackSpline(officialTracks()[0]);
+  const sim = new RaceSim(spline, { laps: 3, weather: 'dry', pitRule: false });
+  const car = sim.addCar('Resetter', '#f00', STOCK_STATS, false, 0);
+  sim.start();
+  car.deslothed = true;
+  sim.resetCar(car); // manual (default penalized)
+  check('manual reset penalized +3s', car.penaltyTime === 3 && !car.deslothed, `penalty=${car.penaltyTime}`);
+  car.deslothed = true;
+  car.deslotTimer = 2.99;
+  sim.step(1 / 60, new Map([[car.id, { throttle: 0, brake: 0, laneChange: false }]]));
+  check('auto-reset after timer is free', !car.deslothed && car.penaltyTime === 3, `penalty=${car.penaltyTime}`);
 }
 
 // Lane change outside a zone is blocked, inside works (event scan by zone membership).

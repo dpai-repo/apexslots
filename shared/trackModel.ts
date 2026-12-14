@@ -413,11 +413,25 @@ export function walkSequence(def: TrackDefinition): SequenceWalk {
   };
 }
 
-/** Rotate the piece list so a Starting Straight (if any) begins the lap. */
+/**
+ * Rotate the piece list so the lap begins just AFTER the start/finish
+ * straight: spline s=0 (the start/finish line) sits at the downstream end
+ * of the Starting Straight (C168), so the starting grid forms behind the
+ * line ON that straight instead of wrapping onto the preceding corner.
+ * Falls back to the end of the first full-length straight, else unchanged.
+ */
 export function rotateToStartingStraight(def: TrackDefinition): TrackDefinition {
-  const idx = def.pieces.findIndex((p) => p.kind === 'starting-straight');
-  if (idx <= 0) return def;
-  return { ...def, pieces: [...def.pieces.slice(idx), ...def.pieces.slice(0, idx)] };
+  let idx = def.pieces.findIndex((p) => p.kind === 'starting-straight');
+  if (idx < 0) {
+    idx = def.pieces.findIndex((p) => {
+      const e = catalogByKey(p.kind);
+      return e.kind === 'straight' && (e.length ?? 0) >= STRAIGHT_LEN;
+    });
+  }
+  if (idx < 0) return def;
+  const start = (idx + 1) % def.pieces.length;
+  if (start === 0) return def; // start straight already ends at the loop origin
+  return { ...def, pieces: [...def.pieces.slice(start), ...def.pieces.slice(0, start)] };
 }
 
 function applyAutoBridges(points: ControlPoint[]): void {

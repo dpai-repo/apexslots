@@ -107,9 +107,9 @@ export default function GameCanvas(props: Props) {
       return v;
     });
 
-    // Ghost (time-trial best lap replay)
+    // Ghost (time-trial best lap replay — time trial ONLY, never in races)
     let ghostVisual: CarVisual | null = null;
-    if (p.ghost && p.ghost.samples.length > 2) {
+    if (p.mode === 'timetrial' && p.ghost && p.ghost.samples.length > 2) {
       ghostVisual = buildCarMesh('studio-gt', '#35d5ff', 0, true);
       ghostVisual.group.visible = false;
       scene.add(ghostVisual.group);
@@ -169,7 +169,7 @@ export default function GameCanvas(props: Props) {
           if (sd && !serverDeslothed) {
             serverDeslotSince = performance.now();
             audio.crash();
-            message = 'DESLOTTED! Press R to reset (+3s)';
+            message = 'DESLOTTED! R resets now (+3s) — wait for the free auto-reset';
             messageUntil = performance.now() + 3500;
           }
           serverDeslothed = sd;
@@ -318,7 +318,7 @@ export default function GameCanvas(props: Props) {
         for (const ev of sim.drainEvents()) {
           if (!onlineUi && ev.type === 'deslot' && ev.carId === playerCar.id) {
             audio.crash();
-            message = 'DESLOTTED! Press R to reset (+3s)';
+            message = 'DESLOTTED! R resets now (+3s) — wait for the free auto-reset';
             messageUntil = now + 3500;
           } else if (!onlineUi && ev.type === 'lanechange-blocked' && ev.carId === playerCar.id) {
             message = 'No lane-change crossover here — find the yellow chevrons!';
@@ -328,7 +328,7 @@ export default function GameCanvas(props: Props) {
             messageUntil = now + 1600;
           } else if (ev.type === 'lap' && ev.carId === playerCar.id) {
             audio.beep(false);
-            if (bestSessionLap === null || ev.lapTime < bestSessionLap) {
+            if (p.mode === 'timetrial' && (bestSessionLap === null || ev.lapTime < bestSessionLap)) {
               if (recording.length > 10) {
                 bestSessionLap = ev.lapTime;
                 propsRef.current.onGhostLap({ trackId: p.track.id, lapTime: ev.lapTime, samples: [...recording] });
@@ -338,9 +338,9 @@ export default function GameCanvas(props: Props) {
           }
         }
 
-        // ghost recording (player lap)
+        // ghost recording (player lap) — time trial only
         recordTimer += dt;
-        if (playerCar.lap >= 0 && !playerCar.deslothed && recordTimer >= 0.08) {
+        if (p.mode === 'timetrial' && playerCar.lap >= 0 && !playerCar.deslothed && recordTimer >= 0.08) {
           recordTimer = 0;
           const L = spline.length;
           recording.push({

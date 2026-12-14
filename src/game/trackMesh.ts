@@ -227,8 +227,8 @@ export function buildTrackScene(def: TrackDefinition, spline: TrackSpline): Trac
     group.add(skirt);
   }
 
-  // ── Start/finish line + gantry ──
-  const s0 = spline.sampleAt(2);
+  // ── Start/finish line + gantry ── (just before s=0, on the starting straight)
+  const s0 = spline.sampleAt(spline.length - 1.5);
   const heading0 = Math.atan2(s0.tx, s0.tz);
   const line = new THREE.Mesh(
     new THREE.PlaneGeometry(ROAD_HALF * 2, 2.2),
@@ -319,8 +319,8 @@ export function buildTrackScene(def: TrackDefinition, spline: TrackSpline): Trac
     return g;
   };
   {
-    const startSmp = spline.sampleAt(8);
-    const startIdx = Math.round(8 / spline.spacing);
+    const startSmp = spline.sampleAt(spline.length - 8);
+    const startIdx = Math.round((spline.length - 8) / spline.spacing);
     for (const side of [-1, 1]) {
       const px = startSmp.x + startSmp.px * side * (ROAD_HALF + 4.3);
       const pz = startSmp.z + startSmp.pz * side * (ROAD_HALF + 4.3);
@@ -346,7 +346,7 @@ export function buildTrackScene(def: TrackDefinition, spline: TrackSpline): Trac
     const parkedCols = ['#e3402e', '#2e7fe3', '#f2b705', '#37b24d'];
     const parkedBodies = ['studio-gt', 'dtm', 'groupc', 'classic-f1'];
     for (let k = 0; k < 4; k++) {
-      const sDistKm = 12 + k * 5.4;
+      const sDistKm = spline.length - 15 + k * 4.6; // beside the starting straight, before the line
       const s = spline.sampleAt(sDistKm);
       const lat = -(ROAD_HALF + 3.1); // left of the start straight, on the table
       const px = s.x + s.px * lat;

@@ -41,7 +41,7 @@ server-side as JSON in `server-data/published-tracks.json`.
 | `W` / `↑` (hold) | Analog throttle trigger |
 | `S` / `↓` | Brake |
 | `Space` / `A` / `D` | Change lane — **only** inside yellow lane-changer zones |
-| `R` | Reset after deslotting (+3 s; auto-reset after 3 s) |
+| `R` | Reset now after deslotting (+3 s penalty) — or wait 3 s for a free auto-reset |
 | `C` | Camera: broadcast → chase → driver → leader |
 | `Esc` / `P` | Pause |
 | Touch | On-screen GAS / BRAKE / LANE / RESET buttons |

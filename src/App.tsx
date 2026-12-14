@@ -177,7 +177,7 @@ export default function App() {
         pitRule={s.pitRule}
         racers={s.racers}
         playerIndex={s.playerIndex}
-        ghost={save.bestLaps[s.track.id] ?? null}
+        ghost={s.mode === 'timetrial' ? (save.bestLaps[s.track.id] ?? null) : null}
         socket={s.socket}
         serverCarIds={s.serverCarIds}
         spectator={s.spectator}
