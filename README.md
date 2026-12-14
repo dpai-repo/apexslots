@@ -58,9 +58,11 @@ Official tracks escalate from gentle to technical, labelled by difficulty:
 
 1. **Doubled Oval** (Beginner) — folded oval, gentle sweepers, bridge on the way home.
 2. **Ram GP** (Easy) — compact player-built club racer with banked sweepers.
-3. **Lamikaya GP** (Medium) — the Kyalami layout (guide Plan 35/3): flowing sweepers and hairpins.
-4. **Banks GP** (Technical) — six banked curves flex to close the loop (elastic closure, below).
-5. **Paperclip Chicane** (Expert) — dented paperclip: banked kink up top, assembled chicane in the dent.
+3. **Plan 1** (Easy) — the guide's opening layout, faithfully rebuilt piece for piece.
+4. **Lamikaya GP** (Medium) — the Kyalami layout (guide Plan 35/3): flowing sweepers and hairpins.
+5. **Banks GP** (Technical) — six banked curves flex to close the loop (elastic closure, below).
+6. **Lollipop Loop** (Technical) — long oval with a loop-the-loop circle and a bridge return.
+7. **Paperclip Chicane** (Expert) — dented paperclip: banked kink up top, assembled chicane in the dent.
 
 Community-seeded circuits in the Hub include **Chicane Forest** and
 **Tarndanya GP** (player-built), plus Neon Docks and Hairpin Falls.

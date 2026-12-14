@@ -249,8 +249,8 @@ code { background: rgba(255,255,255,0.09); padding: 1px 6px; border-radius: 6px;
 .hub-plays { color: var(--ink-dim); font-size: 13px; }
 .hub-mini { width: 100%; height: auto; background: #241a10; border-radius: 10px; }
 .hub-len { fill: var(--ink-dim); }
-.hub-actions { display: flex; gap: 8px; margin-top: 10px; }
-.hub-actions .btn { flex: 1; }
+.hub-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.hub-actions .btn { flex: 1 1 30%; min-width: 0; padding-left: 8px; padding-right: 8px; }
 .empty-note { color: var(--ink-dim); }
 
 /* ── Lobby ── */

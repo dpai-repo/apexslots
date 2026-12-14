@@ -6,9 +6,11 @@ import { buildCarMesh } from './buildCar.js';
 const ROAD_HALF = 3.5;
 const CURB_HALF = ROAD_HALF + 0.75;
 
-/** Height of the banked road surface at a lateral offset from the centreline. */
+/** Height of the banked road surface at a lateral offset from the centreline.
+ *  Pivots on the inside edge so ground-level corners never clip the table. */
 function bankY(s: Sample, lateral: number): number {
-  return s.y - lateral * Math.tan(s.bankAngle);
+  const pivot = Math.sign(s.bankAngle) * CURB_HALF;
+  return s.y - (lateral - pivot) * Math.tan(s.bankAngle);
 }
 
 function woodTexture(): THREE.Texture {
@@ -204,7 +206,11 @@ export function buildTrackScene(def: TrackDefinition, spline: TrackSpline): Trac
       const topY = bankY(s, CURB_HALF * side) + 0.02;
       const ex = s.x + s.px * CURB_HALF * side;
       const ez = s.z + s.pz * CURB_HALF * side;
-      pos.push(ex, topY, ez, ex, topY - 0.55, ez);
+      // Near the table the skirt reaches the tabletop (banked outer edges
+      // would otherwise float); elevated sections keep a fixed 0.55 depth.
+      const groundBlend = Math.min(1, Math.max(0, (s.y - 0.3) / 0.6));
+      const bottomY = 0.02 * (1 - groundBlend) + (topY - 0.55) * groundBlend;
+      pos.push(ex, topY, ez, ex, bottomY, ez);
       if (v3 >= 2) {
         const a = v3 - 2, b = v3 - 1, cIdx = v3, d = v3 + 1;
         if (side > 0) idx.push(a, b, cIdx, b, d, cIdx); else idx.push(a, cIdx, b, b, cIdx, d);

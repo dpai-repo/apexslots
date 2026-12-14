@@ -929,9 +929,8 @@ export function tarndanyaPieces(): SeqPiece[] {
 }
 
 /**
- * Official circuits as a progression: doubled oval → Ram GP → Lamikaya
- * (Kyalami) → Banks GP → Plan 8 paperclip. The guide Plan 1 / Plan 14
- * layouts remain available as editor templates.
+ * Official circuits as a progression: doubled oval → Ram GP → Plan 1 →
+ * Lamikaya (Kyalami) → Banks GP → Lollipop Loop → Plan 8 paperclip.
  */
 export function officialTracks(): TrackDefinition[] {
   const doubled = makeTrack('Doubled Oval', 'Apex Studios', doubledOvalPieces(), 'official-doubled-oval');
@@ -942,6 +941,10 @@ export function officialTracks(): TrackDefinition[] {
   ram.difficulty = 'Easy';
   ram.blurb = 'Compact club racer — banked sweepers and a lane-change straight.';
 
+  const plan1 = makeTrack('Plan 1', 'Apex Studios', plan1Pieces(), 'official-plan-1');
+  plan1.difficulty = 'Easy';
+  plan1.blurb = 'The guide’s opening layout, faithfully rebuilt piece for piece.';
+
   const lamikaya = makeTrack('Lamikaya GP', 'Rookie', lamikayaPieces(), 'official-lamikaya-gp');
   lamikaya.difficulty = 'Medium';
   lamikaya.blurb = 'The Kyalami layout piece for piece — sweepers, hairpins and a hill climb.';
@@ -950,11 +953,15 @@ export function officialTracks(): TrackDefinition[] {
   banks.difficulty = 'Technical';
   banks.blurb = 'Six banked curves flex to close the loop — smooth hands, fast laps.';
 
+  const lollipop = makeTrack('Lollipop Loop', 'Apex Studios', plan14Pieces(), 'official-lollipop-loop');
+  lollipop.difficulty = 'Technical';
+  lollipop.blurb = 'Long oval with a loop-the-loop circle and a bridge return.';
+
   const plan8 = makeTrack('Paperclip Chicane', 'Apex Studios', plan8Pieces(), 'official-paperclip-chicane');
   plan8.difficulty = 'Expert';
   plan8.blurb = 'Dented paperclip: banked kink up top, assembled chicane in the dent.';
 
-  return [doubled, ram, lamikaya, banks, plan8];
+  return [doubled, ram, plan1, lamikaya, banks, lollipop, plan8];
 }
 
 /** Simple starter layouts (guide-style beginner shapes), one click in the editor. */

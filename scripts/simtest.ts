@@ -1,6 +1,6 @@
 // Headless checks: official tracks validate, AI can complete laps,
 // full-throttle driving deslots, lane zones gate lane changes.
-import { officialTracks, starterTrack, templateTracks, makeTrack, piece, planFinish, validateTrack, walkSequence } from '../shared/trackModel.js';
+import { officialTracks, starterTrack, templateTracks, makeTrack, piece, planFinish, validateTrack, walkSequence, LEVEL_HEIGHT } from '../shared/trackModel.js';
 import { TrackSpline, fullValidation } from '../shared/spline.js';
 import { RaceSim, STOCK_STATS, statsForLevels } from '../shared/sim.js';
 import { AiDriver } from '../shared/ai.js';
@@ -159,6 +159,33 @@ for (const t of officialTracks()) {
     check(`planFinish closes ${t.name}`, !!plan && !!v?.ok && v.clashCrossings === 0,
       plan ? `+${plan.length} gap=${v!.closureError.toFixed(2)} bridged=${v!.bridgedCrossings}` : 'no plan');
   }
+}
+
+// Elevated plateau straights must not sag (Catmull-Rom undershoot regression):
+// a ramp-up, flat elevated run, ramp-down rectangle keeps level height (±0.08)
+// along its straight elevated samples.
+{
+  const plateau = makeTrack('Plateau Test', 'test', [
+    piece('straight'), piece('straight'), piece('ramp-up'),
+    piece('curve-r2-45'), piece('curve-r2-45'),
+    piece('straight'), piece('straight'),
+    piece('curve-r2-45'), piece('curve-r2-45'),
+    piece('ramp-down'), piece('straight'), piece('straight'), piece('straight'),
+    piece('curve-r2-45'), piece('curve-r2-45'),
+    piece('straight'), piece('straight'),
+    piece('curve-r2-45'), piece('curve-r2-45'),
+  ]);
+  const spline = new TrackSpline(plateau);
+  let minElevated = Infinity, maxElevated = -Infinity, nElevated = 0;
+  for (const s of spline.samples) {
+    if (s.y > LEVEL_HEIGHT * 0.97 && s.curvature < 0.005) {
+      minElevated = Math.min(minElevated, s.y);
+      maxElevated = Math.max(maxElevated, s.y);
+      nElevated++;
+    }
+  }
+  check('elevated straights have no spline sag', nElevated > 20 && minElevated >= LEVEL_HEIGHT - 0.08 && maxElevated <= LEVEL_HEIGHT + 0.08,
+    `n=${nElevated} range=[${minElevated.toFixed(2)}, ${maxElevated.toFixed(2)}] level=${LEVEL_HEIGHT}`);
 }
 
 // Empty / single-piece tracks must not crash the walk (Clear canvas regression).

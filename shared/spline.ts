@@ -8,6 +8,8 @@ import {
   TrackDefinition, walkSequence, rotateToStartingStraight, validateTrack, ValidationResult, MIN_LAP_LENGTH,
 } from './trackModel.js';
 
+export const BANK_PIVOT = 4.25; // banking pivots on the inside curb edge (matches trackMesh CURB_HALF)
+
 export interface Sample {
   x: number; y: number; z: number;
   tx: number; ty: number; tz: number; // unit tangent
@@ -48,9 +50,14 @@ export class TrackSpline {
         const t = j / sub, t2 = t * t, t3 = t2 * t;
         const cr = (a: number, b: number, c: number, d: number) =>
           0.5 * ((2 * b) + (-a + c) * t + (2 * a - 5 * b + 4 * c - d) * t2 + (-a + 3 * b - 3 * c + d) * t3);
+        // Clamp elevation to the segment's endpoint range: Catmull-Rom
+        // overshoot otherwise sags visibly into flat elevated straights
+        // (and humps above ramps). Joints stay where the pieces put them.
+        const yLo = Math.min(p1.y, p2.y), yHi = Math.max(p1.y, p2.y);
+        const yv = Math.min(yHi, Math.max(yLo, cr(p0.y, p1.y, p2.y, p3.y)));
         fine.push({
           x: cr(p0.x, p1.x, p2.x, p3.x),
-          y: cr(p0.y, p1.y, p2.y, p3.y),
+          y: yv,
           z: cr(p0.z, p1.z, p2.z, p3.z),
           lane: p1.lane, pit: p1.pit, banked: p1.banked,
         });
@@ -203,11 +210,14 @@ export class TrackSpline {
   /** World position for a car at distance s with lateral lane offset. */
   positionAt(s: number, lateral: number): { x: number; y: number; z: number; heading: number } {
     const smp = this.sampleAt(s);
+    // Banking pivots on the INSIDE edge of the road: the inside edge stays
+    // at centreline height (never dipping into the table on ground-level
+    // corners) and the outside edge rises. +lateral is toward the inside
+    // of a right-hand bend.
+    const pivot = Math.sign(smp.bankAngle) * BANK_PIVOT;
     return {
       x: smp.x + smp.px * lateral,
-      // Sit on the banked surface: +lateral is toward the turn centre (right
-      // of travel), which banking dips down for a right-hand bend.
-      y: smp.y - lateral * Math.tan(smp.bankAngle),
+      y: smp.y - (lateral - pivot) * Math.tan(smp.bankAngle),
       z: smp.z + smp.pz * lateral,
       heading: Math.atan2(smp.tx, smp.tz),
     };
