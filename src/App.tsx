@@ -212,6 +212,7 @@ export default function App() {
       <div className="app-bg">
         <TrackHub
           save={save}
+          onChangeSave={updateSave}
           onExit={() => setScreen({ name: 'menu' })}
           onPlay={(track) => startLocalRace(track, 'custom', 3, 'dry', false, 6)}
           onEdit={(track) => setScreen({ name: 'editor', track })}

@@ -25,6 +25,7 @@ export interface TrackDefinition {
   createdAt: number;
   difficulty?: 'Beginner' | 'Easy' | 'Medium' | 'Technical' | 'Expert';
   blurb?: string;
+  startHeadingDeg?: number; // 8-way compass heading of the first piece (0=E, 45=SE, 90=S, …)
 }
 
 export const STRAIGHT_LEN = 16;              // "standard straight" world units
@@ -121,6 +122,127 @@ const rotCW = (x: number, y: number, aRad: number) => {
   return [x * c - y * s, x * s + y * c] as const;
 };
 
+export const wrapPi = (a: number) => Math.atan2(Math.sin(a), Math.cos(a));
+export function startHeadingRad(def: TrackDefinition): number {
+  return ((((def.startHeadingDeg ?? 0) % 360) + 360) % 360) * DEG;
+}
+
+// ── Elastic closure ────────────────────────────────────────────────────────
+// Real plastic track flexes: the guide's banked-curve plans (e.g. Plans 7/2
+// and 13/2) are "bent more sharply than the official 180°" to make the loop
+// fit. walkSequence therefore solves for small per-piece angle adjustments
+// that bring the end pose home — banked curves flex most (they are built to),
+// gentle outer curves flex a little, tight inner curves barely at all.
+// Bounded (banked ±15°, others ±5–8°) and only attempted on full-size laps
+// whose nominal gap is within 32 units and heading within 22.5°.
+
+function flexProfile(entry: CatalogEntry): { weight: number; bound: number } {
+  if (entry.zone === 'banked') return { weight: 0.25, bound: 15 * DEG };
+  if (entry.radius === 1) return { weight: 2.6, bound: 5 * DEG };
+  if (entry.radius === 3 || entry.radius === 4) return { weight: 0.7, bound: 8 * DEG };
+  return { weight: 1, bound: 7.5 * DEG };
+}
+
+interface Pose { x: number; y: number; heading: number; length: number }
+
+function simulatePose(def: TrackDefinition, adj: number[]): Pose {
+  let x = 0, y = 0, length = 0;
+  let heading = startHeadingRad(def);
+  def.pieces.forEach((piece, i) => {
+    const entry = catalogByKey(piece.kind);
+    if (entry.kind === 'straight') {
+      const len = entry.length ?? STRAIGHT_LEN;
+      x += Math.cos(heading) * len;
+      y += Math.sin(heading) * len;
+      length += len;
+    } else {
+      const R = entry.radiusUnits ?? RADII[entry.radius ?? 2];
+      const ang = (entry.angle ?? 45) * DEG + (adj[i] ?? 0);
+      const sgn = piece.dir === 'R' ? 1 : -1;
+      const cx = x + (-Math.sin(heading) * sgn) * R;
+      const cy = y + (Math.cos(heading) * sgn) * R;
+      const [erx, ery] = rotCW(x - cx, y - cy, sgn * ang);
+      x = cx + erx; y = cy + ery;
+      heading += sgn * ang;
+      length += R * Math.abs(ang);
+    }
+  });
+  return { x, y, heading, length };
+}
+
+function solve3(A: number[][], b: number[]): number[] {
+  const M = A.map((r, i) => [...r, b[i]]);
+  for (let col = 0; col < 3; col++) {
+    let piv = col;
+    for (let r = col + 1; r < 3; r++) if (Math.abs(M[r][col]) > Math.abs(M[piv][col])) piv = r;
+    if (Math.abs(M[piv][col]) < 1e-12) return [0, 0, 0];
+    [M[col], M[piv]] = [M[piv], M[col]];
+    const d0 = M[col][col];
+    for (let j = col; j < 4; j++) M[col][j] /= d0;
+    for (let r = 0; r < 3; r++) {
+      if (r === col) continue;
+      const f = M[r][col];
+      for (let j = col; j < 4; j++) M[r][j] -= f * M[col][j];
+    }
+  }
+  return [M[0][3], M[1][3], M[2][3]];
+}
+
+export function solveElasticFlex(def: TrackDefinition): { adj: number[]; applied: boolean; nominalError: number } {
+  const zeros = def.pieces.map(() => 0);
+  const h0 = startHeadingRad(def);
+  const p0 = simulatePose(def, zeros);
+  const nominalError = Math.hypot(p0.x, p0.y);
+  const headErr0 = wrapPi(p0.heading - h0);
+  if (nominalError <= CLOSURE_TOLERANCE && Math.abs(headErr0) <= 1.5 * DEG) {
+    return { adj: zeros, applied: false, nominalError };
+  }
+  if (p0.length < MIN_LAP_LENGTH || nominalError > 32 || Math.abs(headErr0) > 22.5 * DEG) {
+    return { adj: zeros, applied: false, nominalError };
+  }
+  const curves = def.pieces
+    .map((p, i) => ({ p, i, entry: catalogByKey(p.kind) }))
+    .filter((c) => c.entry.kind === 'curve');
+  if (curves.length < 4) return { adj: zeros, applied: false, nominalError };
+
+  const HEAD_SCALE = 140; // heading error (rad) weighted like ~140u of lever arm
+  const adj = [...zeros];
+  const profiles = curves.map((c) => flexProfile(c.entry));
+  const eps = 0.0015;
+  for (let iter = 0; iter < 7; iter++) {
+    const pose = simulatePose(def, adj);
+    const err = Math.hypot(pose.x, pose.y);
+    const herr = wrapPi(pose.heading - h0);
+    if (err <= 0.8 && Math.abs(herr) <= 0.5 * DEG) break;
+    const target = [-pose.x, -pose.y, -herr * HEAD_SCALE];
+    // Numeric Jacobian of the end pose wrt each curve's angle adjustment.
+    const J: number[][] = curves.map((c) => {
+      const probe = [...adj];
+      probe[c.i] += eps;
+      const p1 = simulatePose(def, probe);
+      return [(p1.x - pose.x) / eps, (p1.y - pose.y) / eps, wrapPi(p1.heading - pose.heading) / eps * HEAD_SCALE];
+    });
+    const A = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
+    for (let a = 0; a < 3; a++) {
+      for (let b = 0; b < 3; b++) {
+        let s = 0;
+        for (let k = 0; k < curves.length; k++) s += J[k][a] * (1 / profiles[k].weight) * J[k][b];
+        A[a][b] = s;
+      }
+      A[a][a] += Math.abs(A[a][a]) * 1e-6 + 1e-9;
+    }
+    const lam = solve3(A, target);
+    curves.forEach((c, k) => {
+      let step = (1 / profiles[k].weight) * (J[k][0] * lam[0] + J[k][1] * lam[1] + J[k][2] * lam[2]);
+      step = Math.max(-5 * DEG, Math.min(5 * DEG, step));
+      adj[c.i] = Math.max(-profiles[k].bound, Math.min(profiles[k].bound, adj[c.i] + step));
+    });
+  }
+  const end = simulatePose(def, adj);
+  const ok = Math.hypot(end.x, end.y) <= CLOSURE_TOLERANCE && Math.abs(wrapPi(end.heading - h0)) <= 1.5 * DEG;
+  return ok ? { adj, applied: adj.some((a) => a !== 0), nominalError } : { adj: zeros, applied: false, nominalError };
+}
+
 export interface PieceSpan {
   piece: SeqPiece;
   startIndex: number; // index into points[]
@@ -140,13 +262,17 @@ export interface SequenceWalk {
   maxLevel: number;
   startLevel: number;                  // 0 by construction
   jointBlendFrom: number;              // first point index shifted by joint smoothing (-1 = none applied)
+  elasticFlexDeg: number;              // max |curve flex| applied by elastic closure (0 = none)
+  elasticApplied: boolean;             // true when banked/gentle curves were flexed to close the loop
+  nominalClosureError: number;         // closure gap before elastic flex
 }
 
 export function walkSequence(def: TrackDefinition): SequenceWalk {
   const points: ControlPoint[] = [];
   const spans: PieceSpan[] = [];
+  const flex = solveElasticFlex(def);
   let px = 0, py = 0;       // plan position
-  let heading = 0;          // radians, screen-clockwise positive
+  let heading = startHeadingRad(def); // radians, screen-clockwise positive
   let level = 0;
   let minLevel = 0, maxLevel = 0;
   let dist = 0;
@@ -195,7 +321,7 @@ export function walkSequence(def: TrackDefinition): SequenceWalk {
       dist += len;
     } else {
       const R = entry.radiusUnits ?? RADII[entry.radius ?? 2];
-      const ang = (entry.angle ?? 45) * DEG;
+      const ang = (entry.angle ?? 45) * DEG + (flex.adj[pi] ?? 0); // elastic flex
       const sgn = piece.dir === 'R' ? 1 : -1;
       const h = [Math.cos(heading), Math.sin(heading)] as const;
       const rightPerp = [-h[1] * sgn, h[0] * sgn] as const; // toward turn centre when sgn applied below
@@ -222,8 +348,7 @@ export function walkSequence(def: TrackDefinition): SequenceWalk {
     void pi;
   });
 
-  let headingErrorDeg = ((heading / DEG) % 360 + 360) % 360;
-  if (headingErrorDeg > 180) headingErrorDeg -= 360;
+  const headingErrorDeg = wrapPi(heading - startHeadingRad(def)) / DEG;
 
   // Auto-bridge: where the centreline crosses itself at (nearly) the same
   // level, smoothly raise the later strand by one level over the crossing —
@@ -282,6 +407,9 @@ export function walkSequence(def: TrackDefinition): SequenceWalk {
     minLevel, maxLevel,
     startLevel: 0,
     jointBlendFrom,
+    elasticFlexDeg: flex.adj.reduce((m, a) => Math.max(m, Math.abs(a)), 0) / DEG,
+    elasticApplied: flex.applied,
+    nominalClosureError: flex.nominalError,
   };
 }
 
@@ -472,6 +600,7 @@ export interface ValidationResult {
   bridgedCrossings: number;
   clashCrossings: number;
   pieceCount: number;
+  elasticFlexDeg: number; // >0 when curve flex closed the loop
 }
 
 export const MIN_LAP_LENGTH = 240; // guide's smallest simple plans are ~5.9 m ≈ 270u at our scale
@@ -483,7 +612,7 @@ export function validateTrack(def: TrackDefinition): ValidationResult {
   const base = {
     lapLength: 0, curveCount: 0, laneChangerCount: 0,
     closureError: 0, headingErrorDeg: 0, selfIntersects: false,
-    bridgedCrossings: 0, clashCrossings: 0, pieceCount: def.pieces.length,
+    bridgedCrossings: 0, clashCrossings: 0, pieceCount: def.pieces.length, elasticFlexDeg: 0,
   };
   if (!def.pieces || def.pieces.length === 0) {
     return { ok: false, issues: ['No pieces placed yet — add track pieces from the catalog.'], warnings, ...base };
@@ -507,7 +636,10 @@ export function validateTrack(def: TrackDefinition): ValidationResult {
     issues.push(`Heading does not close: the loop ends ${Math.abs(walk.headingErrorDeg).toFixed(1)}° off the start direction. Add or swap curve pieces to make a full 360°.`);
   }
   if (walk.closureError > CLOSURE_TOLERANCE) {
-    issues.push(`Loop does not close: a gap of ${walk.closureError.toFixed(1)} units remains between the last and first piece. Adjust straight lengths (quarter pieces help) until the gap is < ${CLOSURE_TOLERANCE}.`);
+    issues.push(`Loop does not close: a gap of ${walk.closureError.toFixed(1)} units remains between the last and first piece. Adjust straight lengths (quarter pieces help) until the gap is < ${CLOSURE_TOLERANCE}. (Banked and gentle curves flex a little on a real set, but only up to ~32 units on a full-size lap.)`);
+  }
+  if (walk.elasticApplied) {
+    warnings.push(`Elastic closure: the plastic flexes — banked/gentle curves are bent up to ${walk.elasticFlexDeg.toFixed(1)}° from nominal to close a ${walk.nominalClosureError.toFixed(1)}-unit nominal gap, just like the guide's banked plans.`);
   }
   if (selfIntersects) {
     issues.push('The track crosses itself at the same level — cars would collide. Carry one strand over the other: ramp up before the crossing (Elevated Crossover deck pieces help), then ramp down after.');
@@ -560,7 +692,7 @@ export function validateTrack(def: TrackDefinition): ValidationResult {
     lapLength, curveCount, laneChangerCount,
     closureError: walk.closureError, headingErrorDeg: walk.headingErrorDeg,
     selfIntersects, bridgedCrossings: bridged.length, clashCrossings: clashes.length,
-    pieceCount: def.pieces.length,
+    pieceCount: def.pieces.length, elasticFlexDeg: walk.elasticFlexDeg,
   };
 }
 
@@ -598,7 +730,9 @@ export function reverseTrack(def: TrackDefinition): TrackDefinition {
       : p.dir;
     return { ...p, kind, dir };
   });
-  return { ...def, pieces };
+  // Running the loop backwards starts from the old finish heading, reversed.
+  const startHeadingDeg = (((def.startHeadingDeg ?? 0) + 180) % 360 + 360) % 360;
+  return { ...def, pieces, startHeadingDeg };
 }
 
 const many = (kind: string, n: number, dir: TurnDir = 'R'): SeqPiece[] =>
@@ -747,42 +881,94 @@ function lamikayaPieces(): SeqPiece[] {
   ];
 }
 
+/** User-built layouts (filed as .apex-track.json), embedded piece-for-piece.
+ *  Banks GP's nominal 19.2u gap is closed by elastic flex (see walkSequence). */
+export function banksGpPieces(): SeqPiece[] {
+  return [
+    piece('starting-straight'), piece('straight'), piece('curve-r3-22'), piece('double-inner'), piece('curve-r1-45'), piece('curve-r3-22'),
+    piece('curve-r3-22'), piece('straight-half'), piece('straight-short'), piece('curve-r3-22', 'L'), piece('straight-short'), piece('straight'),
+    piece('straight'), piece('banked', 'L'), piece('banked', 'L'), piece('banked', 'L'), piece('straight'), piece('straight'),
+    piece('straight'), piece('straight'), piece('banked'), piece('banked'), piece('banked'), piece('straight'),
+    piece('straight'), piece('changeover'), piece('straight'), piece('straight-half'), piece('straight-half'), piece('curve-r3-22'),
+    piece('curve-r3-22'), piece('curve-r3-22'), piece('curve-r3-22'), piece('straight-quarter'), piece('curve-r3-22'), piece('curve-r3-22'),
+    piece('curve-r3-22'), piece('curve-r3-22'), piece('straight'), piece('changeover'),
+  ];
+}
+
+export function ramGpPieces(): SeqPiece[] {
+  return [
+    piece('starting-straight'), piece('curve-r2-45', 'L'), piece('curve-r2-45', 'L'), piece('straight-half'), piece('straight'), piece('banked', 'L'),
+    piece('banked', 'L'), piece('banked', 'L'), piece('straight'), piece('straight-quarter'), piece('curve-r2-45'), piece('curve-r2-45'),
+    piece('curve-r2-45'), piece('curve-r2-45'), piece('changeover'), piece('straight-quarter'), piece('banked', 'L'), piece('banked', 'L'),
+    piece('banked', 'L'), piece('straight'), piece('straight-half'), piece('curve-r2-45', 'L'), piece('curve-r2-45', 'L'), piece('straight'),
+    piece('changeover'), piece('straight-short'),
+  ];
+}
+
+export function chicaneForestPieces(): SeqPiece[] {
+  return [
+    piece('curve-r2-22'), piece('banked', 'L'), piece('curve-r1-45'), piece('curve-r2-22', 'L'), piece('curve-r2-22'), piece('curve-r2-22'),
+    piece('banked'), piece('straight-half'), piece('straight'), piece('curve-r2-45'), piece('curve-r2-45'), piece('curve-r2-45', 'L'),
+    piece('curve-r2-45', 'L'), piece('curve-r2-45', 'L'), piece('curve-r2-45', 'L'), piece('straight'), piece('straight-half'), piece('curve-r2-45', 'L'),
+    piece('curve-r2-45', 'L'), piece('starting-straight'), piece('curve-r3-22', 'L'), piece('curve-r3-22', 'L'), piece('curve-r3-22', 'L'), piece('curve-r3-22', 'L'),
+    piece('straight'), piece('straight'), piece('straight'), piece('banked'), piece('banked'), piece('banked'),
+  ];
+}
+
+export function tarndanyaPieces(): SeqPiece[] {
+  return [
+    piece('starting-straight'), piece('straight'), piece('curve-r3-22', 'L'), piece('curve-r3-22'), piece('curve-r3-22', 'L'), piece('straight'),
+    piece('straight'), piece('straight'), piece('straight'), piece('double-inner'), piece('straight-half'), piece('double-inner', 'L'),
+    piece('straight-half'), piece('double-inner'), piece('straight-quarter'), piece('changeover'), piece('curve-r2-22', 'L'), piece('curve-r2-22'),
+    piece('straight-quarter'), piece('curve-r2-22'), piece('curve-r2-45'), piece('straight'), piece('straight'), piece('curve-r3-22'),
+    piece('curve-r3-22'), piece('straight-half'), piece('straight'), piece('straight'), piece('straight'), piece('straight'),
+    piece('straight'), piece('straight'), piece('double-inner'), piece('double-inner'), piece('curve-r2-45', 'L'), piece('straight-quarter'),
+    piece('curve-r2-45', 'L'), piece('curve-r2-45', 'L'), piece('curve-r2-45', 'L'), piece('changeover'), piece('straight'), piece('curve-r3-22'),
+    piece('straight-half'), piece('double-inner'), piece('curve-r1-45'), piece('curve-r2-22'), piece('straight'), piece('straight-short'),
+  ];
+}
+
 /**
- * Official circuits as a progression, rebuilt from guide plan archetypes:
- * doubled oval → Plan 1 → Lamikaya (Kyalami) → Plan 14 loop → Plan 8 paperclip.
+ * Official circuits as a progression: doubled oval → Ram GP → Lamikaya
+ * (Kyalami) → Banks GP → Plan 8 paperclip. The guide Plan 1 / Plan 14
+ * layouts remain available as editor templates.
  */
 export function officialTracks(): TrackDefinition[] {
   const doubled = makeTrack('Doubled Oval', 'Apex Studios', doubledOvalPieces(), 'official-doubled-oval');
   doubled.difficulty = 'Beginner';
   doubled.blurb = 'Folded oval with gentle sweepers — a bridge on the way home.';
 
-  const plan1 = makeTrack('Plan 1', 'Apex Studios', plan1Pieces(), 'official-plan-1');
-  plan1.difficulty = 'Easy';
-  plan1.blurb = 'The guide’s opening layout, faithfully rebuilt piece for piece.';
+  const ram = makeTrack('Ram GP', 'd0gZpAw', ramGpPieces(), 'official-ram-gp');
+  ram.difficulty = 'Easy';
+  ram.blurb = 'Compact club racer — banked sweepers and a lane-change straight.';
 
   const lamikaya = makeTrack('Lamikaya GP', 'Rookie', lamikayaPieces(), 'official-lamikaya-gp');
   lamikaya.difficulty = 'Medium';
   lamikaya.blurb = 'The Kyalami layout piece for piece — sweepers, hairpins and a hill climb.';
 
-  const plan14 = makeTrack('Lollipop Loop', 'Apex Studios', plan14Pieces(), 'official-lollipop-loop');
-  plan14.difficulty = 'Technical';
-  plan14.blurb = 'Long oval with a loop-the-loop circle and a bridge return.';
+  const banks = makeTrack('Banks GP', 'd0gZpAw', banksGpPieces(), 'official-banks-gp');
+  banks.difficulty = 'Technical';
+  banks.blurb = 'Six banked curves flex to close the loop — smooth hands, fast laps.';
 
   const plan8 = makeTrack('Paperclip Chicane', 'Apex Studios', plan8Pieces(), 'official-paperclip-chicane');
   plan8.difficulty = 'Expert';
   plan8.blurb = 'Dented paperclip: banked kink up top, assembled chicane in the dent.';
 
-  return [doubled, plan1, lamikaya, plan14, plan8];
+  return [doubled, ram, lamikaya, banks, plan8];
 }
 
 /** Simple starter layouts (guide-style beginner shapes), one click in the editor. */
 export function templateTracks(): TrackDefinition[] {
   return [
     makeTrack('Doubled Oval', 'Template', doubledOvalPieces(), 'template-doubled-oval'),
-    makeTrack('Plan 1', 'Template', plan1Pieces(), 'template-plan-1'),
+    makeTrack('Ram GP', 'Template', ramGpPieces(), 'template-ram-gp'),
     makeTrack('Lamikaya GP', 'Template', lamikayaPieces(), 'template-lamikaya-gp'),
-    makeTrack('Lollipop Loop', 'Template', plan14Pieces(), 'template-lollipop-loop'),
+    makeTrack('Banks GP', 'Template', banksGpPieces(), 'template-banks-gp'),
     makeTrack('Paperclip Chicane', 'Template', plan8Pieces(), 'template-paperclip-chicane'),
+    makeTrack('Plan 1', 'Template', plan1Pieces(), 'template-plan-1'),
+    makeTrack('Lollipop Loop', 'Template', plan14Pieces(), 'template-lollipop-loop'),
+    makeTrack('Chicane Forest', 'Template', chicaneForestPieces(), 'template-chicane-forest'),
+    makeTrack('Tarndanya GP', 'Template', tarndanyaPieces(), 'template-tarndanya-gp'),
   ];
 }
 /** A playable starter layout dropped into the editor for first-time builders (the doubled-oval shape). */
@@ -886,17 +1072,22 @@ export function planFinish(def: TrackDefinition): SeqPiece[] | null {
   let netLevel = 0;
   for (const p of def.pieces) netLevel += catalogByKey(p.kind).elevation ?? 0;
 
-  const startHeading = norm360(walk.endHeadingDeg);
+  // Work in the canonical frame where the start heading is east (0°): rotate
+  // the end pose by −startHeading. Piece sequences are frame-independent.
+  const targetHeadingDeg = norm360(def.startHeadingDeg ?? 0);
+  const startHeading = norm360(walk.endHeadingDeg - targetHeadingDeg);
   if (walk.closureError <= CLOSURE_TOLERANCE && angDiff(startHeading, 0) < 0.01 && netLevel === 0) return [];
+  const [canonX, canonY] = rotCW(walk.endX, walk.endY, -targetHeadingDeg * DEG);
 
   // Spatial hash of the existing centreline for collision checks.
   const cell = 6;
   const grid = new Map<string, Array<{ x: number; z: number; y: number }>>();
   const gkey = (x: number, z: number) => `${Math.floor(x / cell)}:${Math.floor(z / cell)}`;
   for (const p of walk.points) {
-    const k = gkey(p.x, p.z);
+    const [qx, qz] = rotCW(p.x, p.z, -targetHeadingDeg * DEG); // canonical frame
+    const k = gkey(qx, qz);
     const arr = grid.get(k);
-    if (arr) arr.push({ x: p.x, z: p.z, y: p.y }); else grid.set(k, [{ x: p.x, z: p.z, y: p.y }]);
+    if (arr) arr.push({ x: qx, z: qz, y: p.y }); else grid.set(k, [{ x: qx, z: qz, y: p.y }]);
   }
   const hitsBase = (pt: { x: number; z: number; y: number }): boolean => {
     if (pt.x * pt.x + pt.z * pt.z < 400) return false; // final-approach corridor near the start line
@@ -943,7 +1134,7 @@ export function planFinish(def: TrackDefinition): SeqPiece[] | null {
   };
 
   const start: PlanNode = {
-    x: walk.endX, y: walk.endY, heading: startHeading, level: netLevel,
+    x: canonX, y: canonY, heading: startHeading, level: netLevel,
     pieces: [], pts: [], addedLen: 0, lastKey: '', lastDir: 'R', score: 0, crossPenalty: 0,
   };
   start.score = scoreOf(start);

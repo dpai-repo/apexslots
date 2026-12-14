@@ -9,7 +9,9 @@ class AudioEngine {
   private motorOsc2: OscillatorNode | null = null;
   private motorGain: GainNode | null = null;
   private motorFilter: BiquadFilterNode | null = null;
+  private skidGain: GainNode | null = null;
   private noiseBuffer: AudioBuffer | null = null;
+  private roomGain: GainNode | null = null;
   muted = false;
   private lastClick = 0;
 
@@ -28,14 +30,30 @@ class AudioEngine {
     const data = this.noiseBuffer.getChannelData(0);
     for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
 
-    // faint room tone: filtered noise at very low level
+    // faint room tone: filtered noise, gated — only audible during a race
+    // (an always-on loop reads as constant hiss on good headphones)
     const roomSrc = this.ctx.createBufferSource();
     roomSrc.buffer = this.noiseBuffer; roomSrc.loop = true;
     const roomFilter = this.ctx.createBiquadFilter();
     roomFilter.type = 'lowpass'; roomFilter.frequency.value = 220;
-    const roomGain = this.ctx.createGain(); roomGain.gain.value = 0.012;
-    roomSrc.connect(roomFilter).connect(roomGain).connect(this.master);
+    this.roomGain = this.ctx.createGain(); this.roomGain.gain.value = 0;
+    roomSrc.connect(roomFilter).connect(this.roomGain).connect(this.master);
     roomSrc.start();
+
+    // Tyre skid: looped noise through a bandpass, gain driven by drift.
+    const skidSrc = this.ctx.createBufferSource();
+    skidSrc.buffer = this.noiseBuffer; skidSrc.loop = true;
+    const skidFilter = this.ctx.createBiquadFilter();
+    skidFilter.type = 'bandpass'; skidFilter.frequency.value = 1400; skidFilter.Q.value = 0.9;
+    this.skidGain = this.ctx.createGain(); this.skidGain.gain.value = 0;
+    skidSrc.connect(skidFilter).connect(this.skidGain).connect(this.master);
+    skidSrc.start();
+  }
+
+  /** drift 0..1 — tyre-shriek level while the tail is out. */
+  updateSkid(drift: number) {
+    if (!this.ctx || !this.skidGain) return;
+    this.skidGain.gain.setTargetAtTime(Math.min(1, Math.max(0, drift)) * 0.055, this.ctx.currentTime, 0.09);
   }
 
   setMuted(m: boolean) {
@@ -43,8 +61,15 @@ class AudioEngine {
     if (this.master && this.ctx) this.master.gain.setTargetAtTime(m ? 0 : 0.55, this.ctx.currentTime, 0.05);
   }
 
+  private setAmbience(on: boolean) {
+    if (this.ctx && this.roomGain) {
+      this.roomGain.gain.setTargetAtTime(on ? 0.012 : 0, this.ctx.currentTime, 0.4);
+    }
+  }
+
   startEngine() {
     this.ensure();
+    this.setAmbience(true);
     if (!this.ctx || this.motorOsc) return;
     const ctx = this.ctx;
     this.motorGain = ctx.createGain(); this.motorGain.gain.value = 0;
@@ -72,10 +97,16 @@ class AudioEngine {
 
   stopEngine() {
     if (!this.ctx) return;
+    this.setAmbience(false);
     const t = this.ctx.currentTime;
     this.motorGain?.gain.setTargetAtTime(0, t, 0.05);
+    this.skidGain?.gain.setTargetAtTime(0, t, 0.05);
     const o1 = this.motorOsc, o2 = this.motorOsc2;
-    setTimeout(() => { try { o1?.stop(); o2?.stop(); } catch { /* already stopped */ } }, 250);
+    setTimeout(() => {
+      try { o1?.stop(); o2?.stop(); } catch { /* already stopped */ }
+      // Fully silence the context when idle (no hiss at the menu).
+      if (!this.motorOsc) void this.ctx?.suspend();
+    }, 250);
     this.motorOsc = null; this.motorOsc2 = null; this.motorGain = null; this.motorFilter = null;
   }
 

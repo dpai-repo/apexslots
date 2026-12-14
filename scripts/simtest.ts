@@ -1,6 +1,6 @@
 // Headless checks: official tracks validate, AI can complete laps,
 // full-throttle driving deslots, lane zones gate lane changes.
-import { officialTracks, starterTrack, makeTrack, piece, planFinish, validateTrack, walkSequence } from '../shared/trackModel.js';
+import { officialTracks, starterTrack, templateTracks, makeTrack, piece, planFinish, validateTrack, walkSequence } from '../shared/trackModel.js';
 import { TrackSpline, fullValidation } from '../shared/spline.js';
 import { RaceSim, STOCK_STATS, statsForLevels } from '../shared/sim.js';
 import { AiDriver } from '../shared/ai.js';
@@ -15,6 +15,47 @@ const tracks = [...officialTracks(), starterTrack()];
 for (const t of tracks) {
   const v = fullValidation(t);
   check(`validate ${t.name}`, v.ok, v.ok ? `len=${Math.round(v.lapLength)} tightest=${v.tightestRadius.toFixed(1)}` : v.issues.join('; '));
+}
+for (const t of templateTracks()) {
+  const v = fullValidation(t);
+  check(`validate template ${t.name}`, v.ok, v.ok ? '' : v.issues.join('; '));
+}
+
+// Elastic closure: Banks GP's nominal 19.2u gap is flexed shut (banked-most).
+{
+  const banks = officialTracks().find((t) => t.id === 'official-banks-gp')!;
+  const w = walkSequence(banks);
+  check('elastic closure flexes Banks GP shut', w.elasticApplied && w.elasticFlexDeg > 3 && w.elasticFlexDeg <= 15 && w.closureError <= 2,
+    `nominal=${w.nominalClosureError.toFixed(1)} residual=${w.closureError.toFixed(2)} flex=${w.elasticFlexDeg.toFixed(1)}°`);
+}
+
+// Start heading: rotating the whole layout 90° keeps it valid & same length.
+{
+  const base = officialTracks()[0];
+  const rotated = { ...base, startHeadingDeg: 90 };
+  const w = walkSequence(rotated);
+  const v = validateTrack(rotated);
+  check('startHeading 90° validates', v.ok && Math.abs(w.headingErrorDeg) < 1.5, `headingErr=${w.headingErrorDeg.toFixed(2)} gap=${w.closureError.toFixed(2)}`);
+  const s0 = new TrackSpline(base).length;
+  const s1 = new TrackSpline(rotated).length;
+  check('startHeading preserves lap length', Math.abs(s1 - s0) < 15, `${s0.toFixed(0)} vs ${s1.toFixed(0)}`);
+}
+
+// Banking: signed curvature exists both ways; bank angle is smooth & bounded.
+{
+  const spline = new TrackSpline(officialTracks()[0]);
+  let maxK = 0, minK = 0, maxBank = 0, maxStep = 0;
+  let prevBank = spline.samples[0].bankAngle;
+  for (const s of spline.samples) {
+    maxK = Math.max(maxK, s.signedCurvature);
+    minK = Math.min(minK, s.signedCurvature);
+    maxBank = Math.max(maxBank, Math.abs(s.bankAngle));
+    maxStep = Math.max(maxStep, Math.abs(s.bankAngle - prevBank));
+    prevBank = s.bankAngle;
+  }
+  check('signed curvature both signs', maxK > 0.04 && minK < -0.04, `+${maxK.toFixed(3)}/${minK.toFixed(3)}`);
+  check('banking present, bounded, smooth (no joint steps)', maxBank > 0.06 && maxBank <= 0.19 && maxStep < 0.02,
+    `maxBank=${(maxBank * 57.3).toFixed(1)}° maxStep=${(maxStep * 57.3).toFixed(2)}°`);
 }
 
 for (const t of officialTracks()) {
@@ -48,11 +89,14 @@ for (const t of officialTracks()) {
   const car = sim.addCar('Maniac', '#f00', STOCK_STATS, false, 0);
   sim.start();
   let deslothed = false;
+  let maxDrift = 0;
   for (let i = 0; i < 60 * 30; i++) {
     sim.step(1 / 60, new Map([[car.id, { throttle: 1, brake: 0, laneChange: false }]]));
+    maxDrift = Math.max(maxDrift, car.drift);
     if (car.deslothed) { deslothed = true; break; }
   }
   check('full-throttle deslots', deslothed, `speed=${car.speed.toFixed(1)} gripRatio=${car.gripRatio.toFixed(2)}`);
+  check('slip angle develops before deslot', maxDrift > 0.2, `maxDrift=${maxDrift.toFixed(2)}`);
 }
 
 // Lane change outside a zone is blocked, inside works (event scan by zone membership).

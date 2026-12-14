@@ -174,6 +174,7 @@ export default function RaceScreen(props: Props) {
       <div className="hud-chips">
         {hud?.inLaneZone && <span className="chip chip-lane">⇄ LANE CHANGE READY</span>}
         {hud?.inPitZone && <span className="chip chip-pit">{props.pitRule ? 'PIT ZONE — SLOW DOWN' : 'PIT ZONE'}</span>}
+        {hud && hud.drift > 0.35 && <span className="chip" style={{ background: '#ff7a1a', color: '#1c1206' }}>🌀 DRIFT {Math.abs(Math.round(hud.slipAngle * 57.3))}° — catch it or bin it</span>}
         {props.spectator && <span className="chip chip-pit" style={{ background: '#9b59d0', color: '#fff' }}>👁 SPECTATING — press C for camera</span>}
       </div>
 

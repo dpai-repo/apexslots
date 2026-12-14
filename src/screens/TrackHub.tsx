@@ -1,14 +1,19 @@
-import { useMemo, useState } from 'react';
-import { TrackDefinition, officialTracks, makeTrack, repeatPieces, piece, hairpinFallsPieces } from '../../shared/trackModel.js';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { io, Socket } from 'socket.io-client';
+import { TrackDefinition, officialTracks, makeTrack, repeatPieces, piece, hairpinFallsPieces, chicaneForestPieces, tarndanyaPieces } from '../../shared/trackModel.js';
 import { TrackSpline } from '../../shared/spline.js';
 import { SaveData } from '../store/save.js';
+import { SOCKET_URL } from '../socketUrl.js';
 
 interface Props {
   save: SaveData;
   onExit: () => void;
   onPlay: (track: TrackDefinition) => void;
   onEdit: (track: TrackDefinition | null) => void;
+  onChangeSave: (s: SaveData) => void;
 }
+
+interface ServerTrack { def: TrackDefinition; ownerId: string; plays: number; publishedAt: number }
 
 function communityTracks(): TrackDefinition[] {
   // Neon Docks — wide Radius-4 sweepers all round, lane-change straight up top, pit at the back.
@@ -28,7 +33,15 @@ function communityTracks(): TrackDefinition[] {
   const b = makeTrack('Hairpin Falls', 'marla', hairpinFallsPieces(), 'community-hairpin-falls');
   b.difficulty = 'Medium';
   b.blurb = 'Banked sweeper, tight inner hairpin, assembled chicane and a bridge return.';
-  return [a, b];
+  // Chicane Forest — player-built, bridged crossover mid-lap.
+  const c = makeTrack('Chicane Forest', 'd0gZpAw', chicaneForestPieces(), 'community-chicane-forest');
+  c.difficulty = 'Technical';
+  c.blurb = 'A forest of direction changes over a bridge — keep it smooth.';
+  // Tarndanya GP — long player-built technical circuit.
+  const d = makeTrack('Tarndanya GP', 'd0gZpAw', tarndanyaPieces(), 'community-tarndanya-gp');
+  d.difficulty = 'Expert';
+  d.blurb = '48-piece technical lap with double-inner hairpins at both ends.';
+  return [a, b, c, d];
 }
 
 function MiniTrack({ track }: { track: TrackDefinition }) {
@@ -56,13 +69,43 @@ export default function TrackHub(props: Props) {
   const [sort, setSort] = useState<'played' | 'rated' | 'new' | 'name'>('played');
   const [query, setQuery] = useState('');
   const [toast, setToast] = useState<string | null>(null);
+  const [serverTracks, setServerTracks] = useState<ServerTrack[]>([]);
+  const socketRef = useRef<Socket | null>(null);
+
+  useEffect(() => {
+    const socket = io(SOCKET_URL, { transports: ['websocket', 'polling'] });
+    socketRef.current = socket;
+    socket.on('published-tracks', (list: ServerTrack[]) => setServerTracks(Array.isArray(list) ? list : []));
+    socket.on('publish-result', (r: { ok: boolean; error?: string }) => {
+      setToast(r.ok ? 'Track published to the Hub for everyone.' : `Publish failed: ${r.error ?? 'unknown error'}`);
+    });
+    socket.on('error-msg', (m: string) => setToast(m));
+    return () => { socket.disconnect(); socketRef.current = null; };
+  }, []);
+
+  useEffect(() => {
+    if (!toast) return;
+    const t = setTimeout(() => setToast(null), 4000);
+    return () => clearTimeout(t);
+  }, [toast]);
+
+  const serverIds = useMemo(() => new Set(serverTracks.map((e) => e.def.id)), [serverTracks]);
 
   const all = useMemo(() => {
-    const officials = officialTracks().map((t) => ({ track: t, kind: 'Official' as const }));
-    const mine = props.save.customTracks.map((t) => ({ track: t, kind: 'Yours' as const }));
-    const comm = communityTracks().map((t) => ({ track: t, kind: 'Community' as const }));
-    return [...officials, ...mine, ...comm];
-  }, [props.save.customTracks]);
+    const officials = officialTracks().map((t) => ({ track: t, kind: 'Official' as const, server: null as ServerTrack | null }));
+    const fromServer = serverTracks.map((e) => ({
+      track: e.def,
+      kind: (e.ownerId === props.save.ownerId ? 'Yours' : 'Community') as 'Yours' | 'Community',
+      server: e,
+    }));
+    const mineLocal = props.save.customTracks
+      .filter((t) => !serverIds.has(t.id))
+      .map((t) => ({ track: t, kind: 'Yours' as const, server: null as ServerTrack | null }));
+    const comm = communityTracks()
+      .filter((t) => !serverIds.has(t.id))
+      .map((t) => ({ track: t, kind: 'Community' as const, server: null as ServerTrack | null }));
+    return [...officials, ...fromServer, ...mineLocal, ...comm];
+  }, [props.save.customTracks, serverTracks, serverIds, props.save.ownerId]);
 
   const ratingOf = (id: string) => {
     let h = 0;
@@ -73,12 +116,12 @@ export default function TrackHub(props: Props) {
   const filtered = all
     .filter(({ track }) => `${track.name} ${track.author}`.toLowerCase().includes(query.toLowerCase()))
     .sort((a, b) => {
-      const plays = (t: TrackDefinition) => props.save.communityPlays[t.id] ?? (t.id.startsWith('official') ? 1200 : t.id.startsWith('community') ? 300 : 0);
+      const plays = (e: (typeof all)[number]) => e.server?.plays ?? props.save.communityPlays[e.track.id] ?? (e.track.id.startsWith('official') ? 1200 : e.track.id.startsWith('community') ? 300 : 0);
       switch (sort) {
         case 'rated': return ratingOf(b.track.id) - ratingOf(a.track.id);
         case 'new': return b.track.createdAt - a.track.createdAt;
         case 'name': return a.track.name.localeCompare(b.track.name);
-        default: return plays(b.track) - plays(a.track);
+        default: return plays(b) - plays(a);
       }
     });
 
@@ -114,9 +157,18 @@ export default function TrackHub(props: Props) {
       </div>
 
       <div className="hub-grid">
-        {filtered.map(({ track, kind }) => {
-          const plays = props.save.communityPlays[track.id] ?? (track.id.startsWith('official') ? 1200 : track.id.startsWith('community') ? 300 : 0);
+        {filtered.map(({ track, kind, server }) => {
+          const plays = server?.plays ?? props.save.communityPlays[track.id] ?? (track.id.startsWith('official') ? 1200 : track.id.startsWith('community') ? 300 : 0);
           const mine = kind === 'Yours';
+          const publishTrack = () => socketRef.current?.emit('publish-track', { track, ownerId: props.save.ownerId });
+          const deleteTrack = () => {
+            if (!window.confirm(`Delete “${track.name}” permanently?`)) return;
+            if (server) socketRef.current?.emit('delete-track', { id: track.id, ownerId: props.save.ownerId });
+            if (props.save.customTracks.some((t) => t.id === track.id)) {
+              props.onChangeSave({ ...props.save, customTracks: props.save.customTracks.filter((t) => t.id !== track.id) });
+            }
+            setToast(`Deleted “${track.name}”.`);
+          };
           return (
             <article key={track.id} className="hub-card panel">
               <div className="hub-card-head">
@@ -132,6 +184,8 @@ export default function TrackHub(props: Props) {
                 <button className="btn btn-primary" onClick={() => props.onPlay(track)}>Race</button>
                 <button className="btn" onClick={() => props.onEdit(mine ? track : { ...structuredClone(track), id: `custom-${Date.now().toString(36)}`, name: `${track.name} (remix)` })}>{mine ? 'Edit' : 'Remix'}</button>
                 <button className="btn" onClick={() => download(track)}>JSON</button>
+                {mine && !server && <button className="btn" onClick={publishTrack} title="Share this track with all players via the server">Publish</button>}
+                {mine && <button className="btn btn-danger" onClick={deleteTrack}>Delete</button>}
               </div>
             </article>
           );

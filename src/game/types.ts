@@ -28,6 +28,8 @@ export interface HudState {
   throttle: number;
   brake: number;
   gripRatio: number;
+  slipAngle: number; // rad, + drifting right
+  drift: number;     // 0..1 slide intensity
   inLaneZone: boolean;
   inPitZone: boolean;
   deslothed: boolean;

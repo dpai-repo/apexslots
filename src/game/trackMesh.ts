@@ -1,9 +1,15 @@
 import * as THREE from 'three';
-import { TrackSpline } from '../../shared/spline.js';
+import { Sample, TrackSpline } from '../../shared/spline.js';
 import { TrackDefinition } from '../../shared/trackModel.js';
+import { buildCarMesh } from './buildCar.js';
 
 const ROAD_HALF = 3.5;
 const CURB_HALF = ROAD_HALF + 0.75;
+
+/** Height of the banked road surface at a lateral offset from the centreline. */
+function bankY(s: Sample, lateral: number): number {
+  return s.y - lateral * Math.tan(s.bankAngle);
+}
 
 function woodTexture(): THREE.Texture {
   const c = document.createElement('canvas');
@@ -135,7 +141,7 @@ export function buildTrackScene(def: TrackDefinition, spline: TrackSpline): Trac
     const s = samples[i];
     const sDist = i * spline.spacing;
     for (const side of [-1, 1]) {
-      roadPos.push(s.x + s.px * ROAD_HALF * side, s.y + 0.06, s.z + s.pz * ROAD_HALF * side);
+      roadPos.push(s.x + s.px * ROAD_HALF * side, bankY(s, ROAD_HALF * side) + 0.06, s.z + s.pz * ROAD_HALF * side);
       roadUv.push(side < 0 ? 0 : 1, sDist / 7);
     }
     if (vi >= 2) {
@@ -154,7 +160,7 @@ export function buildTrackScene(def: TrackDefinition, spline: TrackSpline): Trac
   roadGeo.setAttribute('uv', new THREE.Float32BufferAttribute(roadUv, 2));
   roadGeo.setIndex(roadIdx);
   roadGeo.computeVertexNormals();
-  const road = new THREE.Mesh(roadGeo, new THREE.MeshStandardMaterial({ map: asphaltTexture(), roughness: 0.55, metalness: 0.08 }));
+  const road = new THREE.Mesh(roadGeo, new THREE.MeshStandardMaterial({ map: asphaltTexture(), roughness: 0.55, metalness: 0.08, side: THREE.DoubleSide }));
   road.receiveShadow = true;
   group.add(road);
 
@@ -168,7 +174,7 @@ export function buildTrackScene(def: TrackDefinition, spline: TrackSpline): Trac
       const segIndex = Math.floor(i / (stride * 6));
       const cc = segIndex % 2 === 0 ? red : white;
       for (const r of [ROAD_HALF, CURB_HALF]) {
-        pos.push(s.x + s.px * r * side, s.y + 0.03, s.z + s.pz * r * side);
+        pos.push(s.x + s.px * r * side, bankY(s, r * side) + 0.03, s.z + s.pz * r * side);
         col.push(cc.r, cc.g, cc.b);
       }
       if (v2 >= 2) {
@@ -183,9 +189,36 @@ export function buildTrackScene(def: TrackDefinition, spline: TrackSpline): Trac
     g2.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
     g2.setIndex(idx);
     g2.computeVertexNormals();
-    const mesh = new THREE.Mesh(g2, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.6 }));
+    const mesh = new THREE.Mesh(g2, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.6, side: THREE.DoubleSide }));
     mesh.receiveShadow = true;
     group.add(mesh);
+  }
+
+  // ── Edge skirts: give the ribbon thickness so elevated/banked sections
+  // read as solid plastic track instead of a vanishingly thin sheet. ──
+  for (const side of [-1, 1]) {
+    const pos: number[] = [], idx: number[] = [];
+    let v3 = 0;
+    for (let i = 0; i < m; i += stride) {
+      const s = samples[i];
+      const topY = bankY(s, CURB_HALF * side) + 0.02;
+      const ex = s.x + s.px * CURB_HALF * side;
+      const ez = s.z + s.pz * CURB_HALF * side;
+      pos.push(ex, topY, ez, ex, topY - 0.55, ez);
+      if (v3 >= 2) {
+        const a = v3 - 2, b = v3 - 1, cIdx = v3, d = v3 + 1;
+        if (side > 0) idx.push(a, b, cIdx, b, d, cIdx); else idx.push(a, cIdx, b, b, cIdx, d);
+      }
+      v3 += 2;
+    }
+    idx.push(v3 - 2, 0, v3 - 1, v3 - 1, 0, 1);
+    const sg = new THREE.BufferGeometry();
+    sg.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    sg.setIndex(idx);
+    sg.computeVertexNormals();
+    const skirt = new THREE.Mesh(sg, new THREE.MeshStandardMaterial({ color: '#24262a', roughness: 0.85, side: THREE.DoubleSide }));
+    skirt.castShadow = true;
+    group.add(skirt);
   }
 
   // ── Start/finish line + gantry ──
@@ -199,7 +232,9 @@ export function buildTrackScene(def: TrackDefinition, spline: TrackSpline): Trac
   line.rotation.z = 0;
   const lineHolder = new THREE.Group();
   lineHolder.position.set(s0.x, s0.y + 0.13, s0.z);
+  lineHolder.rotation.order = 'YXZ';
   lineHolder.rotation.y = heading0;
+  lineHolder.rotation.z = s0.bankAngle;
   lineHolder.add(line);
   group.add(lineHolder);
 
@@ -299,6 +334,31 @@ export function buildTrackScene(def: TrackDefinition, spline: TrackSpline): Trac
     }
   }
 
+  // ── Paddock: parked cars beside the start straight (only where the
+  // footprint is clear of every strand of track). ──
+  {
+    const parkedCols = ['#e3402e', '#2e7fe3', '#f2b705', '#37b24d'];
+    const parkedBodies = ['studio-gt', 'dtm', 'groupc', 'classic-f1'];
+    for (let k = 0; k < 4; k++) {
+      const sDistKm = 12 + k * 5.4;
+      const s = spline.sampleAt(sDistKm);
+      const lat = -(ROAD_HALF + 3.1); // left of the start straight, on the table
+      const px = s.x + s.px * lat;
+      const pz = s.z + s.pz * lat;
+      if (px < minX - 22 || px > maxX + 22 || pz < minZ - 17 || pz > maxZ + 17) continue;
+      let blocked = false;
+      for (let idx = 0; idx < m && !blocked; idx += 3) {
+        const o = samples[idx];
+        if (Math.hypot(o.x - px, o.z - pz) < 6.2) blocked = true;
+      }
+      if (blocked) continue;
+      const parked = buildCarMesh(parkedBodies[k], parkedCols[k], k + 1);
+      parked.group.position.set(px, 0.02, pz);
+      parked.group.rotation.y = Math.atan2(s.tx, s.tz);
+      group.add(parked.group);
+    }
+  }
+
   // ── Lane-changer chevrons + pit tinting ──
   const chevMat = new THREE.MeshBasicMaterial({ color: '#f2b705', transparent: true, opacity: 0.75, side: THREE.DoubleSide });
   const pitMat = new THREE.MeshBasicMaterial({ color: '#2e9be3', transparent: true, opacity: 0.22, side: THREE.DoubleSide });
@@ -309,8 +369,10 @@ export function buildTrackScene(def: TrackDefinition, spline: TrackSpline): Trac
       const pl = new THREE.Mesh(new THREE.PlaneGeometry(ROAD_HALF * 2 - 0.6, 1.1), chevMat);
       pl.rotation.x = -Math.PI / 2;
       const holder = new THREE.Group();
-      holder.position.set(s.x, s.y + 0.12, s.z);
+      holder.position.set(s.x, bankY(s, 0) + 0.12, s.z);
+      holder.rotation.order = 'YXZ';
       holder.rotation.y = Math.atan2(s.tx, s.tz);
+      holder.rotation.z = s.bankAngle;
       holder.add(pl);
       group.add(holder);
     }
@@ -322,8 +384,10 @@ export function buildTrackScene(def: TrackDefinition, spline: TrackSpline): Trac
       const pl = new THREE.Mesh(new THREE.PlaneGeometry(ROAD_HALF * 2, 1.5), pitMat);
       pl.rotation.x = -Math.PI / 2;
       const holder = new THREE.Group();
-      holder.position.set(s.x, s.y + 0.1, s.z);
+      holder.position.set(s.x, bankY(s, 0) + 0.1, s.z);
+      holder.rotation.order = 'YXZ';
       holder.rotation.y = Math.atan2(s.tx, s.tz);
+      holder.rotation.z = s.bankAngle;
       holder.add(pl);
       group.add(holder);
     }
@@ -428,8 +492,10 @@ export function buildTrackScene(def: TrackDefinition, spline: TrackSpline): Trac
       const pl = new THREE.Mesh(new THREE.PlaneGeometry(ROAD_HALF * 2, 1.5), bankedMat);
       pl.rotation.x = -Math.PI / 2;
       const holder = new THREE.Group();
-      holder.position.set(s.x, s.y + 0.09, s.z);
+      holder.position.set(s.x, bankY(s, 0) + 0.09, s.z);
+      holder.rotation.order = 'YXZ';
       holder.rotation.y = Math.atan2(s.tx, s.tz);
+      holder.rotation.z = s.bankAngle;
       holder.add(pl);
       group.add(holder);
     }

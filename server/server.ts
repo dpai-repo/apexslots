@@ -5,8 +5,10 @@
 // Players who drop out are taken over by AI drivers so races never stall.
 
 import { createServer } from 'node:http';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { Server } from 'socket.io';
-import { TrackSpline } from '../shared/spline.js';
+import { TrackSpline, fullValidation } from '../shared/spline.js';
 import { RaceSim, CarInput, statsForLevels, STOCK_STATS } from '../shared/sim.js';
 import { AiDriver } from '../shared/ai.js';
 import { officialTracks, TrackDefinition } from '../shared/trackModel.js';
@@ -42,6 +44,69 @@ interface Room {
 const rooms = new Map<string, Room>();
 const COLORS = ['#e3402e', '#2e7fe3', '#f2b705', '#37b24d', '#9b59d0', '#ff7a1a'];
 const BOT_NAMES = ['Vex', 'Marla', 'Koda', 'Iris', 'Dex', 'Nova'];
+
+// ── Published-track registry (Hub sharing, persisted as JSON) ──────────────
+interface PublishedTrack {
+  def: TrackDefinition;
+  ownerId: string;
+  plays: number;
+  publishedAt: number;
+}
+const registry = new Map<string, PublishedTrack>();
+const DATA_FILE = join(process.cwd(), 'server-data', 'published-tracks.json');
+
+function loadRegistry() {
+  try {
+    if (existsSync(DATA_FILE)) {
+      const arr = JSON.parse(readFileSync(DATA_FILE, 'utf8')) as PublishedTrack[];
+      if (Array.isArray(arr)) {
+        for (const e of arr) if (e?.def?.id) registry.set(e.def.id, e);
+      }
+    }
+  } catch { /* start with an empty registry */ }
+}
+function saveRegistry() {
+  try {
+    mkdirSync(dirname(DATA_FILE), { recursive: true });
+    writeFileSync(DATA_FILE, JSON.stringify([...registry.values()], null, 1));
+  } catch { /* persistence is best-effort */ }
+}
+loadRegistry();
+
+function publishedList() {
+  return [...registry.values()].map((e) => ({ def: e.def, ownerId: e.ownerId, plays: e.plays, publishedAt: e.publishedAt }));
+}
+function broadcastTracks() {
+  io.emit('published-tracks', publishedList());
+}
+function sanitizeTrack(raw: unknown): TrackDefinition | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const d = raw as TrackDefinition;
+  if (d.version !== 2 || !Array.isArray(d.pieces) || d.pieces.length < 3 || d.pieces.length > 200) return null;
+  try { return JSON.parse(JSON.stringify(d)) as TrackDefinition; } catch { return null; }
+}
+function resolveTrack(payload: { trackId?: string; trackDef?: TrackDefinition }): TrackDefinition | null {
+  if (payload.trackDef) {
+    const def = sanitizeTrack(payload.trackDef);
+    if (!def) return null;
+    return fullValidation(def).ok ? def : null;
+  }
+  return officialTracks().find((t) => t.id === payload.trackId)
+    ?? registry.get(payload.trackId ?? '')?.def
+    ?? officialTracks()[0];
+}
+function registerTrack(def: TrackDefinition, ownerId: string | undefined): PublishedTrack {
+  const existing = registry.get(def.id);
+  const entry: PublishedTrack = {
+    def,
+    ownerId: ownerId || existing?.ownerId || 'anon',
+    plays: existing?.plays ?? 0,
+    publishedAt: existing?.publishedAt ?? Date.now(),
+  };
+  registry.set(def.id, entry);
+  saveRegistry();
+  return entry;
+}
 
 const httpServer = createServer((req, res) => {
   if (req.url === '/health') { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ ok: true, rooms: rooms.size })); return; }
@@ -103,6 +168,8 @@ function fillBots(room: Room, target: number) {
 }
 
 function startRace(room: Room) {
+  const reg = registry.get(room.track.id);
+  if (reg) { reg.plays++; saveRegistry(); broadcastTracks(); }
   let spline: TrackSpline;
   try {
     spline = new TrackSpline(room.track);
@@ -185,10 +252,11 @@ function stopRoom(room: Room) {
 
 io.on('connection', (socket) => {
   let myRoom: Room | null = null;
+  socket.emit('published-tracks', publishedList());
 
-  socket.on('create-room', (payload: { name?: string; levels?: [number, number, number, number]; trackId?: string; laps?: number; weather?: 'dry' | 'wet' | 'storm' }) => {
-    const tracks = officialTracks();
-    const track = tracks.find((t) => t.id === payload?.trackId) ?? tracks[0];
+  socket.on('create-room', (payload: { name?: string; levels?: [number, number, number, number]; trackId?: string; trackDef?: TrackDefinition; laps?: number; weather?: 'dry' | 'wet' | 'storm' }) => {
+    const track = resolveTrack(payload ?? {});
+    if (!track) { socket.emit('error-msg', 'That custom track failed validation on the server.'); return; }
     const room: Room = {
       code: makeCode(), hostId: socket.id,
       seats: [{
@@ -254,11 +322,11 @@ io.on('connection', (socket) => {
     if (open && addHumanSeat(open, socket.id, name, levels)) {
       room = open;
     } else {
-      const tracks = officialTracks();
+      const pool = [...officialTracks(), ...[...registry.values()].map((e) => e.def)];
       room = {
         code: makeCode(), hostId: socket.id,
         seats: [{ socketId: socket.id, name: name.slice(0, 16), color: COLORS[0], levels, ready: true, carId: null, isAI: false }],
-        track: tracks[Math.floor(Math.random() * tracks.length)],
+        track: pool[Math.floor(Math.random() * pool.length)],
         laps: Math.min(8, Math.max(1, payload?.laps ?? 3)),
         weather: payload?.weather ?? 'dry',
         sim: null, drivers: new Map(), inputs: new Map(), laneEdges: new Set(),
@@ -294,10 +362,39 @@ io.on('connection', (socket) => {
     emitLobby(myRoom);
   });
 
-  socket.on('set-track', (trackId: string) => {
+  socket.on('set-track', (payload: { trackId?: string; trackDef?: TrackDefinition } | string) => {
     if (!myRoom || myRoom.hostId !== socket.id || myRoom.sim) return;
-    const t = officialTracks().find((x) => x.id === trackId);
+    const norm = typeof payload === 'string' ? { trackId: payload } : (payload ?? {});
+    const t = resolveTrack(norm);
     if (t) { myRoom.track = t; emitLobby(myRoom); }
+    else socket.emit('error-msg', 'That custom track failed validation on the server.');
+  });
+
+  // ── Published-track registry (Hub sharing) ──
+  socket.on('publish-track', (payload: { track?: TrackDefinition; ownerId?: string }) => {
+    const def = sanitizeTrack(payload?.track);
+    if (!def) { socket.emit('publish-result', { ok: false, error: 'Malformed track data.' }); return; }
+    if (!def.id || def.id.startsWith('official-')) def.id = `pub-${Date.now().toString(36)}`;
+    const v = fullValidation(def);
+    if (!v.ok) {
+      socket.emit('publish-result', { ok: false, error: v.issues[0] ?? 'Track failed validation.' });
+      return;
+    }
+    registerTrack(def, payload.ownerId);
+    socket.emit('publish-result', { ok: true, id: def.id });
+    broadcastTracks();
+  });
+
+  socket.on('delete-track', (payload: { id?: string; ownerId?: string }) => {
+    const entry = payload?.id ? registry.get(payload.id) : undefined;
+    if (!entry) return;
+    if (entry.ownerId !== payload.ownerId) {
+      socket.emit('error-msg', 'You can only delete your own published tracks.');
+      return;
+    }
+    registry.delete(entry.def.id);
+    saveRegistry();
+    broadcastTracks();
   });
 
   socket.on('start-race', () => {

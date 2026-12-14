@@ -23,7 +23,16 @@ pointing the client at it):
 
 ```bash
 npm run build
+VITE_SOCKET_URL=https://your-game-server.example.com npm run build
 ```
+
+**GitHub Pages:** `.github/workflows/pages.yml` builds and deploys `dist/` on
+every push to `main` (relative asset paths, `base: './'`). The static site
+plays fully offline (Quick Race / GP / Time Trial / Editor / Hub). For
+multiplayer + Hub sharing from Pages, deploy `server/server.ts` anywhere
+(e.g. a small VPS or Fly.io) and set the repo variable `VITE_SOCKET_URL` to
+its URL; the workflow passes it into the build. Published Hub tracks persist
+server-side as JSON in `server-data/published-tracks.json`.
 
 ## How to play
 
@@ -48,10 +57,18 @@ crash in the first hairpin, exactly like the real thing.
 Official tracks escalate from gentle to technical, labelled by difficulty:
 
 1. **Doubled Oval** (Beginner) — folded oval, gentle sweepers, bridge on the way home.
-2. **Plan 1** (Easy) — the guide's opening layout, faithfully rebuilt piece for piece.
+2. **Ram GP** (Easy) — compact player-built club racer with banked sweepers.
 3. **Lamikaya GP** (Medium) — the Kyalami layout (guide Plan 35/3): flowing sweepers and hairpins.
-4. **Lollipop Loop** (Technical) — long oval with a loop-the-loop circle and a bridge return.
+4. **Banks GP** (Technical) — six banked curves flex to close the loop (elastic closure, below).
 5. **Paperclip Chicane** (Expert) — dented paperclip: banked kink up top, assembled chicane in the dent.
+
+Community-seeded circuits in the Hub include **Chicane Forest** and
+**Tarndanya GP** (player-built), plus Neon Docks and Hairpin Falls.
+
+Past ~74% of the grip limit the tail steps out: the car develops a **slip
+angle** (visible nose-in yaw, a DRIFT HUD chip and tyre shriek), which scrubs
+speed and eats grip — a controlled drift rotates the car for a hairpin, an
+uncontrolled one deslots. AI drivers catch slides by easing the power off.
 
 AI drivers use a fraction of their own grip limit (skill-scaled margins,
 early braking, occasional overdrive mistakes) on near-player equipment, so
@@ -96,8 +113,8 @@ sections. The catalog (plain functional descriptors, no brand names) has:
 The palette is a searchable, collapsible tile grid (no scrolling hunts).
 Hover a catalog piece to see a dashed **ghost preview** where it will land;
 click to place it after the selected piece. **Simple-layout templates**
-(Doubled Oval, Plan 1, Lamikaya GP, Lollipop Loop, Paperclip Chicane — the
-guide's beginner shapes) load in one click, and your working layout
+(Doubled Oval, Ram GP, Lamikaya GP, Banks GP, Paperclip Chicane, Plan 1,
+Lollipop Loop, Chicane Forest, Tarndanya GP) load in one click, and your working layout
 autosaves as a draft. The **Build Order** strip
 below the canvas mirrors the physical chain — drag to reorder, flip bend
 direction (`F`), duplicate, delete. Full **undo/redo** (`Ctrl/⌘+Z`,
@@ -113,7 +130,12 @@ Every track is validated before it can be raced or published
 (spec §4.2, adapted to sequences):
 
 1. **Loop closure** — the final piece must meet the first within tolerance,
-   with matching heading.
+   with matching heading. Like real plastic track, banked and gentle curves
+   **flex** (bounded: banked ±15°, others ±5–8°) to absorb small nominal gaps
+   on full-size laps — *elastic closure*, reported in the validation panel.
+   The whole road surface is also **banked cosmetically** from smoothly
+   signed curvature over each whole corner (cars roll with it), and the
+   editor can set an 8-way **start heading** for the first piece.
 2. **Lane connectivity** — sequence pieces connect structurally; lane
    changers are counted (warns if there is no overtaking).
 3. **Minimum length** — 240 world units (≈5¼ m at set scale; the guide's
@@ -124,8 +146,11 @@ Every track is validated before it can be raced or published
 
 Tracks are lightweight JSON: **export/import files, or copy a share link**
 (`#track=…`) that opens the layout straight in the editor. The Hub lists
-official, community, and your published tracks with play counts; creators
-earn ◆5 credits each time their track is raced from the Hub.
+official, community, server-published and your local tracks with play counts;
+**Publish** shares a track to every player via the game server (persisted as
+JSON, deletable by its owner), and creators earn ◆5 credits each time their
+track is raced from the Hub. Published and custom tracks are also selectable
+in the multiplayer lobby.
 
 ## Garage & progression
 
@@ -163,7 +188,8 @@ Deliberate simplifications vs. the spec's aspirational stack (documented,
 not hidden): Three.js instead of Babylon (spec allows either); the shared
 TypeScript sim instead of a Wasm core (identical client/server code path,
 same determinism guarantees, no toolchain friction); in-memory rooms +
-`localStorage` instead of Postgres/Redis/S3 (single-node deployment);
+JSON-file track registry + `localStorage` saves instead of
+Postgres/Redis/S3 (single-node deployment);
 CSS vignette instead of a DOF post-pass for the tilt-shift feel.
 
 ## Development

@@ -62,6 +62,9 @@ export class AiDriver {
     if (car.speed < targetSpeed - 0.4) throttle = Math.min(1, (targetSpeed - car.speed) / 6 + 0.35);
     else if (car.speed > targetSpeed + 1.2) brake = Math.min(1, (car.speed - targetSpeed) / 8);
 
+    // Catch a slide: ease the power off before the tail goes fully round.
+    if (Math.abs(car.slipAngle) > 0.38) throttle = Math.min(throttle, 0.3);
+
     // Pit rule compliance for Grand Prix AI.
     if (sim.config.pitRule && spline.inPitZone(car.s) && car.speed > 8) { throttle = 0; brake = 0.8; }
 

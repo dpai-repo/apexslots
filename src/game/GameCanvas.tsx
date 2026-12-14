@@ -151,7 +151,12 @@ export default function GameCanvas(props: Props) {
     };
 
     // ── Online sync ──
+    // Deslot UI (popup/message/sound) is driven ONLY by the server's flag for
+    // our own slot — local prediction deslots must never surface it, or every
+    // pack deslot in a corner pops it up on everyone else's screen too.
     let serverFinished = false;
+    let serverDeslothed = false;
+    let serverDeslotSince = 0;
     const onSnapshot = (payload: { cars: Array<Record<string, unknown>> }) => {
       if (!p.socket || !p.serverCarIds) return;
       const L = spline.length;
@@ -160,6 +165,14 @@ export default function GameCanvas(props: Props) {
         if (idx < 0 || idx >= cars.length) continue;
         const car = cars[idx];
         if (idx === p.playerIndex && !p.spectator) {
+          const sd = Boolean(snap.deslothed);
+          if (sd && !serverDeslothed) {
+            serverDeslotSince = performance.now();
+            audio.crash();
+            message = 'DESLOTTED! Press R to reset (+3s)';
+            messageUntil = performance.now() + 3500;
+          }
+          serverDeslothed = sd;
           // prediction reconciliation: signed wrap-aware distance error
           const target = Number(snap.s);
           const curMod = ((car.s % L) + L) % L;
@@ -173,6 +186,8 @@ export default function GameCanvas(props: Props) {
           car.lane = snap.lane as 0 | 1;
           car.laneT = Number(snap.laneT);
           car.deslothed = Boolean(snap.deslothed);
+          car.slipAngle = Number(snap.slipAngle ?? 0);
+          car.drift = Number(snap.drift ?? 0);
           car.penaltyTime = Number(snap.penaltyTime);
           car.bestLapTime = (snap.bestLapTime as number | null) ?? car.bestLapTime;
         } else {
@@ -279,6 +294,8 @@ export default function GameCanvas(props: Props) {
         }
       }
 
+      const onlineUi = !!p.socket && !p.spectator;
+
       // Fixed-step simulation
       if (started && !paused && !sim.finished) {
         acc += dt;
@@ -296,15 +313,17 @@ export default function GameCanvas(props: Props) {
           acc -= STEP;
         }
         // events → audio + messages + ghost handling
+        // Online, deslot/reset UI comes from server snapshots (above), never
+        // from local prediction events.
         for (const ev of sim.drainEvents()) {
-          if (ev.type === 'deslot' && ev.carId === playerCar.id) {
+          if (!onlineUi && ev.type === 'deslot' && ev.carId === playerCar.id) {
             audio.crash();
             message = 'DESLOTTED! Press R to reset (+3s)';
             messageUntil = now + 3500;
-          } else if (ev.type === 'lanechange-blocked' && ev.carId === playerCar.id) {
+          } else if (!onlineUi && ev.type === 'lanechange-blocked' && ev.carId === playerCar.id) {
             message = 'No lane-change crossover here — find the yellow chevrons!';
             messageUntil = now + 2200;
-          } else if (ev.type === 'reset' && ev.carId === playerCar.id) {
+          } else if (!onlineUi && ev.type === 'reset' && ev.carId === playerCar.id) {
             message = 'Back on the slot. Go!';
             messageUntil = now + 1600;
           } else if (ev.type === 'lap' && ev.carId === playerCar.id) {
@@ -359,7 +378,7 @@ export default function GameCanvas(props: Props) {
               spin: new THREE.Vector3((Math.random() - 0.5) * 9, (Math.random() - 0.5) * 7, (Math.random() - 0.5) * 9),
             });
             displayPos[i].set(pos.x, pos.y + 0.1, pos.z);
-            if (i === p.playerIndex) audio.crash();
+            if (i === p.playerIndex && !p.socket) audio.crash(); // online: crash sound comes from the server flag
           }
         } else if (tumble?.active) {
           tumble.active = false;
@@ -380,11 +399,15 @@ export default function GameCanvas(props: Props) {
             vis.group.position.x += (Math.random() - 0.5) * 0.07;
             vis.group.position.z += (Math.random() - 0.5) * 0.07;
           }
-          vis.group.rotation.y = pos.heading;
+          // Heading + drift yaw: a sliding car points nose-in vs the slot.
+          vis.group.rotation.y = pos.heading - car.slipAngle * 0.9;
           vis.group.rotation.x = -Math.asin(THREE.MathUtils.clamp(smp.ty, -1, 1));
           const latVel = dt > 0 ? (car.lateral - prevLateral) / Math.max(dt, 1e-4) : 0;
           if (i === p.playerIndex) prevLateral = car.lateral;
-          vis.group.rotation.z = THREE.MathUtils.clamp(latVel * -0.045, -0.16, 0.16) + (gripShake && i === p.playerIndex ? (Math.random() - 0.5) * 0.05 : 0);
+          // Roll: lane-change lean + track banking + lean-out of a drift.
+          vis.group.rotation.z = THREE.MathUtils.clamp(latVel * -0.045, -0.16, 0.16)
+            + smp.bankAngle * 0.9 - car.slipAngle * 0.1
+            + (gripShake && i === p.playerIndex ? (Math.random() - 0.5) * 0.05 : 0);
         } else {
           const tb = tumbles.get(car.id)!;
           tb.vel.y -= 32 * dt;
@@ -426,7 +449,8 @@ export default function GameCanvas(props: Props) {
           const pos = spline.positionAt(smp.s, smp.lateral);
           ghostVisual.group.position.set(pos.x, pos.y + 0.05, pos.z);
           ghostVisual.group.rotation.y = pos.heading;
-          ghostVisual.group.rotation.x = 0; ghostVisual.group.rotation.z = 0;
+          ghostVisual.group.rotation.x = 0;
+          ghostVisual.group.rotation.z = spline.sampleAt(smp.s).bankAngle * 0.9;
         } else ghostVisual.group.visible = false;
       }
 
@@ -462,14 +486,17 @@ export default function GameCanvas(props: Props) {
       camera.position.copy(camPos);
       camera.lookAt(camLook);
 
-      // ── Audio ──
-      if (started && !finishedSent) {
+      // ── Audio ── (silent while paused: no motor, no joint clicks)
+      if (started && !finishedSent && !paused) {
         const ratio = playerCar.speed / Math.max(1, playerCar.stats.topSpeed);
-        audio.updateMotor(Math.min(1, ratio), playerCar.throttle, !paused);
+        audio.updateMotor(Math.min(1, ratio), playerCar.throttle, true);
+        audio.updateSkid(playerCar.speed > 8 ? playerCar.drift : 0);
         clickAcc += playerCar.speed * dt;
-        if (clickAcc > 9 && !playerCar.deslothed) { clickAcc = 0; audio.clickClack(0.3 + ratio * 0.7); }
+        if (clickAcc > 16 && !playerCar.deslothed) { clickAcc = 0; audio.clickClack(0.25 + ratio * 0.55); }
       } else {
+        clickAcc = 0;
         audio.updateMotor(0, 0, false);
+        audio.updateSkid(0);
       }
 
       // ── HUD (throttled) ──
@@ -484,9 +511,11 @@ export default function GameCanvas(props: Props) {
           speedRatio: Math.min(1, playerCar.speed / Math.max(1, playerCar.stats.topSpeed)),
           throttle: inputNow.throttle, brake: inputNow.brake,
           gripRatio: playerCar.gripRatio,
+          slipAngle: playerCar.slipAngle, drift: playerCar.drift,
           inLaneZone: spline.inLaneZone(playerCar.s),
           inPitZone: spline.inPitZone(playerCar.s),
-          deslothed: playerCar.deslothed, deslotTimer: playerCar.deslotTimer,
+          deslothed: onlineUi ? serverDeslothed : playerCar.deslothed,
+          deslotTimer: onlineUi ? (serverDeslothed ? (performance.now() - serverDeslotSince) / 1000 : 0) : playerCar.deslotTimer,
           lap: Math.min(p.laps, Math.max(1, playerCar.lap + 1)),
           laps: p.laps,
           position: standings.indexOf(playerCar) + 1,

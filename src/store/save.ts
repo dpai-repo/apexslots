@@ -7,6 +7,7 @@ export interface GhostLap {
 }
 
 export interface SaveData {
+  ownerId: string; // stable per-install id for published-track ownership
   name: string;
   credits: number;
   upgrades: { top: number; acc: number; grip: number; lane: number }; // 0..10 each
@@ -25,6 +26,7 @@ const KEY = 'apexslots-save-v1';
 
 export function defaultSave(): SaveData {
   return {
+    ownerId: '',
     name: 'Rookie',
     credits: 250,
     upgrades: { top: 0, acc: 0, grip: 0, lane: 0 },
@@ -48,6 +50,10 @@ export function loadSave(): SaveData {
     const merged = { ...defaultSave(), ...parsed, upgrades: { ...defaultSave().upgrades, ...(parsed.upgrades ?? {}) } };
     // v1 (grid) tracks are incompatible with the piece-catalog editor — drop them.
     merged.customTracks = (merged.customTracks ?? []).filter((t) => t && t.version === 2 && Array.isArray(t.pieces));
+    if (!merged.ownerId) {
+      merged.ownerId = `owner-${Date.now().toString(36)}-${Math.floor(Math.random() * 1e9).toString(36)}`;
+      try { localStorage.setItem(KEY, JSON.stringify(merged)); } catch { /* storage unavailable */ }
+    }
     return merged;
   } catch {
     return defaultSave();

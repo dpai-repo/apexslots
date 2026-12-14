@@ -178,7 +178,6 @@ export default function Editor(props: Props) {
     } catch { /* corrupted draft ignored */ }
     return starterTrack();
   });
-  const [name, setName] = useState(def.name);
   const [selectedIdx, setSelectedIdx] = useState(def.pieces.length - 1);
   const [hoverKind, setHoverKind] = useState<string | null>(null);
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
@@ -186,8 +185,8 @@ export default function Editor(props: Props) {
   const [showImport, setShowImport] = useState(false);
   const [importText, setImportText] = useState('');
   const [dragIdx, setDragIdx] = useState<number | null>(null);
-  const [past, setPast] = useState<SeqPiece[][]>([]);
-  const [future, setFuture] = useState<SeqPiece[][]>([]);
+  const [past, setPast] = useState<TrackDefinition[]>([]);
+  const [future, setFuture] = useState<TrackDefinition[]>([]);
   const [query, setQuery] = useState('');
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [finishing, setFinishing] = useState(false);
@@ -198,7 +197,7 @@ export default function Editor(props: Props) {
   const crossings = useMemo(() => findCrossings(walk.points), [walk]);
   const validation = useMemo(() => {
     try { return fullValidation(def); }
-    catch (e) { return { ok: false, issues: [String(e)], warnings: [] as string[], lapLength: 0, curveCount: 0, laneChangerCount: 0, tightestRadius: 0, minCornerSpeed: 0, closureError: 0, headingErrorDeg: 0, selfIntersects: false, bridgedCrossings: 0, clashCrossings: 0, pieceCount: def.pieces.length }; }
+    catch (e) { return { ok: false, issues: [String(e)], warnings: [] as string[], lapLength: 0, curveCount: 0, laneChangerCount: 0, tightestRadius: 0, minCornerSpeed: 0, closureError: 0, headingErrorDeg: 0, selfIntersects: false, bridgedCrossings: 0, clashCrossings: 0, pieceCount: def.pieces.length, elasticFlexDeg: 0 }; }
   }, [def]);
 
   // Ghost walk with the hovered catalog piece inserted at the insertion point.
@@ -231,8 +230,8 @@ export default function Editor(props: Props) {
 
   // Autosave the working draft so a reload doesn't lose a half-built circuit.
   useEffect(() => {
-    try { localStorage.setItem(DRAFT_KEY, JSON.stringify({ ...def, name })); } catch { /* storage unavailable */ }
-  }, [def, name]);
+    try { localStorage.setItem(DRAFT_KEY, JSON.stringify(def)); } catch { /* storage unavailable */ }
+  }, [def]);
 
   useEffect(() => {
     if (restoredDraftRef.current) setToast('Restored your last editor draft.');
@@ -254,26 +253,26 @@ export default function Editor(props: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [def, selectedIdx, past, future]);
 
-  // ── Undo/redo history (pieces snapshots) ──
+  // ── Undo/redo history (whole-definition snapshots: pieces + metadata) ──
   const pushHistory = () => {
-    setPast((p) => [...p.slice(-119), def.pieces]);
+    setPast((p) => [...p.slice(-119), structuredClone(def)]);
     setFuture([]);
   };
   const undo = () => {
     if (past.length === 0) return;
     const prev = past[past.length - 1];
-    setFuture((f) => [def.pieces, ...f]);
+    setFuture((f) => [structuredClone(def), ...f]);
     setPast(past.slice(0, -1));
-    setDef((d) => ({ ...d, pieces: prev }));
-    setSelectedIdx((i) => Math.max(0, Math.min(i, prev.length - 1)));
+    setDef(structuredClone(prev));
+    setSelectedIdx((i) => Math.max(0, Math.min(i, prev.pieces.length - 1)));
   };
   const redo = () => {
     if (future.length === 0) return;
     const next = future[0];
-    setPast((p) => [...p, def.pieces]);
+    setPast((p) => [...p, structuredClone(def)]);
     setFuture(future.slice(1));
-    setDef((d) => ({ ...d, pieces: next }));
-    setSelectedIdx((i) => Math.max(0, Math.min(i, next.length - 1)));
+    setDef(structuredClone(next));
+    setSelectedIdx((i) => Math.max(0, Math.min(i, next.pieces.length - 1)));
   };
 
   const mutate = (pieces: SeqPiece[], select?: number) => {
@@ -284,10 +283,20 @@ export default function Editor(props: Props) {
 
   const applyTemplate = (t: TrackDefinition) => {
     pushHistory();
-    setDef((d) => ({ ...d, pieces: structuredClone(t.pieces), name: t.name }));
-    setName(t.name);
+    setDef((d) => ({ ...structuredClone(t), id: d.id, author: props.playerName }));
     setSelectedIdx(t.pieces.length - 1);
     setToast(`Loaded “${t.name}” template — make it yours.`);
+  };
+
+  const clearCanvas = () => {
+    if (!window.confirm('Remove every piece and start a fresh circuit?')) return;
+    pushHistory();
+    setDef((d) => ({
+      ...d, pieces: [], name: '', id: `custom-${Date.now().toString(36)}`,
+      author: props.playerName, difficulty: undefined, blurb: '', startHeadingDeg: 0,
+    }));
+    setSelectedIdx(-1);
+    setToast('Fresh canvas — add pieces from the catalog to begin.');
   };
 
   const finishCircuit = () => {
@@ -362,12 +371,18 @@ export default function Editor(props: Props) {
     return span >= 0 ? span : null;
   };
 
-  const currentDef = (): TrackDefinition => ({ ...def, name: name.trim() || 'Untitled Circuit', author: props.playerName });
+  const currentDef = (): TrackDefinition => ({
+    ...def,
+    name: (def.name ?? '').trim() || 'Untitled Circuit',
+    author: (def.author ?? '').trim() || props.playerName,
+  });
   const ensureCustomId = (): TrackDefinition => {
     const d = currentDef();
-    if (d.id.startsWith('official-') || d.id.startsWith('community-')) d.id = `custom-${Date.now().toString(36)}`;
+    if (/^(official|community|template|pub)-/.test(d.id)) d.id = `custom-${Date.now().toString(36)}`;
     return d;
   };
+  const updateMeta = (patch: Partial<TrackDefinition>) => setDef((d) => ({ ...d, ...patch }));
+  const updateMetaUndoable = (patch: Partial<TrackDefinition>) => { pushHistory(); updateMeta(patch); };
 
   const publish = () => {
     if (!validation.ok) { setToast('Fix the validation issues before publishing.'); return; }
@@ -396,8 +411,7 @@ export default function Editor(props: Props) {
       }
       parsed.id = `custom-${Date.now().toString(36)}`;
       pushHistory();
-      setDef(parsed);
-      setName(parsed.name || 'Imported Circuit');
+      setDef({ ...parsed, name: parsed.name || 'Imported Circuit' });
       setSelectedIdx(parsed.pieces.length - 1);
       setToast('Track imported.');
       setShowImport(false);
@@ -502,7 +516,7 @@ export default function Editor(props: Props) {
           {query.trim() && CATALOG.filter((c) => `${c.label} ${c.descriptor} ${c.key}`.toLowerCase().includes(query.trim().toLowerCase())).length === 0 && (
             <p className="fine-print">No pieces match “{query}”.</p>
           )}
-          <button className="btn btn-block" onClick={() => { if (window.confirm('Remove every piece?')) mutate([], -1); }}>Clear canvas</button>
+          <button className="btn btn-block" onClick={clearCanvas}>Clear canvas</button>
           <p className="fine-print">Hover previews the piece at the insertion point. Curves: Radius 1 (tight) → Radius 4 (widest sweeper).</p>
         </aside>
 
@@ -625,7 +639,7 @@ export default function Editor(props: Props) {
                 <button className="btn btn-small" disabled={!selected} onClick={() => moveSelected(-1)} title="Move earlier">◀</button>
                 <button className="btn btn-small" disabled={!selected} onClick={() => moveSelected(1)} title="Move later">▶</button>
                 <button className="btn btn-small" disabled={!selected || !isCurve(selected)} onClick={flipSelected} title="Flip bend (F)">⟲ Flip</button>
-                <button className="btn btn-small" disabled={def.pieces.length < 2} onClick={() => { mutate(reverseTrack(def).pieces); setToast('Direction reversed — start/finish now runs the circuit the other way.'); }} title="Reverse the whole circuit: start/finish direction flips">⇄ Reverse</button>
+                <button className="btn btn-small" disabled={def.pieces.length < 2} onClick={() => { pushHistory(); setDef((d) => reverseTrack(d)); setToast('Direction reversed — start/finish now runs the circuit the other way.'); }} title="Reverse the whole circuit: start/finish direction flips">⇄ Reverse</button>
                 <button className="btn btn-small" disabled={!selected} onClick={duplicateSelected}>Duplicate</button>
                 <button className="btn btn-small btn-danger" disabled={!selected} onClick={deleteSelected} title="Delete (Del)">Delete</button>
               </div>
@@ -690,7 +704,35 @@ export default function Editor(props: Props) {
         <aside className="panel editor-side">
           <h3>Track details</h3>
           <label className="field-label">Circuit name
-            <input value={name} onChange={(e) => setName(e.target.value)} placeholder="My awesome circuit" />
+            <input value={def.name ?? ''} onChange={(e) => updateMeta({ name: e.target.value })} placeholder="My awesome circuit" />
+          </label>
+          <label className="field-label">Author
+            <input value={def.author ?? ''} onChange={(e) => updateMeta({ author: e.target.value })} placeholder={props.playerName} />
+          </label>
+          <label className="field-label">Difficulty
+            <select value={def.difficulty ?? ''} onChange={(e) => updateMetaUndoable({ difficulty: (e.target.value || undefined) as TrackDefinition['difficulty'] })}>
+              <option value="">— unset —</option>
+              <option value="Beginner">Beginner</option>
+              <option value="Easy">Easy</option>
+              <option value="Medium">Medium</option>
+              <option value="Technical">Technical</option>
+              <option value="Expert">Expert</option>
+            </select>
+          </label>
+          <label className="field-label">Start heading
+            <select value={def.startHeadingDeg ?? 0} onChange={(e) => updateMetaUndoable({ startHeadingDeg: Number(e.target.value) })} title="Direction the first piece leaves the start line (rotates the whole layout)">
+              <option value={0}>→ East</option>
+              <option value={45}>↘ South-east</option>
+              <option value={90}>↓ South</option>
+              <option value={135}>↙ South-west</option>
+              <option value={180}>← West</option>
+              <option value={225}>↖ North-west</option>
+              <option value={270}>↑ North</option>
+              <option value={315}>↗ North-east</option>
+            </select>
+          </label>
+          <label className="field-label">Blurb
+            <input value={def.blurb ?? ''} onChange={(e) => updateMeta({ blurb: e.target.value })} placeholder="One line that sells this circuit…" />
           </label>
 
           <h3 style={{ marginTop: 18 }}>Validation {validation.ok ? '✅' : '⚠️'}</h3>
@@ -701,6 +743,9 @@ export default function Editor(props: Props) {
             <li className={Math.abs(validation.headingErrorDeg) <= 1.5 ? 'good' : 'bad'}>
               {Math.abs(validation.headingErrorDeg) <= 1.5 ? '✓' : '✗'} Heading · {validation.headingErrorDeg.toFixed(1)}° off
             </li>
+            {validation.elasticFlexDeg > 0 && (
+              <li className="warn">Elastic closure · curves flexed up to {validation.elasticFlexDeg.toFixed(1)}° (plastic flex)</li>
+            )}
             <li className={validation.lapLength >= MIN_LAP_LENGTH ? 'good' : 'bad'}>
               {validation.lapLength >= MIN_LAP_LENGTH ? '✓' : '✗'} Minimum length · {Math.round(validation.lapLength)}/{MIN_LAP_LENGTH}
             </li>

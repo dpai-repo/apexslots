@@ -13,6 +13,8 @@ export interface Sample {
   tx: number; ty: number; tz: number; // unit tangent
   px: number; py: number; pz: number; // unit perpendicular (left of travel)
   curvature: number;                    // 1/world-unit, smoothed, >= 0
+  signedCurvature: number;              // + right-hand bends, − left-hand (smoothed)
+  bankAngle: number;                    // cosmetic banking tilt (rad), + banks into a right bend
   laneField: boolean;                   // inside a lane-changer piece
   pit: boolean;
   banked: boolean;                      // inside a banked curve (extra grip)
@@ -87,6 +89,7 @@ export class TrackSpline {
       tangents.push([tx / l, ty / l, tz / l]);
     }
     const curvRaw: number[] = new Array(m).fill(0);
+    const signedRaw: number[] = new Array(m).fill(0);
     for (let i = 0; i < m; i++) {
       // Lateral curvature from plan-view tangents only — bridge ramps and
       // hills change pitch, not lateral demand, so they must not deslot cars.
@@ -97,6 +100,13 @@ export class TrackSpline {
       const tPrev = hp(tangents[(i - 3 + m) % m]), tNext = hp(tangents[(i + 3) % m]);
       const ds = 6 * step;
       curvRaw[i] = Math.hypot(tNext[0] - tPrev[0], tNext[1] - tPrev[1]) / ds;
+      // Signed: heading-angle change in plan view (+ = right-hand bend).
+      const a0 = Math.atan2(tPrev[1], tPrev[0]);
+      const a1 = Math.atan2(tNext[1], tNext[0]);
+      let dh = a1 - a0;
+      while (dh > Math.PI) dh -= Math.PI * 2;
+      while (dh < -Math.PI) dh += Math.PI * 2;
+      signedRaw[i] = dh / ds;
     }
     // Moving-average smoothing (two passes) — slot track joints are smooth.
     const smooth = (arr: number[], w: number) => {
@@ -109,17 +119,26 @@ export class TrackSpline {
       return out;
     };
     const curvature = smooth(smooth(curvRaw, 4), 4);
+    // Banking is computed from the TOTAL curve: signed curvature smoothed
+    // over a wide window (two passes ≈ ±13u) so the tilt builds through a
+    // whole corner instead of stepping at every piece joint.
+    const signedCurvature = smooth(smooth(signedRaw, 9), 9);
+    const BANK_GAIN = 1.35;            // rad of bank per (1/world-unit) curvature
+    const BANK_MAX = 0.185;            // ≈10.6° — matches the catalog banked piece
+    const bankAngle = signedCurvature.map((k) => Math.max(-BANK_MAX, Math.min(BANK_MAX, k * BANK_GAIN)));
 
     for (let i = 0; i < m; i++) {
       const [tx, ty, tz] = tangents[i];
-      // left perpendicular = up × tangent  (horizontal plane dominant)
+      // right-of-travel perpendicular (horizontal plane dominant): + offset
+      // along it heads toward the inside of a right-hand bend.
       let px = -tz, py = 0, pz = tx;
       const pl = Math.hypot(px, pz) || 1;
       px /= pl; pz /= pl; py = 0;
       this.samples.push({
         x: raw[i].x, y: raw[i].y, z: raw[i].z,
         tx, ty, tz, px, py, pz,
-        curvature: curvature[i], laneField: raw[i].lane, pit: raw[i].pit, banked: raw[i].banked,
+        curvature: curvature[i], signedCurvature: signedCurvature[i], bankAngle: bankAngle[i],
+        laneField: raw[i].lane, pit: raw[i].pit, banked: raw[i].banked,
       });
     }
     this.laneZones = this.zonesOf('laneField');
@@ -173,6 +192,8 @@ export class TrackSpline {
       tx: lerp(a.tx, b.tx), ty: lerp(a.ty, b.ty), tz: lerp(a.tz, b.tz),
       px: lerp(a.px, b.px), py: lerp(a.py, b.py), pz: lerp(a.pz, b.pz),
       curvature: Math.max(a.curvature, b.curvature),
+      signedCurvature: lerp(a.signedCurvature, b.signedCurvature),
+      bankAngle: lerp(a.bankAngle, b.bankAngle),
       laneField: a.laneField, pit: a.pit, banked: a.banked || b.banked,
     };
   }
@@ -184,7 +205,9 @@ export class TrackSpline {
     const smp = this.sampleAt(s);
     return {
       x: smp.x + smp.px * lateral,
-      y: smp.y,
+      // Sit on the banked surface: +lateral is toward the turn centre (right
+      // of travel), which banking dips down for a right-hand bend.
+      y: smp.y - lateral * Math.tan(smp.bankAngle),
       z: smp.z + smp.pz * lateral,
       heading: Math.atan2(smp.tx, smp.tz),
     };

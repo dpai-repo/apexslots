@@ -57,6 +57,8 @@ export interface CarState {
   deslothed: boolean;
   deslotTimer: number;  // counts up while off track; auto-reset at 3s
   gripRatio: number;    // lateral demand / grip limit, for HUD + AI warnings
+  slipAngle: number;    // body yaw vs slot tangent (rad); + = drifting right (nose-in)
+  drift: number;        // normalised slide intensity 0..1 (|slipAngle| / MAX_SLIP)
   overGripTime: number; // sustained over-limit time before deslotting
   lap: number;          // completed laps
   lapStart: number;     // race time at current lap start
@@ -81,6 +83,7 @@ export interface RaceConfig {
 export const WEATHER_GRIP: Record<RaceConfig['weather'], number> = { dry: 1, wet: 0.78, storm: 0.62 };
 export const PIT_SPEED_LIMIT = 9; // world units/s inside the pit zone
 export const DESLOT_AUTO_RESET = 3; // seconds (spec §2.1)
+export const MAX_SLIP = 0.55; // rad (~31°) — full opposite-lock drift
 
 let carCounter = 0;
 
@@ -108,7 +111,7 @@ export class RaceSim {
       id: `car-${++carCounter}`, name, color, stats, isAI,
       s, speed: 0, lane: (gridIndex % 2) as 0 | 1, laneT: 1, fromLane: (gridIndex % 2) as 0 | 1,
       lateral: (gridIndex % 2 === 0 ? -LANE_OFFSET : LANE_OFFSET),
-      throttle: 0, deslothed: false, deslotTimer: 0, gripRatio: 0, overGripTime: 0,
+      throttle: 0, deslothed: false, deslotTimer: 0, gripRatio: 0, slipAngle: 0, drift: 0, overGripTime: 0,
       lap: -1, lapStart: 0, lastLapTime: null, bestLapTime: null,
       finished: false, finishTime: null, finishPosition: null,
       deslotCount: 0, penaltyTime: 0, pitIllegalTime: 0, pitVisitedThisLap: false, wrongWay: false,
@@ -146,6 +149,8 @@ export class RaceSim {
     if (!car.deslothed) return;
     car.deslothed = false;
     car.deslotTimer = 0;
+    car.slipAngle = 0;
+    car.drift = 0;
     car.overGripTime = 0;
     car.speed = 0;
     car.throttle = 0;
@@ -179,6 +184,8 @@ export class RaceSim {
       if (car.deslothed) {
         car.deslotTimer += dt;
         car.speed = Math.max(0, car.speed - 40 * dt);
+        car.slipAngle *= Math.exp(-4 * dt);
+        car.drift = Math.min(1, Math.abs(car.slipAngle) / MAX_SLIP);
         if (car.deslotTimer >= DESLOT_AUTO_RESET) this.resetCar(car);
         continue;
       }
@@ -195,7 +202,9 @@ export class RaceSim {
       const engine = st.acceleration * car.throttle * Math.max(0, 1 - car.speed / Math.max(1, topSpeed));
       const brakeForce = 34 * input.brake;
       const drag = 0.18 * car.speed + 0.004 * car.speed * car.speed;
-      car.speed += (engine - brakeForce - drag) * dt;
+      // A sliding car scrubs speed — drifting is lazy-fast, never free.
+      const scrub = car.drift * car.drift * car.speed * 0.55;
+      car.speed += (engine - brakeForce - drag - scrub) * dt;
       car.speed = Math.max(0, Math.min(car.speed, topSpeed * 1.05));
 
       // Pit rule: speeding in the pit zone banks a penalty. (Only active
@@ -231,17 +240,38 @@ export class RaceSim {
       const newS = ((car.s % L) + L) % L;
       if (car.speed > 0.5) car.wrongWay = false;
 
-      // ── Cornering grip / deslot ──
-      const kappa = this.spline.curvatureAt(car.s);
+      // ── Cornering grip / slip / deslot ──
+      const smp = this.spline.sampleAt(car.s);
+      const kappa = smp.curvature;
       const demand = car.speed * car.speed * kappa;
       // Banked curves (10° banking in the catalog) carry real extra grip.
       const banked = this.spline.inBankedZone(car.s);
       const limit = st.grip * gripWeather * (inPit ? 0.9 : 1) * (banked ? 1.3 : 1);
-      car.gripRatio = limit > 0 ? demand / limit : 0;
+
+      // Slip angle: past ~74% of the grip limit the tail steps out. The body
+      // yaws nose-in (sign of the bend), powered slides grow faster, and the
+      // slide itself eats grip — a controlled drift is a tool, too much is a
+      // deslot waiting to happen. Signed curvature drives the direction.
+      const demandSigned = car.speed * car.speed * smp.signedCurvature;
+      const util = limit > 0 ? demandSigned / limit : 0;
+      let slipTarget = 0;
+      if (car.speed > 7 && Math.abs(kappa) > 1e-4) {
+        const over = Math.max(0, Math.abs(util) - 0.74);
+        slipTarget = Math.sign(util) * Math.min(1, over / 0.4) * MAX_SLIP;
+        if (car.throttle > 0.6) slipTarget *= 1.15; // power-on rotation
+        slipTarget = Math.max(-MAX_SLIP, Math.min(MAX_SLIP, slipTarget));
+      }
+      const slipRate = Math.abs(slipTarget) > Math.abs(car.slipAngle) ? 3.2 : 6.5;
+      car.slipAngle += (slipTarget - car.slipAngle) * (1 - Math.exp(-slipRate * dt));
+      car.drift = Math.min(1, Math.abs(car.slipAngle) / MAX_SLIP);
+      const slipLimit = limit * (1 - 0.2 * car.drift);
+      car.gripRatio = slipLimit > 0 ? demand / slipLimit : 0;
       if (car.gripRatio > 1 && car.speed > 4) {
         car.overGripTime += dt;
-        // Brief over-limit excursions slide rather than deslot (0.22 s grace).
-        if (car.overGripTime > 0.22) {
+        // Brief over-limit excursions slide rather than deslot (0.22 s grace,
+        // shrinking as the slide goes full opposite-lock).
+        const grace = Math.max(0.1, 0.22 - 0.1 * car.drift);
+        if (car.overGripTime > grace) {
           car.deslothed = true;
           car.deslotTimer = 0;
           car.deslotCount++;
@@ -302,6 +332,7 @@ export class RaceSim {
       finishTime: c.finishTime, penaltyTime: c.penaltyTime,
       bestLapTime: c.bestLapTime, deslotCount: c.deslotCount,
       gripRatio: c.gripRatio, throttle: c.throttle,
+      slipAngle: c.slipAngle, drift: c.drift,
     }));
   }
 
@@ -314,5 +345,7 @@ export class RaceSim {
     car.finished = snap.finished; car.finishTime = snap.finishTime;
     car.penaltyTime = snap.penaltyTime; car.bestLapTime = snap.bestLapTime;
     car.deslotCount = snap.deslotCount; car.gripRatio = snap.gripRatio;
+    car.slipAngle = snap.slipAngle ?? 0;
+    car.drift = snap.drift ?? Math.min(1, Math.abs(car.slipAngle) / MAX_SLIP);
   }
 }
