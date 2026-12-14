@@ -414,11 +414,10 @@ export function walkSequence(def: TrackDefinition): SequenceWalk {
 }
 
 /**
- * Rotate the piece list so the lap begins just AFTER the start/finish
- * straight: spline s=0 (the start/finish line) sits at the downstream end
- * of the Starting Straight (C168), so the starting grid forms behind the
- * line ON that straight instead of wrapping onto the preceding corner.
- * Falls back to the end of the first full-length straight, else unchanged.
+ * Rotate the piece list so the Starting Straight begins the lap: spline
+ * s=0 (the start/finish line, where laps are counted) sits at its first
+ * joint, and the grid forms ahead of the line on that straight itself
+ * (see RaceSim.addCar). Falls back to the first full-length straight.
  */
 export function rotateToStartingStraight(def: TrackDefinition): TrackDefinition {
   let idx = def.pieces.findIndex((p) => p.kind === 'starting-straight');
@@ -428,10 +427,8 @@ export function rotateToStartingStraight(def: TrackDefinition): TrackDefinition 
       return e.kind === 'straight' && (e.length ?? 0) >= STRAIGHT_LEN;
     });
   }
-  if (idx < 0) return def;
-  const start = (idx + 1) % def.pieces.length;
-  if (start === 0) return def; // start straight already ends at the loop origin
-  return { ...def, pieces: [...def.pieces.slice(start), ...def.pieces.slice(0, start)] };
+  if (idx <= 0) return def;
+  return { ...def, pieces: [...def.pieces.slice(idx), ...def.pieces.slice(0, idx)] };
 }
 
 function applyAutoBridges(points: ControlPoint[]): void {

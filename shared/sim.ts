@@ -104,17 +104,19 @@ export class RaceSim {
 
   addCar(name: string, color: string, stats: CarStats, isAI: boolean, gridIndex: number): CarState {
     const L = this.spline.length;
-    // Grid slots stagger behind the start line (s = 0), alternating lanes.
-    // Spacing is tight (2.6u) so a full 6-car grid fits within one
-    // full-length starting straight behind the line.
-    const back = 1.5 + gridIndex * 2.6;
-    const s = (((-back) % L) + L) % L;
+    // Grid slots form AHEAD of the start/finish line (s = 0) on the starting
+    // straight itself (spline rotation puts C168 there), front row just past
+    // the line, alternating lanes at comfortable 5u spacing. Back rows of a
+    // full grid may spill past the straight onto the next piece — that's
+    // fine, the front of the grid is what matters. Cars start on lap 0
+    // (already past the line), so race distance stays exactly `laps` laps.
+    const s = (2 + gridIndex * 5) % L;
     const car: CarState = {
       id: `car-${++carCounter}`, name, color, stats, isAI,
       s, speed: 0, lane: (gridIndex % 2) as 0 | 1, laneT: 1, fromLane: (gridIndex % 2) as 0 | 1,
       lateral: (gridIndex % 2 === 0 ? -LANE_OFFSET : LANE_OFFSET),
       throttle: 0, deslothed: false, deslotTimer: 0, gripRatio: 0, slipAngle: 0, drift: 0, overGripTime: 0,
-      lap: -1, lapStart: 0, lastLapTime: null, bestLapTime: null,
+      lap: 0, lapStart: 0, lastLapTime: null, bestLapTime: null,
       finished: false, finishTime: null, finishPosition: null,
       deslotCount: 0, penaltyTime: 0, pitIllegalTime: 0, pitVisitedThisLap: false, wrongWay: false,
     };

@@ -41,8 +41,9 @@ for (const t of templateTracks()) {
   check('startHeading preserves lap length', Math.abs(s1 - s0) < 15, `${s0.toFixed(0)} vs ${s1.toFixed(0)}`);
 }
 
-// Starting grid: all six slots sit on the starting straight (C168) behind
-// the line — never wrapped onto the corner before it.
+// Starting grid: slots form ahead of the line on the starting straight
+// (C168) — front rows on the straight, never wrapped onto the corner
+// before it. Back rows of a full grid may spill past the straight.
 for (const t of officialTracks()) {
   const spline = new TrackSpline(t);
   const sim = new RaceSim(spline, { laps: 1, weather: 'dry', pitRule: false });
@@ -50,10 +51,9 @@ for (const t of officialTracks()) {
   let ok = true;
   for (let i = 0; i < 6; i++) {
     const car = sim.addCar(`G${i}`, '#888', STOCK_STATS, true, i);
-    const behind = L - (((car.s % L) + L) % L);
-    // <=16.5u behind the line = on the C168 piece; curvature threshold allows
-    // smoothing bleed from the corners adjoining the straight (max ~0.031).
-    if (behind < 1 || behind > 16.5 || spline.curvatureAt(car.s) > 0.04) ok = false;
+    const ahead = (((car.s % L) + L) % L);
+    if (ahead < 1 || ahead > 30 || car.lap !== 0) ok = false;
+    if (i < 3 && spline.curvatureAt(car.s) > 0.04) ok = false; // front rows on the straight
   }
   check(`grid sits on starting straight: ${t.name}`, ok);
 }

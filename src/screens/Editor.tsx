@@ -603,8 +603,7 @@ export default function Editor(props: Props) {
                     stroke={gapBad ? '#e3402e' : '#6fce62'} strokeWidth="0.8" strokeDasharray="1.6 1.2" opacity="0.9" />
                   {(() => {
                     const startSpanIdx = walk.spans.findIndex((s) => s.piece.kind === 'starting-straight');
-                    // Race start/finish line sits at the END of the starting straight.
-                    const sp = startSpanIdx >= 0 ? fullPts[walk.spans[startSpanIdx].endIndex] : fullPts[0];
+                    const sp = startSpanIdx >= 0 ? fullPts[walk.spans[startSpanIdx].startIndex] : fullPts[0];
                     return (
                       <>
                         <circle cx={sp.x} cy={sp.z} r="2.2" fill="#f2b705" stroke="#15171a" strokeWidth="0.6" />
