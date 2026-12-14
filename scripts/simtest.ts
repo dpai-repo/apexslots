@@ -116,6 +116,26 @@ for (const t of officialTracks()) {
   check('slip angle develops before deslot', maxDrift > 0.2, `maxDrift=${maxDrift.toFixed(2)}`);
 }
 
+// Beginner-friendliness + upgrade scaling (playtest tuning): a low-skill
+// driver on a stock car completes laps without binning it, and upgrade
+// levels buy clearly felt pace (grip/top-speed deltas per level).
+{
+  const spline = new TrackSpline(officialTracks()[0]);
+  const sim = new RaceSim(spline, { laps: 2, weather: 'dry', pitRule: false });
+  const car = sim.addCar('Newbie', '#0f0', statsForLevels(0, 0, 0, 0), false, 0);
+  const drv = new AiDriver(0.35);
+  sim.start();
+  let steps = 0;
+  while (!sim.finished && steps < 60 * 300) {
+    sim.step(1 / 60, new Map([[car.id, drv.drive(sim, car, 1 / 60)]]));
+    steps++;
+  }
+  check('beginner proxy completes 2 laps cleanly', car.finished && car.deslotCount <= 1, `deslots=${car.deslotCount} t=${sim.time.toFixed(1)}`);
+  const s0 = statsForLevels(0, 0, 0, 0), s2 = statsForLevels(2, 2, 2, 2), s10 = statsForLevels(10, 10, 10, 10);
+  check('upgrades buy felt pace', s10.grip - s0.grip >= 17 && s10.topSpeed >= 47 && s2.grip > s0.grip + 3,
+    `grip ${s0.grip}->${s2.grip}->${s10.grip}, top ${s0.topSpeed}->${s10.topSpeed}`);
+}
+
 // Reset penalties: manual reset (R) costs +3 s; waiting for the 3 s
 // auto-reset is free — so barreling in and tapping R is never the fast line.
 {

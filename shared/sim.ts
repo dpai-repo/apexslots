@@ -13,15 +13,21 @@ export interface CarStats {
   laneChangeSpeed: number; // lanes per second
 }
 
-export const STOCK_STATS: CarStats = { topSpeed: 34, acceleration: 26, grip: 27, laneChangeSpeed: 1.6 };
+export const STOCK_STATS: CarStats = { topSpeed: 34, acceleration: 27, grip: 30, laneChangeSpeed: 1.7 };
 
-/** Stat level 0..10 → derived stats. Upgrades stay inside a fair band (no pay-to-win). */
+/**
+ * Stat level 0..10 → derived stats. Tuned (playtest feedback) so every
+ * level is felt: a maxed car is ~60% quicker in a straight line and ~30%
+ * quicker through a hairpin than a stock one, and the first couple of
+ * levels already make a visible difference. Still a fair band — driver
+ * skill (braking, drift control) dominates any single upgrade line.
+ */
 export function statsForLevels(top: number, acc: number, grip: number, lane: number): CarStats {
   return {
-    topSpeed: 30 + top * 1.1,          // 30 … 41
-    acceleration: 22 + acc * 1.6,      // 22 … 38
-    grip: 25 + grip * 1.4,             // 25 … 39
-    laneChangeSpeed: 1.2 + lane * 0.18, // 1.2 … 3.0
+    topSpeed: 30 + top * 1.8,           // 30 … 48
+    acceleration: 22 + acc * 2.4,       // 22 … 46
+    grip: 27 + grip * 1.8,              // 27 … 45
+    laneChangeSpeed: 1.2 + lane * 0.25, // 1.2 … 3.7
   };
 }
 
@@ -211,7 +217,7 @@ export class RaceSim {
       const brakeForce = 34 * input.brake;
       const drag = 0.18 * car.speed + 0.004 * car.speed * car.speed;
       // A sliding car scrubs speed — drifting is lazy-fast, never free.
-      const scrub = car.drift * car.drift * car.speed * 0.55;
+      const scrub = car.drift * car.drift * car.speed * 0.45;
       car.speed += (engine - brakeForce - drag - scrub) * dt;
       car.speed = Math.max(0, Math.min(car.speed, topSpeed * 1.05));
 
@@ -256,29 +262,31 @@ export class RaceSim {
       const banked = this.spline.inBankedZone(car.s);
       const limit = st.grip * gripWeather * (inPit ? 0.9 : 1) * (banked ? 1.3 : 1);
 
-      // Slip angle: past ~74% of the grip limit the tail steps out. The body
-      // yaws nose-in (sign of the bend), powered slides grow faster, and the
-      // slide itself eats grip — a controlled drift is a tool, too much is a
-      // deslot waiting to happen. Signed curvature drives the direction.
+      // Slip angle: past ~80% of the grip limit the tail steps out. The body
+      // yaws nose-in (sign of the bend), powered slides grow faster, braking
+      // settles the car, and the slide itself eats a little grip — a
+      // controlled drift is a tool, too much is a deslot waiting to happen.
+      // Signed curvature drives the direction.
       const demandSigned = car.speed * car.speed * smp.signedCurvature;
       const util = limit > 0 ? demandSigned / limit : 0;
       let slipTarget = 0;
       if (car.speed > 7 && Math.abs(kappa) > 1e-4) {
-        const over = Math.max(0, Math.abs(util) - 0.74);
-        slipTarget = Math.sign(util) * Math.min(1, over / 0.4) * MAX_SLIP;
+        const over = Math.max(0, Math.abs(util) - 0.8);
+        slipTarget = Math.sign(util) * Math.min(1, over / 0.35) * MAX_SLIP;
         if (car.throttle > 0.6) slipTarget *= 1.15; // power-on rotation
+        if (input.brake > 0.3) slipTarget *= 0.55;  // braking settles the tail
         slipTarget = Math.max(-MAX_SLIP, Math.min(MAX_SLIP, slipTarget));
       }
       const slipRate = Math.abs(slipTarget) > Math.abs(car.slipAngle) ? 3.2 : 6.5;
       car.slipAngle += (slipTarget - car.slipAngle) * (1 - Math.exp(-slipRate * dt));
       car.drift = Math.min(1, Math.abs(car.slipAngle) / MAX_SLIP);
-      const slipLimit = limit * (1 - 0.2 * car.drift);
+      const slipLimit = limit * (1 - 0.12 * car.drift);
       car.gripRatio = slipLimit > 0 ? demand / slipLimit : 0;
       if (car.gripRatio > 1 && car.speed > 4) {
         car.overGripTime += dt;
-        // Brief over-limit excursions slide rather than deslot (0.22 s grace,
-        // shrinking as the slide goes full opposite-lock).
-        const grace = Math.max(0.1, 0.22 - 0.1 * car.drift);
+        // Over-limit excursions slide rather than deslot: 0.34 s grace for a
+        // human reaction (brake/lift), shrinking to 0.16 s at full opposite-lock.
+        const grace = Math.max(0.16, 0.34 - 0.18 * car.drift);
         if (car.overGripTime > grace) {
           car.deslothed = true;
           car.deslotTimer = 0;
