@@ -377,11 +377,22 @@ export function walkSequence(def: TrackDefinition): SequenceWalk {
       }
       const totalJ = cumJ[cumJ.length - 1];
       const W = 28;
+      // After spline rotation the Starting Straight is the LAST piece: shift
+      // it rigidly (full weight) so it stays dead straight under the gantry,
+      // and absorb the ramp in the approach before it. Bending the straight
+      // itself left a visible jog at the start/finish line.
+      const lastSpan = spans[spans.length - 1];
+      const rigidFrom = lastSpan && lastSpan.piece.kind === 'starting-straight' ? lastSpan.startIndex : -1;
       for (let i = points.length - 1; i >= 0; i--) {
-        const d = totalJ - cumJ[i];
-        if (d >= W) break;
-        const t = 1 - d / W;
-        const wgt = t * t * (3 - 2 * t);
+        let wgt: number;
+        if (rigidFrom >= 0 && i >= rigidFrom) {
+          wgt = 1;
+        } else {
+          const d = rigidFrom >= 0 ? cumJ[rigidFrom] - cumJ[i] : totalJ - cumJ[i];
+          if (d >= W) break;
+          const t = 1 - d / W;
+          wgt = t * t * (3 - 2 * t);
+        }
         points[i].x += gx * wgt;
         points[i].y += gy * wgt;
         points[i].z += gz * wgt;
@@ -414,10 +425,11 @@ export function walkSequence(def: TrackDefinition): SequenceWalk {
 }
 
 /**
- * Rotate the piece list so the Starting Straight begins the lap: spline
- * s=0 (the start/finish line, where laps are counted) sits at its first
- * joint, and the grid forms ahead of the line on that straight itself
- * (see RaceSim.addCar). Falls back to the first full-length straight.
+ * Rotate the piece list so the lap begins just AFTER the start/finish
+ * straight: spline s=0 (the start/finish line at the gantry, where laps
+ * are counted) sits at the tail (downstream end) of the Starting
+ * Straight (C168), so the grid forms behind the line ON that straight.
+ * Falls back to the tail of the first full-length straight.
  */
 export function rotateToStartingStraight(def: TrackDefinition): TrackDefinition {
   let idx = def.pieces.findIndex((p) => p.kind === 'starting-straight');
@@ -427,8 +439,10 @@ export function rotateToStartingStraight(def: TrackDefinition): TrackDefinition 
       return e.kind === 'straight' && (e.length ?? 0) >= STRAIGHT_LEN;
     });
   }
-  if (idx <= 0) return def;
-  return { ...def, pieces: [...def.pieces.slice(idx), ...def.pieces.slice(0, idx)] };
+  if (idx < 0) return def;
+  const start = (idx + 1) % def.pieces.length;
+  if (start === 0) return def; // start straight already ends at the loop origin
+  return { ...def, pieces: [...def.pieces.slice(start), ...def.pieces.slice(0, start)] };
 }
 
 function applyAutoBridges(points: ControlPoint[]): void {

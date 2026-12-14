@@ -56,11 +56,10 @@ export function buildCarMesh(bodyId: string, color: string, number: number, ghos
     box(1.85, 0.22, 0.3, 0, 0.3, 1.95, dark);                    // splitter
   } else if (isConcept) {
     box(1.7, 0.38, 4.0, 0, 0.5, 0, paint, -0.05);
-    // Wedge nose: sloped panel sweeping down from the body to a front splitter.
-    box(1.5, 0.16, 1.7, 0, 0.45, 2.3, paint, 0.3);
-    box(1.62, 0.09, 0.5, 0, 0.22, 3.15, dark);
-    box(0.5, 0.07, 0.35, -0.95, 0.35, 2.6, paint, 0.15); // canards
-    box(0.5, 0.07, 0.35, 0.95, 0.35, 2.6, paint, 0.15);
+    // Wedge nose: one simple cut from the front wheel arch (z≈1.3) down to
+    // the nose tip (z≈2.0) — same overall dimensions, just a chamfered front.
+    box(1.7, 0.14, 0.95, 0, 0.44, 1.65, paint, 0.6);
+    box(1.7, 0.09, 0.3, 0, 0.24, 1.92, dark); // small splitter within the body length
     box(1.9, 0.16, 0.4, 0, 0.95, -1.95, paint);                  // blade wing
     const canopy = new THREE.Mesh(new THREE.SphereGeometry(0.55, 16, 12), glass);
     canopy.scale.set(0.9, 0.5, 1.8); canopy.position.set(0, 0.66, 0.15); group.add(canopy);

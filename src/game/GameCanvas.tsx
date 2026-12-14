@@ -211,7 +211,6 @@ export default function GameCanvas(props: Props) {
     // ── Ghost recording ──
     let recording: Array<{ t: number; s: number; lateral: number }> = [];
     let bestSessionLap: number | null = null;
-    let seenLine = false; // grid starts ahead of the line: first wrap is a short out-lap, don't ghost it
     let recordTimer = 0;
 
     const resize = () => {
@@ -329,20 +328,19 @@ export default function GameCanvas(props: Props) {
             messageUntil = now + 1600;
           } else if (ev.type === 'lap' && ev.carId === playerCar.id) {
             audio.beep(false);
-            if (p.mode === 'timetrial' && seenLine && (bestSessionLap === null || ev.lapTime < bestSessionLap)) {
+            if (p.mode === 'timetrial' && (bestSessionLap === null || ev.lapTime < bestSessionLap)) {
               if (recording.length > 10) {
                 bestSessionLap = ev.lapTime;
                 propsRef.current.onGhostLap({ trackId: p.track.id, lapTime: ev.lapTime, samples: [...recording] });
               }
             }
-            seenLine = true;
             recording = [];
           }
         }
 
         // ghost recording (player lap) — time trial only
         recordTimer += dt;
-        if (p.mode === 'timetrial' && seenLine && playerCar.lap >= 0 && !playerCar.deslothed && recordTimer >= 0.08) {
+        if (p.mode === 'timetrial' && playerCar.lap >= 0 && !playerCar.deslothed && recordTimer >= 0.08) {
           recordTimer = 0;
           const L = spline.length;
           recording.push({
