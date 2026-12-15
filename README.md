@@ -76,7 +76,10 @@ mid-slide snaps the tail out. Past ~80% of the limit the car develops a
 lateral impulse accumulates as deslot energy: slight over-entry is a
 recoverable drift, full-throttle hairpin entry deslots almost instantly.
 Banked curves carry a real banking bonus (10° physical banking, plus a
-little extra when elastic flex has bent them tighter). AI drivers brake
+little extra when elastic flex has bent them tighter). Below ~11 u/s the
+guide pin carries part of the lateral load (low-speed pin assist), so
+crawling through hairpins isn't a trap, and lifting off unwinds deslot
+energy twice as fast between linked corners. AI drivers brake
 before corners and lift off to catch slides.
 
 AI drivers use a fraction of their own grip limit (skill-scaled margins,

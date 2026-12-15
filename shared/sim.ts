@@ -310,16 +310,27 @@ export class RaceSim {
       const slipRate = Math.abs(slipTarget) > Math.abs(car.slipAngle) ? 3.2 : 6.5;
       car.slipAngle += (slipTarget - car.slipAngle) * (1 - Math.exp(-slipRate * dt));
       car.drift = Math.min(1, Math.abs(car.slipAngle) / MAX_SLIP);
-      const aMax = muAvail * (1 - 0.12 * car.drift);
+      // Surgical low-speed guide-pin assist (balance-test finding: beginners
+      // get trapped marginally over the limit crawling through linked R1
+      // hairpins, where inside-lane demand at 9 u/s already exceeds grip).
+      // Below 11 u/s the pin carries a growing share of the lateral load:
+      // effective grip rises up to +50% toward standstill. At-speed physics
+      // (≥11 u/s) and the Phase-3 cornering ratios are untouched.
+      const lowSpeed = Math.min(1, Math.max(0, (11 - car.speed) / 11));
+      const aMax = muAvail * (1 - 0.12 * car.drift) * (1 + 0.5 * lowSpeed);
       car.gripRatio = aMax > 0 ? aLat / aMax : 0;
 
       // Deslot energy: excess lateral impulse accumulates while over the
       // limit and bleeds off once back under it. A slight over-entry is a
       // recoverable drift (lift off, scrub bleeds speed, energy unwinds);
       // a full-throttle hairpin entry spikes the excess and deslots fast.
+      // Threshold grows at low speed (same pin-assist logic), and recovery
+      // doubles while lifting off so energy carried between linked corners
+      // unwinds during the lift.
+      const energyThreshold = DESLOT_ENERGY_THRESHOLD * (1 + lowSpeed);
       if (aLat > aMax && car.speed > 4) {
         car.deslotEnergy += (aLat - aMax) * dt;
-        if (car.deslotEnergy >= DESLOT_ENERGY_THRESHOLD) {
+        if (car.deslotEnergy >= energyThreshold) {
           car.deslothed = true;
           car.deslotTimer = 0;
           car.deslotCount++;
@@ -328,7 +339,8 @@ export class RaceSim {
           continue;
         }
       } else {
-        car.deslotEnergy = Math.max(0, car.deslotEnergy - DESLOT_ENERGY_RECOVERY * dt);
+        const recovery = DESLOT_ENERGY_RECOVERY * (car.throttle < 0.1 ? 2 : 1);
+        car.deslotEnergy = Math.max(0, car.deslotEnergy - recovery * dt);
       }
 
       // ── Start-line crossing ──

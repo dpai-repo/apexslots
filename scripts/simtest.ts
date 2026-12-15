@@ -186,6 +186,39 @@ for (const t of officialTracks()) {
   }
 }
 
+// Surgical low-speed package (balance-test lock-in): guide-pin assist below
+// 11 u/s keeps a crawling starter car under the limit inside a C156, and
+// lifting off doubles deslot-energy recovery between linked corners.
+{
+  const banks = officialTracks().find((t) => t.id === 'official-banks-gp')!;
+  const spline = new TrackSpline(banks);
+  let crawlS = -1, bestK = 0;
+  spline.samples.forEach((s, i) => {
+    if (s.curvature > 0.14) {
+      const k = Math.abs(spline.laneCurvatureAt(i * spline.spacing, 1.9));
+      if (k > bestK) { bestK = k; crawlS = i * spline.spacing; }
+    }
+  });
+  const sim = new RaceSim(spline, { laps: 3, weather: 'dry', pitRule: false });
+  const car = sim.addCar('Crawler', '#f00', statsForLevels(0, 0, 0, 0), false, 0);
+  car.s = crawlS; car.lap = 0; car.lane = 1; car.fromLane = 1; car.lateral = 1.9; car.speed = 9;
+  sim.start();
+  sim.step(1 / 60, new Map([[car.id, { throttle: 0, brake: 0, laneChange: false }]]));
+  check('low-speed pin assist: crawl in C156 inside lane under limit', car.gripRatio < 1 && !car.deslothed,
+    `kLane=${bestK.toFixed(3)} gripRatio=${car.gripRatio.toFixed(2)}`);
+
+  const mkRecoverSim = (throttle: number) => {
+    const s2 = new RaceSim(new TrackSpline(officialTracks()[0]), { laps: 3, weather: 'dry', pitRule: false });
+    const c = s2.addCar('Rec', '#0f0', statsForLevels(0, 0, 0, 0), false, 0);
+    c.s = 30; c.lap = 0; c.speed = 10; c.deslotEnergy = 2;
+    s2.start();
+    for (let i = 0; i < 6; i++) s2.step(1 / 60, new Map([[c.id, { throttle, brake: 0, laneChange: false }]]));
+    return c.deslotEnergy;
+  };
+  const lifted = mkRecoverSim(0), powered = mkRecoverSim(0.5);
+  check('lift-off doubles deslot-energy recovery', lifted <= 0.85 && powered >= 1.3, `lifted=${lifted.toFixed(2)} powered=${powered.toFixed(2)}`);
+}
+
 // Reset penalties: manual reset (R) costs +3 s; waiting for the 3 s
 // auto-reset is free — so barreling in and tapping R is never the fast line.
 {
