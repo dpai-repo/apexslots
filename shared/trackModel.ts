@@ -114,6 +114,7 @@ export interface ControlPoint {
   lane: boolean;
   pit: boolean;
   banked: boolean;
+  flex: number; // elastic-flex angle adjustment (rad) applied to this piece's bend; + = bent tighter
   pieceId: string;
 }
 
@@ -277,10 +278,11 @@ export function walkSequence(def: TrackDefinition): SequenceWalk {
   let minLevel = 0, maxLevel = 0;
   let dist = 0;
 
-  const push = (x: number, y: number, lv: number, entry: CatalogEntry, id: string) => {
+  const push = (x: number, y: number, lv: number, entry: CatalogEntry, id: string, flexRad = 0) => {
     points.push({
       x, z: y, y: lv * LEVEL_HEIGHT,
       lane: entry.zone === 'lane', pit: entry.zone === 'pit', banked: entry.zone === 'banked',
+      flex: flexRad,
       pieceId: id,
     });
   };
@@ -336,7 +338,7 @@ export function walkSequence(def: TrackDefinition): SequenceWalk {
         const off = entry.swayAmp ? Math.sin(t * Math.PI * 2) * Math.sin(t * Math.PI) * entry.swayAmp * 1.45 : 0;
         const rl = Math.hypot(rx, ry) || 1;
         const rr = R + off;
-        push(cx + (rx / rl) * rr, cy + (ry / rl) * rr, level, entry, piece.id);
+        push(cx + (rx / rl) * rr, cy + (ry / rl) * rr, level, entry, piece.id, flex.adj[pi] ?? 0);
       }
       const [erx, ery] = rotCW(rvx, rvy, sgn * ang);
       px = cx + erx; py = cy + ery;

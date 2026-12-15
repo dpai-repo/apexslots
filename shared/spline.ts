@@ -20,6 +20,7 @@ export interface Sample {
   laneField: boolean;                   // inside a lane-changer piece
   pit: boolean;
   banked: boolean;                      // inside a banked curve (extra grip)
+  flex: number;                         // elastic-flex bend adjustment (rad); + = bent tighter
 }
 
 export interface Interval { start: number; end: number; }
@@ -41,7 +42,7 @@ export class TrackSpline {
 
     // Closed Catmull-Rom through control points, sampled finely, then
     // resampled uniformly so 's' advances at constant world speed.
-    const fine: Array<{ x: number; y: number; z: number; lane: boolean; pit: boolean; banked: boolean }> = [];
+    const fine: Array<{ x: number; y: number; z: number; lane: boolean; pit: boolean; banked: boolean; flex: number }> = [];
     const n = cps.length;
     const sub = 6;
     for (let i = 0; i < n; i++) {
@@ -59,7 +60,7 @@ export class TrackSpline {
           x: cr(p0.x, p1.x, p2.x, p3.x),
           y: yv,
           z: cr(p0.z, p1.z, p2.z, p3.z),
-          lane: p1.lane, pit: p1.pit, banked: p1.banked,
+          lane: p1.lane, pit: p1.pit, banked: p1.banked, flex: p1.flex,
         });
       }
     }
@@ -75,7 +76,7 @@ export class TrackSpline {
     this.spacing = step;
     const count = Math.max(16, Math.round(total / step));
 
-    const raw: Array<{ x: number; y: number; z: number; lane: boolean; pit: boolean; banked: boolean }> = [];
+    const raw: Array<{ x: number; y: number; z: number; lane: boolean; pit: boolean; banked: boolean; flex: number }> = [];
     let seg = 0;
     for (let i = 0; i < count; i++) {
       const d = (i / count) * total;
@@ -83,7 +84,7 @@ export class TrackSpline {
       const a = fine[seg % fine.length], b = fine[(seg + 1) % fine.length];
       const segLen = Math.max(1e-6, cum[seg + 1] - cum[seg]);
       const t = (d - cum[seg]) / segLen;
-      raw.push({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, z: a.z + (b.z - a.z) * t, lane: a.lane, pit: a.pit, banked: a.banked });
+      raw.push({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, z: a.z + (b.z - a.z) * t, lane: a.lane, pit: a.pit, banked: a.banked, flex: a.flex });
     }
 
     // Tangents, perpendiculars, curvature (finite differences + smoothing)
@@ -104,8 +105,11 @@ export class TrackSpline {
         const l = Math.hypot(t[0], t[2]) || 1;
         return [t[0] / l, t[2] / l];
       };
-      const tPrev = hp(tangents[(i - 3 + m) % m]), tNext = hp(tangents[(i + 3) % m]);
-      const ds = 6 * step;
+      // Short baseline (≈4u, car-wheelbase scale) so curvature ramps up
+      // quickly at piece joints — e.g. straight into a C156 — instead of
+      // being smeared across half a piece.
+      const tPrev = hp(tangents[(i - 2 + m) % m]), tNext = hp(tangents[(i + 2) % m]);
+      const ds = 4 * step;
       curvRaw[i] = Math.hypot(tNext[0] - tPrev[0], tNext[1] - tPrev[1]) / ds;
       // Signed: heading-angle change in plan view (+ = right-hand bend).
       const a0 = Math.atan2(tPrev[1], tPrev[0]);
@@ -125,14 +129,17 @@ export class TrackSpline {
       }
       return out;
     };
-    const curvature = smooth(smooth(curvRaw, 4), 4);
+    // Physics curvature: light smoothing only (±~3u) so piece transitions
+    // stay sharp. Banking (cosmetic) keeps the wide window below.
+    const curvature = smooth(smooth(curvRaw, 2), 2);
+    const signedCurvature = smooth(smooth(signedRaw, 2), 2);
     // Banking is computed from the TOTAL curve: signed curvature smoothed
     // over a wide window (two passes ≈ ±13u) so the tilt builds through a
     // whole corner instead of stepping at every piece joint.
-    const signedCurvature = smooth(smooth(signedRaw, 9), 9);
+    const wideSigned = smooth(smooth(signedRaw, 9), 9);
     const BANK_GAIN = 1.35;            // rad of bank per (1/world-unit) curvature
     const BANK_MAX = 0.185;            // ≈10.6° — matches the catalog banked piece
-    const bankAngle = signedCurvature.map((k) => Math.max(-BANK_MAX, Math.min(BANK_MAX, k * BANK_GAIN)));
+    const bankAngle = wideSigned.map((k) => Math.max(-BANK_MAX, Math.min(BANK_MAX, k * BANK_GAIN)));
 
     for (let i = 0; i < m; i++) {
       const [tx, ty, tz] = tangents[i];
@@ -145,7 +152,7 @@ export class TrackSpline {
         x: raw[i].x, y: raw[i].y, z: raw[i].z,
         tx, ty, tz, px, py, pz,
         curvature: curvature[i], signedCurvature: signedCurvature[i], bankAngle: bankAngle[i],
-        laneField: raw[i].lane, pit: raw[i].pit, banked: raw[i].banked,
+        laneField: raw[i].lane, pit: raw[i].pit, banked: raw[i].banked, flex: raw[i].flex,
       });
     }
     this.laneZones = this.zonesOf('laneField');
@@ -202,10 +209,22 @@ export class TrackSpline {
       signedCurvature: lerp(a.signedCurvature, b.signedCurvature),
       bankAngle: lerp(a.bankAngle, b.bankAngle),
       laneField: a.laneField, pit: a.pit, banked: a.banked || b.banked,
+      flex: lerp(a.flex, b.flex),
     };
   }
 
   curvatureAt(s: number): number { return this.sampleAt(s).curvature; }
+
+  /**
+   * Signed curvature at a car's lane offset: κ_lane = κ / (1 − κ·d), where
+   * d is the signed lateral offset (+ toward the inside of a right-hand
+   * bend). The inside lane therefore sees larger |κ| than the centreline,
+   * the outside lane smaller — as on a real slot track.
+   */
+  laneCurvatureAt(s: number, lateral: number): number {
+    const k = this.sampleAt(s).signedCurvature;
+    return k / Math.max(0.35, 1 - k * lateral);
+  }
 
   /** World position for a car at distance s with lateral lane offset. */
   positionAt(s: number, lateral: number): { x: number; y: number; z: number; heading: number } {

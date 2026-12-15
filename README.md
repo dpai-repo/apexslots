@@ -67,16 +67,23 @@ Official tracks escalate from gentle to technical, labelled by difficulty:
 Community-seeded circuits in the Hub include **Chicane Forest** and
 **Tarndanya GP** (player-built), plus Neon Docks and Hairpin Falls.
 
-Past ~80% of the grip limit the tail steps out: the car develops a **slip
-angle** (visible nose-in yaw, a DRIFT HUD chip and tyre shriek), which scrubs
-speed and eats grip — a controlled drift rotates the car for a hairpin, an
-uncontrolled one deslots. AI drivers catch slides by easing the power off.
+Cornering uses a **friction circle** with per-lane curvature (the inside
+lane really is tighter than the outside): braking or hard throttle spends
+longitudinal tyre force and shrinks the lateral grip available mid-corner,
+so brake *before* turn-in and **lift off** to save a slide — panic-braking
+mid-slide snaps the tail out. Past ~80% of the limit the car develops a
+**slip angle** (visible nose-in yaw, DRIFT chip, tyre shriek) and excess
+lateral impulse accumulates as deslot energy: slight over-entry is a
+recoverable drift, full-throttle hairpin entry deslots almost instantly.
+Banked curves carry a real banking bonus (10° physical banking, plus a
+little extra when elastic flex has bent them tighter). AI drivers brake
+before corners and lift off to catch slides.
 
 AI drivers use a fraction of their own grip limit (skill-scaled margins,
 early braking, occasional overdrive mistakes) on near-player equipment, so
-races are winnable with clean driving and upgrades pull ahead over time;
-brief over-limit excursions slide for 0.34 s before a deslot (braking
-settles a slide). In pit-rule
+races are winnable with clean driving and upgrades pull ahead over time
+(grip now outgrows the v² demand of the top-speed gains, so upgraded cars
+genuinely carry more corner speed). In pit-rule
 races the AI brakes *before* the zone to the limit (compliant, no penalty);
 speeding through the pit zone banks a +5 s penalty assessed at each lap
 crossing — including the final lap.

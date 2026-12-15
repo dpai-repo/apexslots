@@ -188,6 +188,7 @@ export default function GameCanvas(props: Props) {
           car.deslothed = Boolean(snap.deslothed);
           car.slipAngle = Number(snap.slipAngle ?? 0);
           car.drift = Number(snap.drift ?? 0);
+          car.deslotEnergy = Number(snap.deslotEnergy ?? car.deslotEnergy);
           car.penaltyTime = Number(snap.penaltyTime);
           car.bestLapTime = (snap.bestLapTime as number | null) ?? car.bestLapTime;
         } else {

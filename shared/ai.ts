@@ -3,7 +3,7 @@
 // curvature they cannot hold at their grip limit (with a personal safety
 // margin), and change lanes inside lane-changer zones to overtake.
 
-import { RaceSim, CarState, CarInput } from './sim.js';
+import { RaceSim, CarState, CarInput, WEATHER_GRIP, bankGripFactor } from './sim.js';
 import { LANE_OFFSET } from './spline.js';
 
 export class AiDriver {
@@ -32,7 +32,7 @@ export class AiDriver {
       this.overdriveUntil = this.clock + 1.1;
     }
     const overdrive = this.clock < this.overdriveUntil ? 1.14 : 1;
-    const gripLimit = car.stats.grip * this.gripMargin * overdrive;
+    const baseGrip = car.stats.grip * WEATHER_GRIP[sim.config.weather] * this.gripMargin * overdrive;
 
     // Feasible speed through the upcoming corner complex: scan ahead and
     // require we can slow for the tightest point within braking distance.
@@ -48,9 +48,13 @@ export class AiDriver {
         const pitAllowed = Math.sqrt(8.5 * 8.5 + 2 * this.brakeDecel * Math.max(0, ahead - 2));
         if (pitAllowed < targetSpeed) targetSpeed = pitAllowed;
       }
-      const kappa = spline.curvatureAt(car.s + ahead);
+      // Per-lane curvature at my lane offset (inside lane is tighter), with
+      // the physical banking bonus on banked pieces ahead.
+      const smp = spline.sampleAt(car.s + ahead);
+      const kappa = Math.abs(spline.laneCurvatureAt(car.s + ahead, car.lateral));
       if (kappa < 1e-4) continue;
-      const cornerSpeed = Math.sqrt(gripLimit / kappa) * this.aggression;
+      const aheadLimit = baseGrip * bankGripFactor(smp.banked, smp.flex);
+      const cornerSpeed = Math.sqrt(aheadLimit / kappa) * this.aggression;
       // Speed we may carry at this point and still brake down to cornerSpeed
       // by the time we reach it (comfortable decel by driver skill).
       const allowedHere = Math.sqrt(cornerSpeed * cornerSpeed + 2 * this.brakeDecel * Math.max(0, ahead - 2));
@@ -62,8 +66,11 @@ export class AiDriver {
     if (car.speed < targetSpeed - 0.4) throttle = Math.min(1, (targetSpeed - car.speed) / 6 + 0.35);
     else if (car.speed > targetSpeed + 1.2) brake = Math.min(1, (car.speed - targetSpeed) / 8);
 
-    // Catch a slide: ease the power off before the tail goes fully round.
-    if (Math.abs(car.slipAngle) > 0.38) throttle = Math.min(throttle, 0.3);
+    // Recovery: mid-corner, lift off and coast — braking inside a slide
+    // shrinks the friction circle and snaps the car out. Only ease power
+    // partially for smaller slips.
+    if (car.gripRatio > 0.85) { throttle = 0; brake = 0; }
+    else if (Math.abs(car.slipAngle) > 0.38) throttle = Math.min(throttle, 0.3);
 
     // Pit rule compliance for Grand Prix AI.
     if (sim.config.pitRule && spline.inPitZone(car.s) && car.speed > 8) { throttle = 0; brake = 0.8; }

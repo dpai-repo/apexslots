@@ -136,6 +136,56 @@ for (const t of officialTracks()) {
     `grip ${s0.grip}->${s2.grip}->${s10.grip}, top ${s0.topSpeed}->${s10.topSpeed}`);
 }
 
+// Physics plan Phase 4: per-lane curvature sign, panic-brake deslot on a
+// C156 entry, and clean Level 1 / Level 10 laps (brake-before-corner +
+// lift-off recovery) on the three named circuits.
+{
+  const spline = new TrackSpline(officialTracks()[0]);
+  let rightS = -1, leftS = -1;
+  spline.samples.forEach((s, i) => {
+    if (rightS < 0 && s.signedCurvature > 0.06) rightS = i * spline.spacing;
+    if (leftS < 0 && s.signedCurvature < -0.06) leftS = i * spline.spacing;
+  });
+  const laneOk = rightS >= 0 && leftS >= 0
+    && spline.laneCurvatureAt(rightS, 1.9) > spline.curvatureAt(rightS)
+    && spline.laneCurvatureAt(rightS, -1.9) < spline.curvatureAt(rightS)
+    && Math.abs(spline.laneCurvatureAt(leftS, -1.9)) > Math.abs(spline.laneCurvatureAt(leftS, 1.9));
+  check('per-lane curvature: inside lane tighter both directions', laneOk,
+    `R@ ${rightS.toFixed(0)}: in=${spline.laneCurvatureAt(rightS, 1.9).toFixed(3)} c=${spline.curvatureAt(rightS).toFixed(3)} out=${spline.laneCurvatureAt(rightS, -1.9).toFixed(3)}`);
+
+  // Panic brake AFTER C156 entry: friction circle shrinks grip -> deslot.
+  const banks = officialTracks().find((t) => t.id === 'official-banks-gp')!;
+  const bSpline = new TrackSpline(banks);
+  const bSim = new RaceSim(bSpline, { laps: 3, weather: 'dry', pitRule: false });
+  const bCar = bSim.addCar('Panic', '#f00', STOCK_STATS, false, 0);
+  bSim.start();
+  let panicked = false, panicDeslothed = false;
+  for (let i = 0; i < 60 * 20 && !panicDeslothed; i++) {
+    if (!panicked && bSpline.curvatureAt(bCar.s) > 0.09) panicked = true; // C156 entry reached flat-out
+    bSim.step(1 / 60, new Map([[bCar.id, panicked ? { throttle: 0, brake: 1, laneChange: false } : { throttle: 1, brake: 0, laneChange: false }]]));
+    if (bCar.deslothed) panicDeslothed = true;
+  }
+  check('panic brake after C156 entry deslots (friction circle)', panicked && panicDeslothed,
+    `panicked=${panicked} speed=${bCar.speed.toFixed(1)} grip=${bCar.gripRatio.toFixed(2)}`);
+
+  // Clean laps at Level 1 and Level 10 on Doubled Oval / Banks GP / Paperclip.
+  for (const trackId of ['official-doubled-oval', 'official-banks-gp', 'official-paperclip-chicane']) {
+    const t = officialTracks().find((x) => x.id === trackId)!;
+    for (const lvl of [1, 10]) {
+      const sim = new RaceSim(new TrackSpline(t), { laps: 2, weather: 'dry', pitRule: false });
+      const car = sim.addCar(`L${lvl}`, '#888', statsForLevels(lvl, lvl, lvl, lvl), true, 0);
+      const drv = new AiDriver(0.65);
+      sim.start();
+      let steps = 0;
+      while (!sim.finished && steps < 60 * 400) {
+        sim.step(1 / 60, new Map([[car.id, drv.drive(sim, car, 1 / 60)]]));
+        steps++;
+      }
+      check(`clean laps ${t.name} level ${lvl}`, car.finished && car.deslotCount <= 1, `deslots=${car.deslotCount} t=${sim.time.toFixed(1)}`);
+    }
+  }
+}
+
 // Reset penalties: manual reset (R) costs +3 s; waiting for the 3 s
 // auto-reset is free — so barreling in and tapping R is never the fast line.
 {

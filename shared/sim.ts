@@ -13,23 +13,45 @@ export interface CarStats {
   laneChangeSpeed: number; // lanes per second
 }
 
-export const STOCK_STATS: CarStats = { topSpeed: 34, acceleration: 27, grip: 30, laneChangeSpeed: 1.7 };
+export const STOCK_STATS: CarStats = { topSpeed: 34, acceleration: 27, grip: 24, laneChangeSpeed: 1.7 };
 
 /**
- * Stat level 0..10 → derived stats. Tuned (playtest feedback) so every
- * level is felt: a maxed car is ~60% quicker in a straight line and ~30%
- * quicker through a hairpin than a stock one, and the first couple of
- * levels already make a visible difference. Still a fair band — driver
- * skill (braking, drift control) dominates any single upgrade line.
+ * Stat level 0..10 → derived stats, calibrated against physical piece
+ * geometry (see spline per-lane curvature): at level 0 the steady-state
+ * cornering speeds land at ~30% (C156 inside lane), ~48% (C151) and ~61%
+ * (C153) of top speed, with banked curves at ~65–70%. Grip grows ~3.3× by
+ * level 10 while top speed grows 1.6× (v² ×2.56) — grip outpaces the
+ * squared demand increase, so upgraded cars genuinely carry more speed,
+ * and the first couple of levels are already felt.
  */
 export function statsForLevels(top: number, acc: number, grip: number, lane: number): CarStats {
   return {
     topSpeed: 30 + top * 1.8,           // 30 … 48
     acceleration: 22 + acc * 2.4,       // 22 … 46
-    grip: 27 + grip * 1.8,              // 27 … 45
+    grip: 18 + grip * 4.2,              // 18 … 60
     laneChangeSpeed: 1.2 + lane * 0.25, // 1.2 … 3.7
   };
 }
+
+// ── Friction-circle grip model ─────────────────────────────────────────────
+export const BANK_ANGLE_RAD = Math.PI / 18; // 10° — catalog banked-curve banking
+export const BANK_K = 5.2;                  // μ bonus coefficient: 1 + k·sin(10°) ≈ ×1.90
+
+/** Physical banking support (plus a modest tension bonus when elastic flex
+ *  has bent a banked curve tighter). 1.0 outside banked zones. */
+export function bankGripFactor(banked: boolean, flexRad = 0): number {
+  if (!banked) return 1;
+  return (1 + BANK_K * Math.sin(BANK_ANGLE_RAD)) * (1 + 0.35 * Math.max(0, flexRad));
+}
+
+/** Friction circle: longitudinal demand u∈[0,0.85] shrinks lateral grip. */
+export function frictionGripFactor(uLong: number): number {
+  const u = Math.min(0.85, Math.max(0, uLong));
+  return Math.sqrt(1 - u * u);
+}
+
+export const DESLOT_ENERGY_THRESHOLD = 3.0; // (u/s²·s) of excess lateral impulse before deslotting
+export const DESLOT_ENERGY_RECOVERY = 6;    // energy bled per second while back under the limit
 
 export interface CarInput {
   throttle: number; // 0..1 analog trigger
@@ -65,7 +87,7 @@ export interface CarState {
   gripRatio: number;    // lateral demand / grip limit, for HUD + AI warnings
   slipAngle: number;    // body yaw vs slot tangent (rad); + = drifting right (nose-in)
   drift: number;        // normalised slide intensity 0..1 (|slipAngle| / MAX_SLIP)
-  overGripTime: number; // sustained over-limit time before deslotting
+  deslotEnergy: number; // accumulated excess-lateral impulse; deslots at DESLOT_ENERGY_THRESHOLD
   lap: number;          // completed laps
   lapStart: number;     // race time at current lap start
   lastLapTime: number | null;
@@ -120,7 +142,7 @@ export class RaceSim {
       id: `car-${++carCounter}`, name, color, stats, isAI,
       s, speed: 0, lane: (gridIndex % 2) as 0 | 1, laneT: 1, fromLane: (gridIndex % 2) as 0 | 1,
       lateral: (gridIndex % 2 === 0 ? -LANE_OFFSET : LANE_OFFSET),
-      throttle: 0, deslothed: false, deslotTimer: 0, gripRatio: 0, slipAngle: 0, drift: 0, overGripTime: 0,
+      throttle: 0, deslothed: false, deslotTimer: 0, gripRatio: 0, slipAngle: 0, drift: 0, deslotEnergy: 0,
       lap: -1, lapStart: 0, lastLapTime: null, bestLapTime: null,
       finished: false, finishTime: null, finishPosition: null,
       deslotCount: 0, penaltyTime: 0, pitIllegalTime: 0, pitVisitedThisLap: false, wrongWay: false,
@@ -165,7 +187,7 @@ export class RaceSim {
     car.deslotTimer = 0;
     car.slipAngle = 0;
     car.drift = 0;
-    car.overGripTime = 0;
+    car.deslotEnergy = 0;
     car.speed = 0;
     car.throttle = 0;
     if (penalize) car.penaltyTime += 3;
@@ -216,8 +238,11 @@ export class RaceSim {
       const engine = st.acceleration * car.throttle * Math.max(0, 1 - car.speed / Math.max(1, topSpeed));
       const brakeForce = 34 * input.brake;
       const drag = 0.18 * car.speed + 0.004 * car.speed * car.speed;
-      // A sliding car scrubs speed — drifting is lazy-fast, never free.
-      const scrub = car.drift * car.drift * car.speed * 0.45;
+      // Slip-angle speed bleed: past 80% grip ratio the slide scrubs speed
+      // ∝ (ratio−0.8)² (previous step's ratio) — controlled drifts shed
+      // pace naturally, without any braking.
+      const overRatio = Math.max(0, car.gripRatio - 0.8);
+      const scrub = Math.min(0.5, 1.4 * overRatio * overRatio) * car.speed;
       car.speed += (engine - brakeForce - drag - scrub) * dt;
       car.speed = Math.max(0, Math.min(car.speed, topSpeed * 1.05));
 
@@ -254,49 +279,56 @@ export class RaceSim {
       const newS = ((car.s % L) + L) % L;
       if (car.speed > 0.5) car.wrongWay = false;
 
-      // ── Cornering grip / slip / deslot ──
+      // ── Cornering grip / friction circle / slip / deslot energy ──
       const smp = this.spline.sampleAt(car.s);
-      const kappa = smp.curvature;
-      const demand = car.speed * car.speed * kappa;
-      // Banked curves (10° banking in the catalog) carry real extra grip.
-      const banked = this.spline.inBankedZone(car.s);
-      const limit = st.grip * gripWeather * (inPit ? 0.9 : 1) * (banked ? 1.3 : 1);
+      // Per-lane curvature at the car's actual lateral offset (inside lane
+      // sees larger |κ| than outside, as on a real track).
+      const kappaLaneSigned = smp.signedCurvature / Math.max(0.35, 1 - smp.signedCurvature * car.lateral);
+      const aLat = car.speed * car.speed * Math.abs(kappaLaneSigned);
+      const bankFactor = bankGripFactor(smp.banked, smp.flex);
+      const limitBase = st.grip * gripWeather * (inPit ? 0.9 : 1) * bankFactor;
+      // Friction circle: braking and hard throttle both spend longitudinal
+      // tyre force, shrinking lateral grip available mid-corner. Braking
+      // BEFORE turn-in is clean (no lateral demand yet); panic-braking
+      // inside a slide now actively destabilises the car, while lifting
+      // off (u_long → 0) preserves full lateral grip as drag/scrub bleed
+      // speed — the physical save mechanic.
+      const uLong = Math.min(0.85, Math.max(engine, brakeForce) / Math.max(1, limitBase));
+      const muAvail = limitBase * frictionGripFactor(uLong);
 
-      // Slip angle: past ~80% of the grip limit the tail steps out. The body
-      // yaws nose-in (sign of the bend), powered slides grow faster, braking
-      // settles the car, and the slide itself eats a little grip — a
-      // controlled drift is a tool, too much is a deslot waiting to happen.
-      // Signed curvature drives the direction.
-      const demandSigned = car.speed * car.speed * smp.signedCurvature;
-      const util = limit > 0 ? demandSigned / limit : 0;
+      // Slip angle: past ~80% utilisation the tail steps out. The body yaws
+      // nose-in (sign of the bend); powered slides grow faster.
+      const demandSigned = car.speed * car.speed * kappaLaneSigned;
+      const util = muAvail > 0 ? demandSigned / muAvail : 0;
       let slipTarget = 0;
-      if (car.speed > 7 && Math.abs(kappa) > 1e-4) {
+      if (car.speed > 7 && Math.abs(kappaLaneSigned) > 1e-4) {
         const over = Math.max(0, Math.abs(util) - 0.8);
         slipTarget = Math.sign(util) * Math.min(1, over / 0.35) * MAX_SLIP;
         if (car.throttle > 0.6) slipTarget *= 1.15; // power-on rotation
-        if (input.brake > 0.3) slipTarget *= 0.55;  // braking settles the tail
         slipTarget = Math.max(-MAX_SLIP, Math.min(MAX_SLIP, slipTarget));
       }
       const slipRate = Math.abs(slipTarget) > Math.abs(car.slipAngle) ? 3.2 : 6.5;
       car.slipAngle += (slipTarget - car.slipAngle) * (1 - Math.exp(-slipRate * dt));
       car.drift = Math.min(1, Math.abs(car.slipAngle) / MAX_SLIP);
-      const slipLimit = limit * (1 - 0.12 * car.drift);
-      car.gripRatio = slipLimit > 0 ? demand / slipLimit : 0;
-      if (car.gripRatio > 1 && car.speed > 4) {
-        car.overGripTime += dt;
-        // Over-limit excursions slide rather than deslot: 0.34 s grace for a
-        // human reaction (brake/lift), shrinking to 0.16 s at full opposite-lock.
-        const grace = Math.max(0.16, 0.34 - 0.18 * car.drift);
-        if (car.overGripTime > grace) {
+      const aMax = muAvail * (1 - 0.12 * car.drift);
+      car.gripRatio = aMax > 0 ? aLat / aMax : 0;
+
+      // Deslot energy: excess lateral impulse accumulates while over the
+      // limit and bleeds off once back under it. A slight over-entry is a
+      // recoverable drift (lift off, scrub bleeds speed, energy unwinds);
+      // a full-throttle hairpin entry spikes the excess and deslots fast.
+      if (aLat > aMax && car.speed > 4) {
+        car.deslotEnergy += (aLat - aMax) * dt;
+        if (car.deslotEnergy >= DESLOT_ENERGY_THRESHOLD) {
           car.deslothed = true;
           car.deslotTimer = 0;
           car.deslotCount++;
-          car.overGripTime = 0;
+          car.deslotEnergy = 0;
           this.events.push({ type: 'deslot', carId: car.id });
           continue;
         }
       } else {
-        car.overGripTime = Math.max(0, car.overGripTime - dt * 2);
+        car.deslotEnergy = Math.max(0, car.deslotEnergy - DESLOT_ENERGY_RECOVERY * dt);
       }
 
       // ── Start-line crossing ──
@@ -348,7 +380,7 @@ export class RaceSim {
       finishTime: c.finishTime, penaltyTime: c.penaltyTime,
       bestLapTime: c.bestLapTime, deslotCount: c.deslotCount,
       gripRatio: c.gripRatio, throttle: c.throttle,
-      slipAngle: c.slipAngle, drift: c.drift,
+      slipAngle: c.slipAngle, drift: c.drift, deslotEnergy: c.deslotEnergy,
     }));
   }
 
@@ -363,5 +395,6 @@ export class RaceSim {
     car.deslotCount = snap.deslotCount; car.gripRatio = snap.gripRatio;
     car.slipAngle = snap.slipAngle ?? 0;
     car.drift = snap.drift ?? Math.min(1, Math.abs(car.slipAngle) / MAX_SLIP);
+    car.deslotEnergy = snap.deslotEnergy ?? 0;
   }
 }
