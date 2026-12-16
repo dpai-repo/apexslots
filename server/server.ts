@@ -5,7 +5,8 @@
 // Players who drop out are taken over by AI drivers so races never stall.
 
 import { createServer } from 'node:http';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFile } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { Server } from 'socket.io';
 import { TrackSpline, fullValidation } from '../shared/spline.js';
@@ -103,38 +104,69 @@ function seatStats(seat: Seat) {
 const BOT_NAMES = ['Vex', 'Marla', 'Koda', 'Iris', 'Dex', 'Nova'];
 
 // ── Published-track registry (Hub sharing, persisted as JSON) ──────────────
+// Ownership: clients present a per-install secret token in the socket
+// handshake auth (`ownerId` field). The server stores only its SHA-256 hash
+// and NEVER broadcasts the token or hash — lists are personalised with a
+// `mine` flag instead. Legacy entries that carried a plaintext ownerId
+// (previously broadcast, hence compromised) load as unowned: they stay
+// visible but can neither be overwritten nor deleted by anyone.
 interface PublishedTrack {
   def: TrackDefinition;
-  ownerId: string;
+  ownerHash: string | null;
   plays: number;
   publishedAt: number;
 }
 const registry = new Map<string, PublishedTrack>();
+const MAX_TRACKS = 500;
 const DATA_FILE = join(process.cwd(), 'server-data', 'published-tracks.json');
+
+function tokenHash(v: unknown): string | null {
+  if (typeof v !== 'string' || v.length < 8 || v.length > 128) return null;
+  return createHash('sha256').update(v).digest('hex');
+}
 
 function loadRegistry() {
   try {
     if (existsSync(DATA_FILE)) {
-      const arr = JSON.parse(readFileSync(DATA_FILE, 'utf8')) as PublishedTrack[];
+      const arr = JSON.parse(readFileSync(DATA_FILE, 'utf8')) as Array<Record<string, unknown>>;
       if (Array.isArray(arr)) {
-        for (const e of arr) if (e?.def?.id) registry.set(e.def.id, e);
+        for (const e of arr) {
+          const def = (e?.def ?? null) as TrackDefinition | null;
+          if (!def?.id || typeof def.id !== 'string') continue;
+          registry.set(def.id, {
+            def,
+            ownerHash: typeof e.ownerHash === 'string' ? e.ownerHash : null,
+            plays: typeof e.plays === 'number' && Number.isFinite(e.plays) ? Math.max(0, Math.trunc(e.plays)) : 0,
+            publishedAt: typeof e.publishedAt === 'number' && Number.isFinite(e.publishedAt) ? e.publishedAt : Date.now(),
+          });
+        }
       }
     }
   } catch { /* start with an empty registry */ }
 }
+let saveTimer: NodeJS.Timeout | null = null;
 function saveRegistry() {
-  try {
-    mkdirSync(dirname(DATA_FILE), { recursive: true });
-    writeFileSync(DATA_FILE, JSON.stringify([...registry.values()], null, 1));
-  } catch { /* persistence is best-effort */ }
+  if (saveTimer) return; // debounce: publish/race bursts write at most ~4x/s, async
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    try {
+      mkdirSync(dirname(DATA_FILE), { recursive: true });
+      writeFile(DATA_FILE, JSON.stringify([...registry.values()], null, 1), () => { /* best-effort */ });
+    } catch { /* persistence is best-effort */ }
+  }, 250);
 }
 loadRegistry();
 
-function publishedList() {
-  return [...registry.values()].map((e) => ({ def: e.def, ownerId: e.ownerId, plays: e.plays, publishedAt: e.publishedAt }));
+function publishedListFor(ownerHash: string | null) {
+  return [...registry.values()].map((e) => ({
+    def: e.def, plays: e.plays, publishedAt: e.publishedAt,
+    mine: !!ownerHash && e.ownerHash === ownerHash,
+  }));
 }
 function broadcastTracks() {
-  io.emit('published-tracks', publishedList());
+  for (const sock of io.sockets.sockets.values()) {
+    sock.emit('published-tracks', publishedListFor((sock.data.ownerHash as string | null) ?? null));
+  }
 }
 function sanitizeTrack(raw: unknown): TrackDefinition | null {
   if (!isRecord(raw)) return null;
@@ -173,17 +205,23 @@ function resolveTrack(payload: { trackId?: unknown; trackDef?: unknown }): Track
     ?? registry.get(trackId ?? '')?.def
     ?? officialTracks()[0];
 }
-function registerTrack(def: TrackDefinition, ownerId: string | undefined): PublishedTrack {
+function registerTrack(def: TrackDefinition, ownerHash: string): PublishedTrack {
   const existing = registry.get(def.id);
   const entry: PublishedTrack = {
     def,
-    ownerId: ownerId || existing?.ownerId || 'anon',
+    ownerHash,
     plays: existing?.plays ?? 0,
     publishedAt: existing?.publishedAt ?? Date.now(),
   };
   registry.set(def.id, entry);
   saveRegistry();
   return entry;
+}
+/** Fresh server-generated track id, collision-checked against the registry. */
+function freshTrackId(): string {
+  let id = '';
+  do { id = `pub-${Date.now().toString(36)}${Math.floor(Math.random() * 1e6).toString(36)}`; } while (registry.has(id));
+  return id;
 }
 
 const httpServer = createServer((req, res) => {
@@ -389,7 +427,8 @@ function closeRoom(room: Room) {
 
 io.on('connection', (socket) => {
   let myRoom: Room | null = null;
-  socket.emit('published-tracks', publishedList());
+  socket.data.ownerHash = tokenHash((socket.handshake.auth as { ownerId?: unknown } | undefined)?.ownerId);
+  socket.emit('published-tracks', publishedListFor(socket.data.ownerHash));
 
   // Error boundary: a malformed payload must never crash the process.
   const safe = <A extends unknown[]>(event: string, fn: (...args: A) => void) => socket.on(event, (...args: A) => {
@@ -559,15 +598,26 @@ io.on('connection', (socket) => {
     while (publishTimes.length && now - publishTimes[0] > 60_000) publishTimes.shift();
     if (publishTimes.length >= 10) { socket.emit('publish-result', { ok: false, error: 'Publishing too fast — try again shortly.' }); return; }
     publishTimes.push(now);
+    // Ownership comes only from the handshake token — payload owner fields
+    // are ignored (they were broadcast publicly under the old scheme).
+    const ownerHash = (socket.data.ownerHash as string | null) ?? null;
+    if (!ownerHash) { socket.emit('publish-result', { ok: false, error: 'Connect with a client identity to publish tracks.' }); return; }
     const def = sanitizeTrack(payload.track);
     if (!def) { socket.emit('publish-result', { ok: false, error: 'Malformed track data.' }); return; }
-    if (!def.id || def.id.startsWith('official-')) def.id = `pub-${Date.now().toString(36)}`;
+    // Server id policy: a client id is honoured only if well-formed, not an
+    // official id, and either free or already owned by this caller. Anything
+    // else gets a fresh server id — overwriting someone else's track is
+    // impossible even if you know its id and def.
+    const existing = def.id ? registry.get(def.id) : undefined;
+    const idOk = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(def.id) && !def.id.startsWith('official-');
+    if (!idOk || (existing && existing.ownerHash !== ownerHash)) def.id = freshTrackId();
+    if (!existing && registry.size >= MAX_TRACKS) { socket.emit('publish-result', { ok: false, error: 'Track registry is full.' }); return; }
     const v = fullValidation(def);
     if (!v.ok) {
       socket.emit('publish-result', { ok: false, error: v.issues[0] ?? 'Track failed validation.' });
       return;
     }
-    registerTrack(def, typeof payload.ownerId === 'string' ? payload.ownerId.slice(0, 128) : undefined);
+    registerTrack(def, ownerHash);
     socket.emit('publish-result', { ok: true, id: def.id });
     broadcastTracks();
   });
@@ -576,7 +626,8 @@ io.on('connection', (socket) => {
     const payload = isRecord(raw) ? raw : {};
     const entry = typeof payload.id === 'string' ? registry.get(payload.id) : undefined;
     if (!entry) return;
-    if (entry.ownerId !== payload.ownerId) {
+    const ownerHash = (socket.data.ownerHash as string | null) ?? null;
+    if (!ownerHash || entry.ownerHash !== ownerHash) {
       socket.emit('error-msg', 'You can only delete your own published tracks.');
       return;
     }

@@ -47,7 +47,7 @@ export default function Lobby(props: Props) {
   const [code, setCode] = useState('');
   const [joinCode, setJoinCode] = useState('');
   const [trackKey, setTrackKey] = useState(OFFICIAL[0].id);
-  const [serverTracks, setServerTracks] = useState<Array<{ def: TrackDefinition; ownerId: string; plays: number }>>([]);
+  const [serverTracks, setServerTracks] = useState<Array<{ def: TrackDefinition; mine: boolean; plays: number }>>([]);
   const [laps, setLaps] = useState(3);
   const [weather, setWeather] = useState<Weather>('dry');
   const [msg, setMsg] = useState<string | null>(null);
@@ -55,7 +55,7 @@ export default function Lobby(props: Props) {
   const mySocketId = useRef<string>('');
 
   useEffect(() => {
-    const socket = props.existingSocket ?? io(SOCKET_URL, { transports: ['websocket', 'polling'], timeout: 6000 });
+    const socket = props.existingSocket ?? io(SOCKET_URL, { transports: ['websocket', 'polling'], timeout: 6000, auth: { ownerId: props.save.ownerId } });
     socketRef.current = socket;
     if (props.existingSocket) {
       setStatus(socket.connected ? 'online' : 'connecting');
@@ -67,7 +67,7 @@ export default function Lobby(props: Props) {
     socket.on('disconnect', () => { if (!startedRef.current) setStatus('offline'); });
     socket.on('room-created', ({ code: c, playerId }) => { setCode(c); mySocketId.current = playerId; });
     socket.on('room-joined', ({ code: c, playerId }) => { setCode(c); mySocketId.current = playerId; });
-    socket.on('published-tracks', (list: Array<{ def: TrackDefinition; ownerId: string; plays: number }>) => {
+    socket.on('published-tracks', (list: Array<{ def: TrackDefinition; mine: boolean; plays: number }>) => {
       setServerTracks(Array.isArray(list) ? list : []);
     });
     socket.on('lobby', (data: LobbyData) => {
@@ -175,10 +175,10 @@ export default function Lobby(props: Props) {
           <label className="field-label">Track
             <select value={trackKey} disabled={!isHost && !!lobby} onChange={(e) => { setTrackKey(e.target.value); if (isHost) socketRef.current?.emit('set-track', resolveTrackPayload(e.target.value)); }}>
               {OFFICIAL.map((t) => <option key={t.id} value={t.id}>{t.name} — {t.difficulty ?? 'Official'}</option>)}
-              {serverTracks.filter((e) => e.ownerId !== props.save.ownerId).map((e) => (
+              {serverTracks.filter((e) => !e.mine).map((e) => (
                 <option key={e.def.id} value={`x:${e.def.id}`}>{e.def.name} — Community (▶ {e.plays})</option>
               ))}
-              {[...serverTracks.filter((e) => e.ownerId === props.save.ownerId).map((e) => e.def), ...props.save.customTracks.filter((t) => !serverTracks.some((e) => e.def.id === t.id))]
+              {[...serverTracks.filter((e) => e.mine).map((e) => e.def), ...props.save.customTracks.filter((t) => !serverTracks.some((e) => e.def.id === t.id))]
                 .map((t) => <option key={t.id} value={`x:${t.id}`}>{t.name} — Yours</option>)}
             </select>
           </label>

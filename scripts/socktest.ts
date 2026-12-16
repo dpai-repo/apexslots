@@ -23,7 +23,7 @@ const pubDef = {
   name: 'Socket Test GP',
 };
 
-const a = io(url, { transports: ['websocket'] });
+const a = io(url, { transports: ['websocket'], auth: { ownerId: OWNER } });
 const b = io(url, { transports: ['websocket'] });
 let code = '';
 let snapshots = 0;
@@ -57,6 +57,7 @@ a.on('snapshot', (p: { cars: Array<{ speed: number }> }) => {
 a.on('race-start', () => console.log('race started'));
 a.on('race-finished', () => { finished = true; });
 a.on('error-msg', (m: string) => { lastError = m; console.log('server msg:', m); });
+b.on('error-msg', (m: string) => { lastError = m; console.log('server msg (b):', m); });
 
 // Crude human pattern: fast on straights, lifting into corners (the test
 // drivers have no grip feedback, so they drive a repeating lift cycle).
@@ -73,10 +74,10 @@ async function registryPhase() {
   const connected = await waitFor(() => a.connected, 10000);
   check('host connected', connected);
   if (!connected) return;
-  a.emit('publish-track', { track: pubDef, ownerId: OWNER });
+  a.emit('publish-track', { track: pubDef });
   check('publish accepted', await waitFor(() => publishResult?.ok === true), publishResult ? JSON.stringify(publishResult) : 'no result');
   check('registry broadcast lists track', await waitFor(() => sawPublished));
-  a.emit('delete-track', { id: pubDef.id, ownerId: 'someone-else' });
+  b.emit('delete-track', { id: pubDef.id });
   await new Promise((r) => setTimeout(r, 700));
   check('non-owner delete rejected', /only delete your own/.test(lastError) && publishedList.some((e) => e.def.id === pubDef.id), lastError);
   // Race the published custom definition itself (server validates trackDef).
@@ -94,7 +95,7 @@ const poll = setInterval(async () => {
     check('cars reached speed', maxSpeed > 8, `max=${maxSpeed.toFixed(1)}`);
     check('custom-track race finished', finished);
     if (finished) {
-      a.emit('delete-track', { id: pubDef.id, ownerId: OWNER });
+      a.emit('delete-track', { id: pubDef.id });
       check('owner delete removes track', await waitFor(() => sawDeleted, 5000));
     }
     a.disconnect(); b.disconnect();

@@ -7,7 +7,7 @@ export interface GhostLap {
 }
 
 export interface SaveData {
-  ownerId: string; // stable per-install id for published-track ownership
+  ownerId: string; // per-install SECRET token for published-track ownership: sent in socket handshake auth, stored server-side only as a hash, never broadcast
   name: string;
   credits: number;
   upgrades: { top: number; acc: number; grip: number; lane: number }; // 0..10 each

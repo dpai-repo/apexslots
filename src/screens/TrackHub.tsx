@@ -13,7 +13,7 @@ interface Props {
   onChangeSave: (s: SaveData) => void;
 }
 
-interface ServerTrack { def: TrackDefinition; ownerId: string; plays: number; publishedAt: number }
+interface ServerTrack { def: TrackDefinition; mine: boolean; plays: number; publishedAt: number }
 
 function communityTracks(): TrackDefinition[] {
   // Neon Docks — wide Radius-4 sweepers all round, lane-change straight up top, pit at the back.
@@ -73,7 +73,7 @@ export default function TrackHub(props: Props) {
   const socketRef = useRef<Socket | null>(null);
 
   useEffect(() => {
-    const socket = io(SOCKET_URL, { transports: ['websocket', 'polling'] });
+    const socket = io(SOCKET_URL, { transports: ['websocket', 'polling'], auth: { ownerId: props.save.ownerId } });
     socketRef.current = socket;
     socket.on('published-tracks', (list: ServerTrack[]) => setServerTracks(Array.isArray(list) ? list : []));
     socket.on('publish-result', (r: { ok: boolean; error?: string }) => {
@@ -95,7 +95,7 @@ export default function TrackHub(props: Props) {
     const officials = officialTracks().map((t) => ({ track: t, kind: 'Official' as const, server: null as ServerTrack | null }));
     const fromServer = serverTracks.map((e) => ({
       track: e.def,
-      kind: (e.ownerId === props.save.ownerId ? 'Yours' : 'Community') as 'Yours' | 'Community',
+      kind: (e.mine ? 'Yours' : 'Community') as 'Yours' | 'Community',
       server: e,
     }));
     const mineLocal = props.save.customTracks
@@ -160,10 +160,10 @@ export default function TrackHub(props: Props) {
         {filtered.map(({ track, kind, server }) => {
           const plays = server?.plays ?? props.save.communityPlays[track.id] ?? (track.id.startsWith('official') ? 1200 : track.id.startsWith('community') ? 300 : 0);
           const mine = kind === 'Yours';
-          const publishTrack = () => socketRef.current?.emit('publish-track', { track, ownerId: props.save.ownerId });
+          const publishTrack = () => socketRef.current?.emit('publish-track', { track });
           const deleteTrack = () => {
             if (!window.confirm(`Delete “${track.name}” permanently?`)) return;
-            if (server) socketRef.current?.emit('delete-track', { id: track.id, ownerId: props.save.ownerId });
+            if (server) socketRef.current?.emit('delete-track', { id: track.id });
             if (props.save.customTracks.some((t) => t.id === track.id)) {
               props.onChangeSave({ ...props.save, customTracks: props.save.customTracks.filter((t) => t.id !== track.id) });
             }

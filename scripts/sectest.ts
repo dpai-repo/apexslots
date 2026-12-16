@@ -2,6 +2,7 @@
 // server must stay alive. Run against a running server:
 //   npm run server &  npm run test:server
 import { io, type Socket } from 'socket.io-client';
+import { officialTracks } from '../shared/trackModel.js';
 
 const url = process.env.APEX_SERVER ?? 'http://localhost:3001';
 let failures = 0;
@@ -11,9 +12,9 @@ const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function healthy(): Promise<boolean> {
   try { const r = await fetch(new URL('/health', url)); return r.ok; } catch { return false; }
 }
-function connect(): Promise<Socket> {
+function connect(ownerId: string | null = 'sectest-owner-token'): Promise<Socket> {
   return new Promise((resolve, reject) => {
-    const s = io(url, { transports: ['websocket'], timeout: 6000 });
+    const s = io(url, { transports: ['websocket'], timeout: 6000, auth: ownerId ? { ownerId } : undefined });
     s.on('connect', () => resolve(s));
     s.on('connect_error', reject);
     setTimeout(() => reject(new Error('connect timeout')), 8000);
@@ -139,6 +140,62 @@ clearInterval(driveTimer); // inputs stop entirely (as on pause/tab-hide)
 await wait(1800);
 check('car moved under live input', seenMoving);
 check('throttle lease-decays to neutral after inputs stop', lastThrottle < 0.1, `lastThrottle=${lastThrottle.toFixed(2)}`);
+
+// Track ownership: handshake-token identity only. Another client must not
+// be able to overwrite or delete a published track, owner tokens/hashes
+// must never appear in broadcasts, and anonymous publish is rejected.
+{
+  const ownId = `pub-sectest-${Date.now().toString(36)}`;
+  const base = structuredClone(officialTracks()[0]);
+  const o1 = await connect('owner-token-alpha');
+  const o2 = await connect('owner-token-beta');
+  type PubEntry = { def: { id: string; name: string }; mine: boolean };
+  let list1: PubEntry[] = [], list2: PubEntry[] = [];
+  o1.on('published-tracks', (l: PubEntry[]) => { list1 = Array.isArray(l) ? l : []; });
+  o2.on('published-tracks', (l: PubEntry[]) => { list2 = Array.isArray(l) ? l : []; });
+  await wait(600);
+
+  o1.emit('publish-track', { track: { ...base, id: ownId, name: 'OwnerTrack' } });
+  const r1 = await once(o1, 'publish-result') as { ok: boolean; id?: string } | null;
+  await wait(600);
+  const mine1 = list1.find((e) => e.def.id === ownId);
+  const mine2 = list2.find((e) => e.def.id === ownId);
+  check('owner publish accepted under its id', r1?.ok === true && r1?.id === ownId, JSON.stringify(r1));
+  check('broadcast personalised: mine=true only for owner', mine1?.mine === true && mine2?.mine === false);
+  check('no owner token/hash in broadcast payloads',
+    !JSON.stringify([list1, list2]).includes('owner-token') && !/ownerHash|ownerId/.test(JSON.stringify(list1)));
+
+  // Attacker republishes the same id with a defaced def: server must issue
+  // a FRESH id, leaving the owner's entry untouched.
+  o2.emit('publish-track', { track: { ...base, id: ownId, name: 'Defaced' } });
+  const r2 = await once(o2, 'publish-result') as { ok: boolean; id?: string } | null;
+  await wait(600);
+  check('overwrite attempt gets fresh id, original intact',
+    r2?.ok === true && r2?.id !== ownId && list1.find((e) => e.def.id === ownId)?.def.name === 'OwnerTrack',
+    JSON.stringify(r2));
+  const stolenId = r2?.id;
+
+  // Attacker tries to delete the owner's track (even spoofing ownerId).
+  o2.emit('delete-track', { id: ownId, ownerId: 'owner-token-alpha' });
+  await wait(600);
+  check('non-owner delete rejected, track intact', list1.some((e) => e.def.id === ownId && e.def.name === 'OwnerTrack'));
+
+  // Anonymous (no handshake token) cannot publish at all.
+  const anon = await connect(null);
+  anon.emit('publish-track', { track: { ...base, id: `pub-anon-${Date.now().toString(36)}` } });
+  const r3 = await once(anon, 'publish-result') as { ok: boolean } | null;
+  check('anonymous publish rejected', r3?.ok === false);
+  anon.disconnect();
+
+  // Owner cleanup: delete own track plus the attacker's fresh-id copy is
+  // deletable by the attacker (proves delete still works for the owner).
+  o2.emit('delete-track', { id: stolenId });
+  o1.emit('delete-track', { id: ownId });
+  await wait(800);
+  check('owner delete works', !list1.some((e) => e.def.id === ownId) && !list2.some((e) => e.def.id === stolenId));
+  o1.disconnect();
+  o2.disconnect();
+}
 
 // Finished-room lifecycle: idle racers DNF at 30s, race-finished is the
 // authoritative payload, a late spectator gets the retained results, and
