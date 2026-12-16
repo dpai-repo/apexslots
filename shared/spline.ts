@@ -73,8 +73,11 @@ export class TrackSpline {
       cum.push(total);
     }
     this.length = total;
-    this.spacing = step;
     const count = Math.max(16, Math.round(total / step));
+    // Actual resample spacing: total/count, not the nominal step. Using
+    // `step` here made sampleAt() wrap mid-interpolation at the seam
+    // whenever round(total/step) rounded down (up to ~0.32u jump).
+    this.spacing = total / count;
 
     const raw: Array<{ x: number; y: number; z: number; lane: boolean; pit: boolean; banked: boolean; flex: number }> = [];
     let seg = 0;
@@ -109,7 +112,7 @@ export class TrackSpline {
       // quickly at piece joints — e.g. straight into a C156 — instead of
       // being smeared across half a piece.
       const tPrev = hp(tangents[(i - 2 + m) % m]), tNext = hp(tangents[(i + 2) % m]);
-      const ds = 4 * step;
+      const ds = 4 * this.spacing;
       curvRaw[i] = Math.hypot(tNext[0] - tPrev[0], tNext[1] - tPrev[1]) / ds;
       // Signed: heading-angle change in plan view (+ = right-hand bend).
       const a0 = Math.atan2(tPrev[1], tPrev[0]);
@@ -260,9 +263,9 @@ export function physicsCheck(spline: TrackSpline, stockGrip: number): { ok: bool
 }
 
 export function fullValidation(def: TrackDefinition, stockGrip = 26): ValidationResult & { tightestRadius: number; minCornerSpeed: number } {
-  const base = validateTrack(def);
-  if (!base.ok && base.lapLength === 0) return { ...base, tightestRadius: 0, minCornerSpeed: 0 };
   try {
+    const base = validateTrack(def);
+    if (!base.ok && base.lapLength === 0) return { ...base, tightestRadius: 0, minCornerSpeed: 0 };
     const spline = new TrackSpline(def);
     const phys = physicsCheck(spline, stockGrip);
     const issues = [...base.issues];
@@ -276,7 +279,12 @@ export function fullValidation(def: TrackDefinition, stockGrip = 26): Validation
       minCornerSpeed: tooShort ? 0 : phys.minCornerSpeed,
     };
   } catch (e) {
-    return { ...base, ok: false, issues: [...base.issues, String(e)], tightestRadius: 0, minCornerSpeed: 0 };
+    const fallback: ValidationResult = {
+      ok: false, issues: [String(e)], warnings: [], lapLength: 0, curveCount: 0, laneChangerCount: 0,
+      closureError: 0, headingErrorDeg: 0, selfIntersects: false, bridgedCrossings: 0, clashCrossings: 0,
+      pieceCount: Array.isArray(def?.pieces) ? def.pieces.length : 0, elasticFlexDeg: 0,
+    };
+    return { ...fallback, tightestRadius: 0, minCornerSpeed: 0 };
   }
 }
 

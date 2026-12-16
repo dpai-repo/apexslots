@@ -9,7 +9,8 @@
     "server": "tsx server/server.ts",
     "build": "tsc -b && vite build",
     "typecheck": "tsc -b --noEmit",
-    "test:sim": "tsx scripts/simtest.ts"
+    "test:sim": "tsx scripts/simtest.ts",
+    "test:server": "tsx scripts/sectest.ts"
   },
   "dependencies": {
     "react": "^19.2.1",

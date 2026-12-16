@@ -11,7 +11,7 @@ import { Server } from 'socket.io';
 import { TrackSpline, fullValidation } from '../shared/spline.js';
 import { RaceSim, CarInput, statsForLevels, STOCK_STATS } from '../shared/sim.js';
 import { AiDriver } from '../shared/ai.js';
-import { officialTracks, TrackDefinition } from '../shared/trackModel.js';
+import { isKnownKind, officialTracks, TrackDefinition } from '../shared/trackModel.js';
 
 const PORT = Number(process.env.PORT ?? 3001);
 const MAX_PLAYERS = 6; // spec §3.1 — six lanes, six racers
@@ -43,6 +43,44 @@ interface Room {
 
 const rooms = new Map<string, Room>();
 const COLORS = ['#e3402e', '#2e7fe3', '#f2b705', '#37b24d', '#9b59d0', '#ff7a1a'];
+
+// ── Payload validation (never trust socket payloads) ───────────────────────
+// Every handler validates types before use; the safe() wrapper below turns
+// any residual throw into a dropped event, never a process crash.
+const WEATHERS = new Set(['dry', 'wet', 'storm']);
+const DIFFICULTIES = new Set(['Beginner', 'Easy', 'Medium', 'Technical', 'Expert']);
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+function cleanName(v: unknown, fallback: string): string {
+  return typeof v === 'string' && v.length > 0 ? v.slice(0, 16) : fallback;
+}
+/** Four upgrade levels, each a finite number clamped to 0..10; null if malformed. */
+function validLevels(v: unknown): [number, number, number, number] | null {
+  if (!Array.isArray(v) || v.length !== 4) return null;
+  const out: number[] = [];
+  for (const n of v) {
+    if (typeof n !== 'number' || !Number.isFinite(n)) return null;
+    out.push(Math.min(10, Math.max(0, Math.trunc(n))));
+  }
+  return out as [number, number, number, number];
+}
+/** Lap count: undefined → fallback; finite number → clamped 1..8; else null. */
+function validLaps(v: unknown, fallback = 3): number | null {
+  if (v === undefined) return fallback;
+  if (typeof v !== 'number' || !Number.isFinite(v)) return null;
+  return Math.min(8, Math.max(1, Math.trunc(v)));
+}
+/** Weather union: undefined → 'dry'; known string → it; anything else → null. */
+function validWeather(v: unknown): Room['weather'] | null {
+  if (v === undefined) return 'dry';
+  return typeof v === 'string' && WEATHERS.has(v) ? (v as Room['weather']) : null;
+}
+function optString(v: unknown, max: number): string | undefined | null {
+  if (v === undefined) return undefined;
+  return typeof v === 'string' && v.length <= max ? v : null;
+}
 const BOT_NAMES = ['Vex', 'Marla', 'Koda', 'Iris', 'Dex', 'Nova'];
 
 // ── Published-track registry (Hub sharing, persisted as JSON) ──────────────
@@ -80,19 +118,40 @@ function broadcastTracks() {
   io.emit('published-tracks', publishedList());
 }
 function sanitizeTrack(raw: unknown): TrackDefinition | null {
-  if (!raw || typeof raw !== 'object') return null;
-  const d = raw as TrackDefinition;
-  if (d.version !== 2 || !Array.isArray(d.pieces) || d.pieces.length < 3 || d.pieces.length > 200) return null;
-  try { return JSON.parse(JSON.stringify(d)) as TrackDefinition; } catch { return null; }
+  if (!isRecord(raw)) return null;
+  if (raw.version !== 2 || !Array.isArray(raw.pieces) || raw.pieces.length < 3 || raw.pieces.length > 200) return null;
+  const id = optString(raw.id, 128), name = optString(raw.name, 128), author = optString(raw.author, 128), blurb = optString(raw.blurb, 500);
+  if (id === null || name === null || author === null || blurb === null) return null;
+  if (raw.difficulty !== undefined && (typeof raw.difficulty !== 'string' || !DIFFICULTIES.has(raw.difficulty))) return null;
+  if (raw.createdAt !== undefined && (typeof raw.createdAt !== 'number' || !Number.isFinite(raw.createdAt))) return null;
+  if (raw.startHeadingDeg !== undefined && (typeof raw.startHeadingDeg !== 'number' || !Number.isFinite(raw.startHeadingDeg))) return null;
+  // Normalise to a canonical definition built only from validated fields —
+  // malformed pieces (nulls, numbers, unknown kinds) are rejected outright.
+  const pieces: TrackDefinition['pieces'] = [];
+  for (let i = 0; i < raw.pieces.length; i++) {
+    const p: unknown = raw.pieces[i];
+    if (!isRecord(p) || typeof p.kind !== 'string' || !isKnownKind(p.kind)) return null;
+    if (p.dir !== undefined && p.dir !== 'L' && p.dir !== 'R') return null;
+    if (p.id !== undefined && (typeof p.id !== 'string' || p.id.length > 64)) return null;
+    pieces.push({ id: typeof p.id === 'string' && p.id ? p.id : `p${i}`, kind: p.kind, dir: p.dir === 'L' ? 'L' : 'R' });
+  }
+  return {
+    id: id ?? '', name: name || 'Untitled Circuit', author: author || 'anon', version: 2, pieces,
+    createdAt: typeof raw.createdAt === 'number' ? raw.createdAt : Date.now(),
+    ...(raw.difficulty ? { difficulty: raw.difficulty as TrackDefinition['difficulty'] } : {}),
+    ...(blurb ? { blurb } : {}),
+    ...(typeof raw.startHeadingDeg === 'number' ? { startHeadingDeg: raw.startHeadingDeg } : {}),
+  };
 }
-function resolveTrack(payload: { trackId?: string; trackDef?: TrackDefinition }): TrackDefinition | null {
-  if (payload.trackDef) {
+function resolveTrack(payload: { trackId?: unknown; trackDef?: unknown }): TrackDefinition | null {
+  if (payload.trackDef !== undefined) {
     const def = sanitizeTrack(payload.trackDef);
     if (!def) return null;
     return fullValidation(def).ok ? def : null;
   }
-  return officialTracks().find((t) => t.id === payload.trackId)
-    ?? registry.get(payload.trackId ?? '')?.def
+  const trackId = typeof payload.trackId === 'string' ? payload.trackId : undefined;
+  return officialTracks().find((t) => t.id === trackId)
+    ?? registry.get(trackId ?? '')?.def
     ?? officialTracks()[0];
 }
 function registerTrack(def: TrackDefinition, ownerId: string | undefined): PublishedTrack {
@@ -112,7 +171,12 @@ const httpServer = createServer((req, res) => {
   if (req.url === '/health') { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ ok: true, rooms: rooms.size })); return; }
   res.writeHead(404); res.end();
 });
-const io = new Server(httpServer, { cors: { origin: '*' } });
+const io = new Server(httpServer, { cors: { origin: '*' }, maxHttpBufferSize: 256_000 });
+
+// Last-resort backstop: per-handler safe() wrappers should catch everything
+// reachable from socket events; this keeps an unexpected throw in a timer
+// from taking every room down with the process.
+process.on('uncaughtException', (e) => { console.error('[apexslots] uncaughtException (contained)', e); });
 
 function makeCode(): string {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -145,10 +209,10 @@ function emitLobby(room: Room) {
   }
 }
 
-function addHumanSeat(room: Room, socketId: string, name: string, levels: [number, number, number, number]): boolean {
+function addHumanSeat(room: Room, socketId: string, name: unknown, levels: [number, number, number, number]): boolean {
   if (room.seats.filter((s) => s.socketId).length >= MAX_PLAYERS) return false;
   const seat: Seat = {
-    socketId, name: (name || `Player ${room.seats.length + 1}`).slice(0, 16),
+    socketId, name: cleanName(name, `Player ${room.seats.length + 1}`),
     color: COLORS[room.seats.length % COLORS.length],
     levels, ready: false, carId: null, isAI: false,
   };
@@ -254,18 +318,31 @@ io.on('connection', (socket) => {
   let myRoom: Room | null = null;
   socket.emit('published-tracks', publishedList());
 
-  socket.on('create-room', (payload: { name?: string; levels?: [number, number, number, number]; trackId?: string; trackDef?: TrackDefinition; laps?: number; weather?: 'dry' | 'wet' | 'storm' }) => {
-    const track = resolveTrack(payload ?? {});
+  // Error boundary: a malformed payload must never crash the process.
+  const safe = <A extends unknown[]>(event: string, fn: (...args: A) => void) => socket.on(event, (...args: A) => {
+    try { fn(...args); } catch (e) {
+      console.error(`[apexslots] handler '${event}' failed`, e);
+      try { socket.emit('error-msg', 'Invalid request.'); } catch { /* socket gone */ }
+    }
+  });
+  const publishTimes: number[] = [];
+
+  safe('create-room', (raw: unknown) => {
+    if (!isRecord(raw)) { socket.emit('error-msg', 'Invalid room data.'); return; }
+    const weather = validWeather(raw.weather);
+    const laps = validLaps(raw.laps);
+    const levels = raw.levels === undefined ? [0, 0, 0, 0] as [number, number, number, number] : validLevels(raw.levels);
+    if (!weather || laps === null || !levels) { socket.emit('error-msg', 'Invalid room options (weather/laps/upgrades).'); return; }
+    const track = resolveTrack(raw);
     if (!track) { socket.emit('error-msg', 'That custom track failed validation on the server.'); return; }
     const room: Room = {
       code: makeCode(), hostId: socket.id,
       seats: [{
-        socketId: socket.id, name: (payload?.name || 'Player 1').slice(0, 16),
-        color: COLORS[0], levels: payload?.levels ?? [0, 0, 0, 0],
+        socketId: socket.id, name: cleanName(raw.name, 'Player 1'),
+        color: COLORS[0], levels,
         ready: false, carId: null, isAI: false,
       }],
-      track, laps: Math.min(8, Math.max(1, payload?.laps ?? 3)),
-      weather: payload?.weather ?? 'dry',
+      track, laps, weather,
       sim: null, drivers: new Map(), inputs: new Map(), laneEdges: new Set(),
       timer: null, startedAt: 0,
     };
@@ -276,8 +353,11 @@ io.on('connection', (socket) => {
     emitLobby(room);
   });
 
-  socket.on('join-room', (payload: { code?: string; name?: string; levels?: [number, number, number, number] }) => {
-    const code = (payload?.code || '').toUpperCase().trim();
+  safe('join-room', (raw: unknown) => {
+    const payload = isRecord(raw) ? raw : {};
+    const levels = payload.levels === undefined ? [0, 0, 0, 0] as [number, number, number, number] : validLevels(payload.levels);
+    if (!levels) { socket.emit('error-msg', 'Invalid upgrade levels.'); return; }
+    const code = (typeof payload.code === 'string' ? payload.code : '').toUpperCase().trim();
     const room = rooms.get(code);
     if (!room) { socket.emit('error-msg', `No room with code ${code}.`); return; }
     // Spectator join: races in progress accept unlimited viewers (spec §3.1).
@@ -300,9 +380,9 @@ io.on('connection', (socket) => {
     if (room.seats.filter((s) => s.socketId).length >= MAX_PLAYERS) { socket.emit('error-msg', 'That room is full (6 racers max).'); return; }
     const slot = room.seats.findIndex((s) => !s.socketId && s.isAI);
     const seat: Seat = {
-      socketId: socket.id, name: (payload?.name || `Player ${room.seats.length + 1}`).slice(0, 16),
+      socketId: socket.id, name: cleanName(payload.name, `Player ${room.seats.length + 1}`),
       color: COLORS[room.seats.length % COLORS.length],
-      levels: payload?.levels ?? [0, 0, 0, 0], ready: false, carId: null, isAI: false,
+      levels, ready: false, carId: null, isAI: false,
     };
     if (slot >= 0) room.seats[slot] = seat; else room.seats.push(seat);
     myRoom = room;
@@ -313,9 +393,13 @@ io.on('connection', (socket) => {
 
   // Public quick-match (spec §3.1): drop into the first open lobby, or open
   // one and auto-fill with racers after a short wait so nobody queues forever.
-  socket.on('quick-match', (payload: { name?: string; levels?: [number, number, number, number]; laps?: number; weather?: 'dry' | 'wet' | 'storm' }) => {
-    const name = payload?.name || 'Player';
-    const levels = payload?.levels ?? [0, 0, 0, 0];
+  safe('quick-match', (raw: unknown) => {
+    const payload: Record<string, unknown> = isRecord(raw) ? raw : {};
+    const weather = validWeather(payload.weather);
+    const laps = validLaps(payload.laps);
+    const levels = payload.levels === undefined ? [0, 0, 0, 0] as [number, number, number, number] : validLevels(payload.levels);
+    if (!weather || laps === null || !levels) { socket.emit('error-msg', 'Invalid match options (weather/laps/upgrades).'); return; }
+    const name = cleanName(payload.name, 'Player');
     const open = [...rooms.values()].find((r) => !r.sim && r.seats.length < MAX_PLAYERS);
     let room: Room;
     let created = false;
@@ -325,10 +409,9 @@ io.on('connection', (socket) => {
       const pool = [...officialTracks(), ...[...registry.values()].map((e) => e.def)];
       room = {
         code: makeCode(), hostId: socket.id,
-        seats: [{ socketId: socket.id, name: name.slice(0, 16), color: COLORS[0], levels, ready: true, carId: null, isAI: false }],
+        seats: [{ socketId: socket.id, name, color: COLORS[0], levels, ready: true, carId: null, isAI: false }],
         track: pool[Math.floor(Math.random() * pool.length)],
-        laps: Math.min(8, Math.max(1, payload?.laps ?? 3)),
-        weather: payload?.weather ?? 'dry',
+        laps, weather,
         sim: null, drivers: new Map(), inputs: new Map(), laneEdges: new Set(),
         timer: null, startedAt: 0,
       };
@@ -350,29 +433,36 @@ io.on('connection', (socket) => {
     }
   });
 
-  socket.on('set-ready', (ready: boolean) => {
+  safe('set-ready', (ready: unknown) => {
     if (!myRoom) return;
     const seat = myRoom.seats.find((s) => s.socketId === socket.id);
     if (seat) { seat.ready = !!ready; emitLobby(myRoom); }
   });
 
-  socket.on('add-bots', (count: number) => {
+  safe('add-bots', (count: unknown) => {
     if (!myRoom || myRoom.hostId !== socket.id) return;
-    fillBots(myRoom, Math.min(MAX_PLAYERS, Math.max(2, count | 0)));
+    const n = typeof count === 'number' && Number.isFinite(count) ? Math.trunc(count) : 2;
+    fillBots(myRoom, Math.min(MAX_PLAYERS, Math.max(2, n)));
     emitLobby(myRoom);
   });
 
-  socket.on('set-track', (payload: { trackId?: string; trackDef?: TrackDefinition } | string) => {
+  safe('set-track', (payload: unknown) => {
     if (!myRoom || myRoom.hostId !== socket.id || myRoom.sim) return;
-    const norm = typeof payload === 'string' ? { trackId: payload } : (payload ?? {});
+    const norm = typeof payload === 'string' ? { trackId: payload } : (isRecord(payload) ? payload : {});
     const t = resolveTrack(norm);
     if (t) { myRoom.track = t; emitLobby(myRoom); }
     else socket.emit('error-msg', 'That custom track failed validation on the server.');
   });
 
   // ── Published-track registry (Hub sharing) ──
-  socket.on('publish-track', (payload: { track?: TrackDefinition; ownerId?: string }) => {
-    const def = sanitizeTrack(payload?.track);
+  safe('publish-track', (raw: unknown) => {
+    const payload = isRecord(raw) ? raw : {};
+    // Rate-limit publishes: each one rewrites the registry file.
+    const now = Date.now();
+    while (publishTimes.length && now - publishTimes[0] > 60_000) publishTimes.shift();
+    if (publishTimes.length >= 10) { socket.emit('publish-result', { ok: false, error: 'Publishing too fast — try again shortly.' }); return; }
+    publishTimes.push(now);
+    const def = sanitizeTrack(payload.track);
     if (!def) { socket.emit('publish-result', { ok: false, error: 'Malformed track data.' }); return; }
     if (!def.id || def.id.startsWith('official-')) def.id = `pub-${Date.now().toString(36)}`;
     const v = fullValidation(def);
@@ -380,13 +470,14 @@ io.on('connection', (socket) => {
       socket.emit('publish-result', { ok: false, error: v.issues[0] ?? 'Track failed validation.' });
       return;
     }
-    registerTrack(def, payload.ownerId);
+    registerTrack(def, typeof payload.ownerId === 'string' ? payload.ownerId.slice(0, 128) : undefined);
     socket.emit('publish-result', { ok: true, id: def.id });
     broadcastTracks();
   });
 
-  socket.on('delete-track', (payload: { id?: string; ownerId?: string }) => {
-    const entry = payload?.id ? registry.get(payload.id) : undefined;
+  safe('delete-track', (raw: unknown) => {
+    const payload = isRecord(raw) ? raw : {};
+    const entry = typeof payload.id === 'string' ? registry.get(payload.id) : undefined;
     if (!entry) return;
     if (entry.ownerId !== payload.ownerId) {
       socket.emit('error-msg', 'You can only delete your own published tracks.');
@@ -397,31 +488,30 @@ io.on('connection', (socket) => {
     broadcastTracks();
   });
 
-  socket.on('start-race', () => {
+  safe('start-race', () => {
     if (!myRoom || myRoom.hostId !== socket.id || myRoom.sim) return;
     if (myRoom.seats.length < 2) { fillBots(myRoom, 4); }
     startRace(myRoom);
   });
 
   // Inputs only — the client never claims a position (spec §3.2 anti-cheat).
-  socket.on('input', (inp: { throttle?: number; brake?: number; laneChange?: boolean }) => {
-    if (!myRoom?.sim) return;
+  safe('input', (raw: unknown) => {
+    if (!isRecord(raw) || !myRoom?.sim) return;
     const seat = myRoom.seats.find((s) => s.socketId === socket.id);
     if (!seat?.carId) return;
-    const throttle = Math.min(1, Math.max(0, Number(inp.throttle ?? 0) || 0));
-    const brake = Math.min(1, Math.max(0, Number(inp.brake ?? 0) || 0));
-    myRoom.inputs.set(seat.carId, { throttle, brake, laneChange: false });
-    if (inp.laneChange) myRoom.laneEdges.add(seat.carId);
+    const num = (v: unknown) => { const n = Number(v); return Number.isFinite(n) ? Math.min(1, Math.max(0, n)) : 0; };
+    myRoom.inputs.set(seat.carId, { throttle: num(raw.throttle), brake: num(raw.brake), laneChange: false });
+    if (raw.laneChange === true) myRoom.laneEdges.add(seat.carId);
   });
 
-  socket.on('reset-request', () => {
+  safe('reset-request', () => {
     if (!myRoom?.sim) return;
     const seat = myRoom.seats.find((s) => s.socketId === socket.id);
     const car = seat?.carId ? myRoom.sim.cars.find((c) => c.id === seat.carId) : undefined;
     if (car) myRoom.sim.resetCar(car);
   });
 
-  socket.on('disconnect', () => {
+  safe('disconnect', () => {
     if (!myRoom) return;
     const seat = myRoom.seats.find((s) => s.socketId === socket.id);
     if (seat) { seat.socketId = null; seat.isAI = true; seat.ready = true; }

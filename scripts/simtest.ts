@@ -324,6 +324,28 @@ for (const t of officialTracks()) {
     `n=${nElevated} range=[${minElevated.toFixed(2)}, ${maxElevated.toFixed(2)}] level=${LEVEL_HEIGHT}`);
 }
 
+// Spline seam: sampleAt(L-eps) must sit next to sampleAt(0) (spacing is
+// total/count, not the nominal step that made Ram GP jump 0.32u).
+for (const t of [...officialTracks(), ...templateTracks()]) {
+  const spline = new TrackSpline(t);
+  const a = spline.sampleAt(spline.length - 1e-6), b = spline.sampleAt(0);
+  const seam = Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+  check(`spline seam continuous: ${t.name}`, seam < 0.05 && Math.abs(spline.spacing - spline.length / spline.samples.length) < 1e-9,
+    `seam=${seam.toFixed(3)}u spacing=${spline.spacing.toFixed(3)}`);
+}
+
+// Malformed track defs must fail validation, never throw (server crash regression).
+{
+  const bad = { ...officialTracks()[0], pieces: [null, null, null] } as unknown as ReturnType<typeof officialTracks>[number];
+  let threw = false, ok = true;
+  try { ok = fullValidation(bad).ok; } catch { threw = true; }
+  check('fullValidation survives null pieces', !threw && !ok);
+  const bad2 = { ...officialTracks()[0], pieces: 'nope' } as unknown as ReturnType<typeof officialTracks>[number];
+  threw = false; ok = true;
+  try { ok = fullValidation(bad2).ok; } catch { threw = true; }
+  check('fullValidation survives non-array pieces', !threw && !ok);
+}
+
 // Empty / single-piece tracks must not crash the walk (Clear canvas regression).
 {
   try {

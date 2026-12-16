@@ -639,13 +639,15 @@ export function validateTrack(def: TrackDefinition): ValidationResult {
   const base = {
     lapLength: 0, curveCount: 0, laneChangerCount: 0,
     closureError: 0, headingErrorDeg: 0, selfIntersects: false,
-    bridgedCrossings: 0, clashCrossings: 0, pieceCount: def.pieces.length, elasticFlexDeg: 0,
+    bridgedCrossings: 0, clashCrossings: 0, pieceCount: Array.isArray(def?.pieces) ? def.pieces.length : 0, elasticFlexDeg: 0,
   };
-  if (!def.pieces || def.pieces.length === 0) {
+  if (!Array.isArray(def?.pieces) || def.pieces.length === 0) {
     return { ok: false, issues: ['No pieces placed yet — add track pieces from the catalog.'], warnings, ...base };
   }
   for (const p of def.pieces) {
-    if (!isKnownKind(p.kind)) issues.push(`Unknown piece kind “${p.kind}”.`);
+    if (!p || typeof p !== 'object' || typeof p.kind !== 'string' || !isKnownKind(p.kind)) {
+      issues.push(`Unknown piece kind “${String((p as SeqPiece | null)?.kind)}”.`);
+    }
   }
   if (issues.length) return { ok: false, issues, warnings, ...base };
 
