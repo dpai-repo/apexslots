@@ -9,13 +9,15 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { Server } from 'socket.io';
 import { TrackSpline, fullValidation } from '../shared/spline.js';
-import { RaceSim, CarInput, statsForLoadout } from '../shared/sim.js';
+import { RaceSim, CarInput, IDLE_INPUT, statsForLoadout } from '../shared/sim.js';
 import { isKnownBody } from '../shared/bodies.js';
 import { AiDriver } from '../shared/ai.js';
 import { isKnownKind, officialTracks, TrackDefinition } from '../shared/trackModel.js';
 
 const PORT = Number(process.env.PORT ?? 3001);
 const MAX_PLAYERS = 6; // spec §3.1 — six lanes, six racers
+const INPUT_LEASE_MS = 150; // no fresh input within this window → neutral (pause/network loss must not latch throttle)
+const DNF_AFTER_MS = 30_000; // no progress (s/lap) for this long → DNF, so an idle car can't block the race forever
 
 interface Seat {
   socketId: string | null; // null = AI filler
@@ -38,6 +40,8 @@ interface Room {
   sim: RaceSim | null;
   drivers: Map<string, AiDriver>;
   inputs: Map<string, CarInput>;
+  inputAt: Map<string, number>; // carId → last input wall-time (lease)
+  progress: Map<string, { s: number; lap: number; at: number }>; // carId → last progress sample (DNF)
   laneEdges: Set<string>;
   timer: NodeJS.Timeout | null;
   startedAt: number;
@@ -254,6 +258,8 @@ function startRace(room: Room) {
   const sim = new RaceSim(spline, { laps: room.laps, weather: room.weather, pitRule: room.weather !== 'dry' });
   room.drivers.clear();
   room.inputs.clear();
+  room.inputAt.clear();
+  room.progress.clear();
   room.seats.forEach((seat, i) => {
     const stats = seatStats(seat);
     const car = sim.addCar(seat.name, seat.color, stats, seat.isAI || !seat.socketId, i);
@@ -298,7 +304,10 @@ function startRace(room: Room) {
         if (driver) {
           inputs.set(car.id, driver.drive(sim, car, STEP));
         } else {
-          const inp = room.inputs.get(car.id) ?? { throttle: 0, brake: 0, laneChange: false };
+          // Input lease: pause/tab-hide/network loss must not latch the
+          // last throttle — stale inputs decay to neutral after 150ms.
+          const fresh = room.inputAt.has(car.id) && now - room.inputAt.get(car.id)! <= INPUT_LEASE_MS;
+          const inp = fresh ? (room.inputs.get(car.id) ?? IDLE_INPUT) : IDLE_INPUT;
           const lc = room.laneEdges.has(car.id);
           if (lc) room.laneEdges.delete(car.id);
           inputs.set(car.id, { ...inp, laneChange: lc });
@@ -306,6 +315,19 @@ function startRace(room: Room) {
       }
       sim.step(STEP, inputs);
       acc -= STEP;
+    }
+    // DNF timeout: a car making no progress (idle human, stuck) is retired
+    // so the race can finish instead of leaking the room forever.
+    if (sim.started) {
+      for (const car of sim.cars) {
+        if (car.finished || car.dnf) continue;
+        const prev = room.progress.get(car.id);
+        if (!prev || prev.s !== car.s || prev.lap !== car.lap) {
+          room.progress.set(car.id, { s: car.s, lap: car.lap, at: now });
+        } else if (now - prev.at > DNF_AFTER_MS) {
+          sim.markDnf(car);
+        }
+      }
     }
     const events = sim.drainEvents();
     if (events.length) io.to(room.code).emit('race-events', events);
@@ -353,7 +375,7 @@ io.on('connection', (socket) => {
         ready: false, carId: null, isAI: false,
       }],
       track, laps, weather,
-      sim: null, drivers: new Map(), inputs: new Map(), laneEdges: new Set(),
+      sim: null, drivers: new Map(), inputs: new Map(), inputAt: new Map(), progress: new Map(), laneEdges: new Set(),
       timer: null, startedAt: 0,
     };
     rooms.set(room.code, room);
@@ -422,7 +444,7 @@ io.on('connection', (socket) => {
         seats: [{ socketId: socket.id, name, color: COLORS[0], levels, bodyId: validBodyId(payload.bodyId), ready: true, carId: null, isAI: false }],
         track: pool[Math.floor(Math.random() * pool.length)],
         laps, weather,
-        sim: null, drivers: new Map(), inputs: new Map(), laneEdges: new Set(),
+        sim: null, drivers: new Map(), inputs: new Map(), inputAt: new Map(), progress: new Map(), laneEdges: new Set(),
         timer: null, startedAt: 0,
       };
       rooms.set(room.code, room);
@@ -511,6 +533,7 @@ io.on('connection', (socket) => {
     if (!seat?.carId) return;
     const num = (v: unknown) => { const n = Number(v); return Number.isFinite(n) ? Math.min(1, Math.max(0, n)) : 0; };
     myRoom.inputs.set(seat.carId, { throttle: num(raw.throttle), brake: num(raw.brake), laneChange: false });
+    myRoom.inputAt.set(seat.carId, Date.now());
     if (raw.laneChange === true) myRoom.laneEdges.add(seat.carId);
   });
 

@@ -91,7 +91,8 @@ export type SimEvent =
   | { type: 'reset'; carId: string }
   | { type: 'lanechange-blocked'; carId: string }
   | { type: 'lap'; carId: string; lap: number; lapTime: number }
-  | { type: 'finish'; carId: string; position: number };
+  | { type: 'finish'; carId: string; position: number }
+  | { type: 'dnf'; carId: string };
 
 export interface CarState {
   id: string;
@@ -118,6 +119,7 @@ export interface CarState {
   lastLapTime: number | null;
   bestLapTime: number | null;
   finished: boolean;
+  dnf: boolean; // did-not-finish (server timeout): out of the race, frozen like finished
   finishTime: number | null;
   finishPosition: number | null;
   deslotCount: number;
@@ -169,7 +171,7 @@ export class RaceSim {
       lateral: (gridIndex % 2 === 0 ? -LANE_OFFSET : LANE_OFFSET),
       throttle: 0, deslothed: false, deslotTimer: 0, gripRatio: 0, slipAngle: 0, drift: 0, deslotEnergy: 0,
       lap: -1, lapStart: 0, lastLapTime: null, bestLapTime: null,
-      finished: false, finishTime: null, finishPosition: null,
+      finished: false, dnf: false, finishTime: null, finishPosition: null,
       deslotCount: 0, penaltyTime: 0, pitIllegalTime: 0, pitVisitedThisLap: false, wrongWay: false,
     };
     this.cars.push(car);
@@ -192,8 +194,20 @@ export class RaceSim {
       if (a.finished && b.finished) return (a.finishTime ?? 0) - (b.finishTime ?? 0);
       if (a.finished) return -1;
       if (b.finished) return 1;
+      if (a.dnf && b.dnf) return this.totalProgress(b) - this.totalProgress(a);
+      if (a.dnf) return 1;
+      if (b.dnf) return -1;
       return this.totalProgress(b) - this.totalProgress(a);
     });
+  }
+
+  /** Mark a car did-not-finish (server AFK/no-progress timeout). Its record
+   *  freezes exactly like a finisher's; the race can now complete. */
+  markDnf(car: CarState) {
+    if (car.finished || car.dnf) return;
+    car.dnf = true;
+    this.events.push({ type: 'dnf', carId: car.id });
+    if (this.cars.every((c) => c.finished || c.dnf)) this.finished = true;
   }
 
   positionOf(car: CarState): number {
@@ -240,6 +254,18 @@ export class RaceSim {
     for (const car of this.cars) {
       const input = inputs.get(car.id) ?? IDLE_INPUT;
       const st = car.stats;
+
+      // ── Finished / DNF: record state is frozen ──
+      // The car only coasts to a stop for display: no lap, best-lap, deslot
+      // or penalty bookkeeping may change after the finish is stamped.
+      if (car.finished || car.dnf) {
+        car.throttle = Math.max(0, car.throttle - 14 * dt);
+        car.speed = Math.max(0, car.speed - 12 * dt);
+        car.s += car.speed * dt;
+        car.slipAngle *= Math.exp(-4 * dt);
+        car.drift = Math.min(1, Math.abs(car.slipAngle) / MAX_SLIP);
+        continue;
+      }
 
       // ── Deslotted: tumbling off-track, waiting for reset ──
       if (car.deslothed) {
@@ -398,7 +424,7 @@ export class RaceSim {
       }
     }
 
-    if (this.cars.every((c) => c.finished)) this.finished = true;
+    if (this.cars.every((c) => c.finished || c.dnf)) this.finished = true;
   }
 
   drainEvents(): SimEvent[] {
@@ -413,8 +439,8 @@ export class RaceSim {
       id: c.id, name: c.name, color: c.color,
       s: ((c.s % this.spline.length) + this.spline.length) % this.spline.length,
       speed: c.speed, lateral: c.lateral, lane: c.lane, laneT: c.laneT,
-      deslothed: c.deslothed, lap: c.lap, finished: c.finished,
-      finishTime: c.finishTime, penaltyTime: c.penaltyTime,
+      deslothed: c.deslothed, lap: c.lap, finished: c.finished, dnf: c.dnf,
+      finishTime: c.finishTime, finishPosition: c.finishPosition, penaltyTime: c.penaltyTime,
       bestLapTime: c.bestLapTime, deslotCount: c.deslotCount,
       gripRatio: c.gripRatio, throttle: c.throttle,
       slipAngle: c.slipAngle, drift: c.drift, deslotEnergy: c.deslotEnergy,
@@ -427,7 +453,8 @@ export class RaceSim {
     car.s = snap.s; car.speed = snap.speed; car.lateral = snap.lateral;
     car.lane = snap.lane; car.laneT = snap.laneT;
     car.deslothed = snap.deslothed; car.lap = snap.lap;
-    car.finished = snap.finished; car.finishTime = snap.finishTime;
+    car.finished = snap.finished; car.dnf = snap.dnf ?? false; car.finishTime = snap.finishTime;
+    car.finishPosition = snap.finishPosition ?? null;
     car.penaltyTime = snap.penaltyTime; car.bestLapTime = snap.bestLapTime;
     car.deslotCount = snap.deslotCount; car.gripRatio = snap.gripRatio;
     car.slipAngle = snap.slipAngle ?? 0;

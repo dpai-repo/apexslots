@@ -249,7 +249,7 @@ export default function RaceScreen(props: Props) {
         <div className="overlay-modal">
           <div className="modal-card">
             <h2>Paused</h2>
-            {props.mode === 'online' && <p className="modal-note">Online races keep running on the server — your car is held by AI while paused.</p>}
+            {props.mode === 'online' && <p className="modal-note">Online races keep running on the server — your input is dropped while paused and the car rolls to a stop. Don't dawdle: a stalled car is retired after 30s.</p>}
             <div className="modal-actions">
               <button className="btn btn-primary" onClick={() => setPaused(false)}>Resume</button>
               {props.mode !== 'online' && <button className="btn" onClick={restart}>Restart race</button>}

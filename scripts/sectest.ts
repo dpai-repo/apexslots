@@ -106,9 +106,31 @@ check('server stats: levels clamped to 10, unknown body = starter',
   cheatMine?.stats?.topSpeed === 48 && cheatMine?.stats?.grip === 60 && cheatMine?.body === 'studio-gt',
   JSON.stringify(cheatMine));
 
+// Input lease: after inputs stop, the server car must decay to neutral
+// instead of latching the last throttle (pause/network-loss safety).
+const e = await connect();
+e.emit('create-room', { name: 'Lease', levels: [2, 2, 2, 2] });
+await once(e, 'room-created');
+const leaseStartP = once(e, 'race-start', 6000);
+e.emit('start-race');
+await leaseStartP;
+type SnapCar = { throttle: number; speed: number };
+let lastThrottle = 1, seenMoving = false;
+e.on('snapshot', (p: { cars: SnapCar[] }) => {
+  const mine2 = p.cars[0];
+  if (mine2) { lastThrottle = mine2.throttle; if (mine2.speed > 3) seenMoving = true; }
+});
+const driveTimer = setInterval(() => e.emit('input', { throttle: 1, brake: 0, laneChange: false }), 80);
+await wait(6500); // includes the 3.2s shared countdown before the sim starts
+clearInterval(driveTimer); // inputs stop entirely (as on pause/tab-hide)
+await wait(1800);
+check('car moved under live input', seenMoving);
+check('throttle lease-decays to neutral after inputs stop', lastThrottle < 0.1, `lastThrottle=${lastThrottle.toFixed(2)}`);
+
 a.disconnect();
 b.disconnect();
 c.disconnect();
 d.disconnect();
+e.disconnect();
 console.log(failures === 0 ? '\nSECURITY TEST PASSED' : `\n${failures} FAILED`);
 process.exit(failures ? 1 : 0);

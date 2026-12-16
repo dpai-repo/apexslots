@@ -223,6 +223,35 @@ for (const t of officialTracks()) {
   check('lift-off doubles deslot-energy recovery', lifted <= 0.85 && powered >= 1.3, `lifted=${lifted.toFixed(2)} powered=${powered.toFixed(2)}`);
 }
 
+// Finished cars are frozen: after the finish is stamped, lap/best-lap/
+// deslot/penalty state must never move again — and a DNF car lets the
+// race complete instead of blocking it forever.
+{
+  const spline = new TrackSpline(officialTracks()[0]);
+  const sim = new RaceSim(spline, { laps: 1, weather: 'dry', pitRule: false });
+  const fast = sim.addCar('Fast', '#f00', statsForLevels(10, 10, 10, 10), true, 0);
+  const slow = sim.addCar('Slow', '#00f', STOCK_STATS, false, 1);
+  const drv = new AiDriver(0.9);
+  sim.start();
+  const dt = 1 / 60;
+  let frozen: { lap: number; best: number | null; finish: number | null; deslots: number; pen: number } | null = null;
+  let immutable = true;
+  for (let i = 0; i < 60 * 90; i++) {
+    sim.step(dt, new Map([[fast.id, drv.drive(sim, fast, dt)], [slow.id, { throttle: 0, brake: 0, laneChange: false }]]));
+    if (fast.finished && !frozen) {
+      frozen = { lap: fast.lap, best: fast.bestLapTime, finish: fast.finishTime, deslots: fast.deslotCount, pen: fast.penaltyTime };
+    } else if (frozen) {
+      if (fast.lap !== frozen.lap || fast.bestLapTime !== frozen.best || fast.finishTime !== frozen.finish || fast.deslotCount !== frozen.deslots || fast.penaltyTime !== frozen.pen) immutable = false;
+    }
+    if (frozen && sim.time > (frozen.finish ?? 0) + 8) break;
+  }
+  check('finished car state immutable after finish', !!frozen && immutable && fast.speed === 0,
+    frozen ? `lap=${fast.lap} best=${fast.bestLapTime?.toFixed(2)} speed=${fast.speed.toFixed(1)}` : 'never finished');
+  check('idle car blocks race until DNF', !sim.finished && !slow.finished && !slow.dnf);
+  sim.markDnf(slow);
+  check('markDnf completes the race', slow.dnf && sim.finished && sim.standings()[0] === fast && sim.standings()[1] === slow);
+}
+
 // Reset penalties: manual reset (R) costs +3 s; waiting for the 3 s
 // auto-reset is free — so barreling in and tapping R is never the fast line.
 {

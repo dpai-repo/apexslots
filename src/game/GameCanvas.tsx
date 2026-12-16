@@ -229,6 +229,7 @@ export default function GameCanvas(props: Props) {
     let clickAcc = 0;
     let hudTimer = 0;
     let sendTimer = 0;
+    let wasPaused = false;
     let prevLateral = playerCar.lateral;
     let message: string | null = null;
     let messageUntil = 0;
@@ -285,6 +286,13 @@ export default function GameCanvas(props: Props) {
         if (p.socket) p.socket.emit('reset-request');
         sim.resetCar(playerCar);
       }
+
+      // On entering pause, tell the server once to go neutral (it also
+      // lease-expires stale input after 150ms — this covers the clean case).
+      if (paused && !wasPaused && p.socket && !p.spectator) {
+        p.socket.emit('input', { throttle: 0, brake: 0, laneChange: false });
+      }
+      wasPaused = paused;
 
       // Online: stream inputs to the authoritative server
       if (p.socket && !paused && !p.spectator) {
@@ -532,7 +540,7 @@ export default function GameCanvas(props: Props) {
           standings: standings.map((c) => ({
             name: c.name, color: c.color, isPlayer: c === playerCar && !p.spectator,
             finished: c.finished,
-            lapLabel: c.finished ? 'FIN' : `L${Math.min(p.laps, Math.max(1, c.lap + 1))}`,
+            lapLabel: c.finished ? 'FIN' : c.dnf ? 'DNF' : `L${Math.min(p.laps, Math.max(1, c.lap + 1))}`,
             progress: (((c.s % L) + L) % L) / L,
             gapSeconds: c === standings[0] || c.finished ? null : Math.max(0, (leaderProg - sim.totalProgress(c)) / Math.max(6, c.speed)),
           })),
