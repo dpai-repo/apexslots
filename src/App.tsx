@@ -7,7 +7,7 @@ import { BODIES } from './game/bodies.js';
 import { RacerSetup, RaceMode, Weather, RaceResults } from './game/types.js';
 import { audio } from './game/audio.js';
 import Garage from './screens/Garage.js';
-import Editor from './screens/Editor.js';
+import Editor, { decodeShare } from './screens/Editor.js';
 import TrackHub from './screens/TrackHub.js';
 import Lobby, { OnlineSession } from './screens/Lobby.js';
 import RaceScreen from './screens/RaceScreen.js';
@@ -40,7 +40,15 @@ const POSITION_REWARDS = [300, 180, 120, 80, 50, 30];
 
 export default function App() {
   const [save, setSave] = useState<SaveData>(() => loadSave());
-  const [screen, setScreen] = useState<Screen>({ name: 'menu' });
+  // Share links (#track=...) open straight in the editor (README promise);
+  // the Editor consumes and clears the hash on mount.
+  const [screen, setScreen] = useState<Screen>(() => {
+    try {
+      const m = window.location.hash.match(/#track=([A-Za-z0-9_-]+)/);
+      if (m) { const shared = decodeShare(m[1]); if (shared) return { name: 'editor', track: shared }; }
+    } catch { /* fall through to menu */ }
+    return { name: 'menu' };
+  });
 
   // menu selections
   const [menuTrackId, setMenuTrackId] = useState(officialTracks()[0].id);
@@ -195,6 +203,7 @@ export default function App() {
         <Editor
           initial={screen.track}
           playerName={save.name}
+          ownerId={save.ownerId}
           onExit={() => setScreen({ name: 'hub' })}
           onPlay={(track) => startLocalRace(track, 'custom', 3, 'dry', false, 4)}
           onPublish={publishTrack}

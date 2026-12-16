@@ -633,6 +633,47 @@ export interface ValidationResult {
 export const MIN_LAP_LENGTH = 240; // guide's smallest simple plans are ~5.9 m ≈ 270u at our scale
 export const CLOSURE_TOLERANCE = 2.0; // world units — pieces must meet cleanly (spline bridges the remainder invisibly)
 
+const DIFFICULTY_VALUES = new Set(['Beginner', 'Easy', 'Medium', 'Technical', 'Expert']);
+
+/**
+ * Strict runtime shape check for track definitions arriving from untrusted
+ * places (share links, imports, drafts, localStorage saves). Returns a
+ * normalised definition built only from validated fields, or null if the
+ * shape is malformed (null pieces, unknown kinds, wrong types, oversized
+ * strings...). Mirrors the server's sanitizeTrack; piece count allows
+ * in-progress editor tracks (0..200) — full_validation decides playability.
+ */
+export function validateTrackShape(raw: unknown): TrackDefinition | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const d = raw as Record<string, unknown>;
+  if (d.version !== 2 || !Array.isArray(d.pieces) || d.pieces.length > 200) return null;
+  const str = (v: unknown, max: number): string | null | undefined => {
+    if (v === undefined) return undefined;
+    return typeof v === 'string' && v.length <= max ? v : null;
+  };
+  const id = str(d.id, 128), name = str(d.name, 128), author = str(d.author, 128), blurb = str(d.blurb, 500);
+  if (id === null || name === null || author === null || blurb === null) return null;
+  if (d.difficulty !== undefined && (typeof d.difficulty !== 'string' || !DIFFICULTY_VALUES.has(d.difficulty))) return null;
+  if (d.createdAt !== undefined && (typeof d.createdAt !== 'number' || !Number.isFinite(d.createdAt))) return null;
+  if (d.startHeadingDeg !== undefined && (typeof d.startHeadingDeg !== 'number' || !Number.isFinite(d.startHeadingDeg))) return null;
+  const pieces: SeqPiece[] = [];
+  for (let i = 0; i < d.pieces.length; i++) {
+    const p = d.pieces[i] as Record<string, unknown> | null;
+    if (!p || typeof p !== 'object' || Array.isArray(p)) return null;
+    if (typeof p.kind !== 'string' || !isKnownKind(p.kind)) return null;
+    if (p.dir !== undefined && p.dir !== 'L' && p.dir !== 'R') return null;
+    if (p.id !== undefined && (typeof p.id !== 'string' || p.id.length > 64)) return null;
+    pieces.push({ id: typeof p.id === 'string' && p.id ? p.id : `p${i}`, kind: p.kind, dir: p.dir === 'L' ? 'L' : 'R' });
+  }
+  return {
+    id: id ?? '', name: name || 'Untitled Circuit', author: author || '', version: 2, pieces,
+    createdAt: typeof d.createdAt === 'number' ? d.createdAt : 0,
+    ...(typeof d.difficulty === 'string' ? { difficulty: d.difficulty as TrackDefinition['difficulty'] } : {}),
+    ...(blurb ? { blurb } : {}),
+    ...(typeof d.startHeadingDeg === 'number' ? { startHeadingDeg: d.startHeadingDeg } : {}),
+  };
+}
+
 export function validateTrack(def: TrackDefinition): ValidationResult {
   const issues: string[] = [];
   const warnings: string[] = [];

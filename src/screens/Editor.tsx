@@ -1,14 +1,17 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Component, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { io } from 'socket.io-client';
 import {
   TrackDefinition, SeqPiece, CATALOG, CatalogEntry, catalogByKey, isCurve,
-  starterTrack, templateTracks, planFinish, reverseTrack, findCrossings, MIN_LAP_LENGTH, CLOSURE_TOLERANCE,
-  walkSequence, ControlPoint, TurnDir,
+  starterTrack, templateTracks, reverseTrack, findCrossings, MIN_LAP_LENGTH, CLOSURE_TOLERANCE,
+  walkSequence, validateTrackShape, ControlPoint, TurnDir,
 } from '../../shared/trackModel.js';
 import { fullValidation } from '../../shared/spline.js';
+import { SOCKET_URL } from '../socketUrl.js';
 
 interface Props {
   initial: TrackDefinition | null;
   playerName: string;
+  ownerId: string;
   onExit: () => void;
   onPlay: (track: TrackDefinition) => void;
   onPublish: (track: TrackDefinition) => void;
@@ -130,12 +133,11 @@ function PieceGlyph({ entry, dir = 'R', ghost = false }: { entry: CatalogEntry; 
 function encodeShare(def: TrackDefinition): string {
   return btoa(unescape(encodeURIComponent(JSON.stringify(def)))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
-function decodeShare(code: string): TrackDefinition | null {
+export function decodeShare(code: string): TrackDefinition | null {
   try {
     const b64 = code.replace(/-/g, '+').replace(/_/g, '/');
-    const parsed = JSON.parse(decodeURIComponent(escape(atob(b64)))) as TrackDefinition;
-    if (!parsed || parsed.version !== 2 || !Array.isArray(parsed.pieces)) return null;
-    return parsed;
+    const parsed: unknown = JSON.parse(decodeURIComponent(escape(atob(b64))));
+    return validateTrackShape(parsed);
   } catch { return null; }
 }
 
@@ -157,7 +159,7 @@ function offsetPath(pts: ControlPoint[], off: number): string {
 
 const DRAFT_KEY = 'apexslots-editor-draft';
 
-export default function Editor(props: Props) {
+function EditorInner(props: Props) {
   const restoredDraftRef = useRef(false);
   const [def, setDef] = useState<TrackDefinition>(() => {
     const m = window.location.hash.match(/#track=([A-Za-z0-9_-]+)/);
@@ -165,12 +167,15 @@ export default function Editor(props: Props) {
       const decoded = decodeShare(m[1]);
       if (decoded) return decoded;
     }
-    if (props.initial) return structuredClone(props.initial);
+    if (props.initial) {
+      const valid = validateTrackShape(props.initial);
+      if (valid) return valid;
+    }
     try {
       const raw = localStorage.getItem(DRAFT_KEY);
       if (raw) {
-        const draft = JSON.parse(raw) as TrackDefinition;
-        if (draft.version === 2 && Array.isArray(draft.pieces) && draft.pieces.length > 0) {
+        const draft = validateTrackShape(JSON.parse(raw) as unknown);
+        if (draft) {
           restoredDraftRef.current = true;
           return draft;
         }
@@ -178,6 +183,14 @@ export default function Editor(props: Props) {
     } catch { /* corrupted draft ignored */ }
     return starterTrack();
   });
+  // Consume the share hash once, so it can't override later editor visits.
+  useEffect(() => {
+    if (window.location.hash.includes('#track=')) {
+      window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    }
+  }, []);
+  const defRef = useRef(def);
+  defRef.current = def;
   const [selectedIdx, setSelectedIdx] = useState(def.pieces.length - 1);
   const [hoverKind, setHoverKind] = useState<string | null>(null);
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
@@ -193,7 +206,9 @@ export default function Editor(props: Props) {
   const svgRef = useRef<SVGSVGElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
-  const walk = useMemo(() => walkSequence(def), [def]);
+  const walk = useMemo(() => {
+    try { return walkSequence(def); } catch { return walkSequence({ ...def, pieces: [] }); }
+  }, [def]);
   const crossings = useMemo(() => findCrossings(walk.points), [walk]);
   const validation = useMemo(() => {
     try { return fullValidation(def); }
@@ -204,12 +219,14 @@ export default function Editor(props: Props) {
   const insertAt = selectedIdx >= 0 ? Math.min(selectedIdx + 1, def.pieces.length) : 0;
   const ghost = useMemo(() => {
     if (!hoverKind) return null;
-    const pieces = [...def.pieces];
-    pieces.splice(insertAt, 0, newPiece(hoverKind));
-    const gw = walkSequence({ ...def, pieces });
-    const span = gw.spans[insertAt];
-    if (!span) return null;
-    return { pts: gw.points.slice(span.startIndex, span.endIndex + 1), index: insertAt };
+    try {
+      const pieces = [...def.pieces];
+      pieces.splice(insertAt, 0, newPiece(hoverKind));
+      const gw = walkSequence({ ...def, pieces });
+      const span = gw.spans[insertAt];
+      if (!span) return null;
+      return { pts: gw.points.slice(span.startIndex, span.endIndex + 1), index: insertAt };
+    } catch { return null; }
   }, [def, hoverKind, insertAt]);
 
   const bounds = useMemo(() => {
@@ -299,22 +316,41 @@ export default function Editor(props: Props) {
     setToast('Fresh canvas — add pieces from the catalog to begin.');
   };
 
-  const finishCircuit = () => {
+  const finishCircuit = async () => {
     if (finishing || def.pieces.length < 2) return;
     setFinishing(true);
     setToast('Searching for a clean way back to the start line…');
-    const snapshot = def;
-    setTimeout(() => {
-      const plan = planFinish(snapshot);
-      setFinishing(false);
+    const snapshot = defRef.current;
+    const baseIds = snapshot.pieces.map((p) => p.id).join('|');
+    try {
+      // Search in a worker: the planner can take seconds on hard layouts
+      // and must not freeze the editor tab.
+      const plan = await new Promise<SeqPiece[] | null>((resolve, reject) => {
+        const worker = new Worker(new URL('../game/finishWorker.ts', import.meta.url), { type: 'module' });
+        const timer = setTimeout(() => { worker.terminate(); reject(new Error('search timed out')); }, 30_000);
+        worker.onmessage = (ev) => { clearTimeout(timer); worker.terminate(); resolve((ev.data as { plan: SeqPiece[] | null }).plan); };
+        worker.onerror = (err) => { clearTimeout(timer); worker.terminate(); reject(err instanceof ErrorEvent ? err.error : new Error('worker error')); };
+        worker.postMessage({ def: snapshot });
+      });
+      // The UI stayed live during the search: if the pieces changed under
+      // us, discard the stale plan instead of overwriting the edit.
+      const live = defRef.current;
+      if (live.pieces.map((p) => p.id).join('|') !== baseIds) {
+        setToast('Track changed while searching — Finish Circuit discarded. Try again.');
+        return;
+      }
       if (!plan) {
         setToast(`No clean closure found (gap ${validation.closureError.toFixed(1)}u). Add a few pieces by hand and try again.`);
         return;
       }
       if (plan.length === 0) { setToast('Already closed ✓'); return; }
-      mutate([...snapshot.pieces, ...plan], snapshot.pieces.length);
+      mutate([...live.pieces, ...plan], live.pieces.length);
       setToast(`Finish circuit added ${plan.length} piece${plan.length === 1 ? '' : 's'} — loop closed ✓`);
-    }, 30);
+    } catch {
+      setToast('Finish Circuit search failed — add pieces by hand instead.');
+    } finally {
+      setFinishing(false);
+    }
   };
 
   const insertPiece = (kind: string) => {
@@ -388,8 +424,18 @@ export default function Editor(props: Props) {
     if (!validation.ok) { setToast('Fix the validation issues before publishing.'); return; }
     const d = ensureCustomId();
     setDef(d);
-    props.onPublish(d);
-    setToast(`“${d.name}” published to your garage & the Track Hub.`);
+    props.onPublish(d); // always saved to the local garage/Track Hub
+    // Also publish to the community hub via the game server (the button's
+    // actual promise). Ownership is the handshake identity token.
+    setToast('Publishing to the Track Hub…');
+    const socket = io(SOCKET_URL, { transports: ['websocket', 'polling'], timeout: 6000, auth: { ownerId: props.ownerId } });
+    let settled = false;
+    const done = (msg: string) => { if (settled) return; settled = true; setToast(msg); socket.disconnect(); };
+    socket.on('connect', () => socket.emit('publish-track', { track: d }));
+    socket.once('publish-result', (r: { ok: boolean; id?: string; error?: string }) =>
+      done(r.ok ? `“${d.name}” published to your garage & the community Track Hub.` : `Saved locally. Server publish failed: ${r.error ?? 'unknown error'}`));
+    socket.once('connect_error', () => done('Saved locally — game server unreachable, so not published to the community hub. (Run `npm run server`.)'));
+    setTimeout(() => done('Saved locally — server publish timed out.'), 8000);
   };
 
   const exportJson = () => {
@@ -405,20 +451,22 @@ export default function Editor(props: Props) {
 
   const doImport = (text: string) => {
     try {
-      const parsed = JSON.parse(text) as TrackDefinition;
-      if (parsed.version !== 2 || !Array.isArray(parsed.pieces)) {
-        throw new Error('old');
+      const parsed: unknown = JSON.parse(text);
+      const valid = validateTrackShape(parsed);
+      if (!valid) {
+        const v = (parsed as { version?: unknown } | null)?.version;
+        throw new Error(v !== 2 ? 'old' : 'bad');
       }
-      parsed.id = `custom-${Date.now().toString(36)}`;
+      valid.id = `custom-${Date.now().toString(36)}`;
       pushHistory();
-      setDef({ ...parsed, name: parsed.name || 'Imported Circuit' });
-      setSelectedIdx(parsed.pieces.length - 1);
+      setDef({ ...valid, name: valid.name || 'Imported Circuit' });
+      setSelectedIdx(Math.max(0, valid.pieces.length - 1));
       setToast('Track imported.');
       setShowImport(false);
     } catch (e) {
       setToast(e instanceof Error && e.message === 'old'
         ? 'That file is a legacy grid-format track (no longer supported). Build with catalog pieces instead.'
-        : 'Import failed — that is not a valid Apex Slots track JSON.');
+        : 'Import failed — that track JSON is malformed (bad pieces or fields).');
     }
   };
 
@@ -705,10 +753,10 @@ export default function Editor(props: Props) {
         <aside className="panel editor-side">
           <h3>Track details</h3>
           <label className="field-label">Circuit name
-            <input value={def.name ?? ''} onChange={(e) => updateMeta({ name: e.target.value })} placeholder="My awesome circuit" />
+            <input value={def.name ?? ''} onFocus={() => pushHistory()} onChange={(e) => updateMeta({ name: e.target.value })} placeholder="My awesome circuit" />
           </label>
           <label className="field-label">Author
-            <input value={def.author ?? ''} onChange={(e) => updateMeta({ author: e.target.value })} placeholder={props.playerName} />
+            <input value={def.author ?? ''} onFocus={() => pushHistory()} onChange={(e) => updateMeta({ author: e.target.value })} placeholder={props.playerName} />
           </label>
           <label className="field-label">Difficulty
             <select value={def.difficulty ?? ''} onChange={(e) => updateMetaUndoable({ difficulty: (e.target.value || undefined) as TrackDefinition['difficulty'] })}>
@@ -733,7 +781,7 @@ export default function Editor(props: Props) {
             </select>
           </label>
           <label className="field-label">Blurb
-            <input value={def.blurb ?? ''} onChange={(e) => updateMeta({ blurb: e.target.value })} placeholder="One line that sells this circuit…" />
+            <input value={def.blurb ?? ''} onFocus={() => pushHistory()} onChange={(e) => updateMeta({ blurb: e.target.value })} placeholder="One line that sells this circuit…" />
           </label>
 
           <h3 style={{ marginTop: 18 }}>Validation {validation.ok ? '✅' : '⚠️'}</h3>
@@ -796,5 +844,39 @@ export default function Editor(props: Props) {
 
       {toast && <div className="toast">{toast}</div>}
     </div>
+  );
+}
+
+// ── Error boundary: a malformed track must fail here with a recovery path,
+// never as a white screen / crashed React tree. ────────────────────────────
+class EditorBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() { return { failed: true }; }
+  componentDidCatch(e: unknown) { console.error('[editor] render failed', e); }
+  render() {
+    if (!this.state.failed) return this.props.children;
+    return (
+      <div className="app-bg">
+        <div className="screen">
+          <div className="panel">
+            <h2>⚠ The editor hit a bad track</h2>
+            <p>That track data couldn't be loaded safely. Your saved draft is the likely culprit — clear it and reload to start from the starter circuit.</p>
+            <button className="btn btn-primary" onClick={() => {
+              try { localStorage.removeItem(DRAFT_KEY); } catch { /* ignore */ }
+              window.history.replaceState(null, '', window.location.pathname + window.location.search);
+              window.location.reload();
+            }}>Clear draft &amp; reload</button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+}
+
+export default function Editor(props: Props) {
+  return (
+    <EditorBoundary>
+      <EditorInner {...props} />
+    </EditorBoundary>
   );
 }

@@ -1,6 +1,6 @@
 // Headless checks: official tracks validate, AI can complete laps,
 // full-throttle driving deslots, lane zones gate lane changes.
-import { officialTracks, starterTrack, templateTracks, makeTrack, piece, planFinish, validateTrack, walkSequence, LEVEL_HEIGHT } from '../shared/trackModel.js';
+import { officialTracks, starterTrack, templateTracks, makeTrack, piece, planFinish, validateTrack, validateTrackShape, walkSequence, LEVEL_HEIGHT } from '../shared/trackModel.js';
 import { TrackSpline, fullValidation } from '../shared/spline.js';
 import { RaceSim, STOCK_STATS, statsForLevels, statsForLoadout } from '../shared/sim.js';
 import { AiDriver } from '../shared/ai.js';
@@ -406,6 +406,27 @@ for (const t of [...officialTracks(), ...templateTracks()]) {
   check('validation: Banks GP min corner from per-lane curvature @ grip 18',
     v.ok && Math.abs(v.tightestRadius - 1 / maxLane) < 0.3 && Math.abs(v.minCornerSpeed - expected) < 0.35,
     `radius=${v.tightestRadius.toFixed(1)} minCorner=${v.minCornerSpeed.toFixed(2)} expected~${expected.toFixed(2)}`);
+}
+
+// Strict shape validator for untrusted track data (editor import/share/draft):
+// valid tracks normalise, malformed ones (null pieces, unknown kinds, wrong
+// types, oversized strings) are rejected outright instead of crashing walks.
+{
+  const good = validateTrackShape(starterTrack());
+  check('validateTrackShape accepts a real track', !!good && good.pieces.length === starterTrack().pieces.length);
+  const cases: Array<[string, unknown]> = [
+    ['null pieces', { ...starterTrack(), pieces: [null, null] }],
+    ['unknown kind', { ...starterTrack(), pieces: [{ id: 'a', kind: 'nope', dir: 'R' }] }],
+    ['piece not object', { ...starterTrack(), pieces: ['straight'] }],
+    ['bad dir', { ...starterTrack(), pieces: [{ id: 'a', kind: 'straight', dir: 'X' }] }],
+    ['oversized name', { ...starterTrack(), name: 'x'.repeat(5000) }],
+    ['non-array pieces', { ...starterTrack(), pieces: 'nope' }],
+    ['array top-level', [1, 2, 3]],
+    ['null top-level', null],
+  ];
+  for (const [label, bad] of cases) check(`validateTrackShape rejects ${label}`, validateTrackShape(bad) === null);
+  const stripped = validateTrackShape({ ...starterTrack(), evil: 'field', pieces: starterTrack().pieces.map((p) => ({ ...p, extra: 1 })) });
+  check('validateTrackShape strips unknown fields', !!stripped && !('evil' in stripped) && !('extra' in stripped.pieces[0]));
 }
 
 // Malformed track defs must fail validation, never throw (server crash regression).
