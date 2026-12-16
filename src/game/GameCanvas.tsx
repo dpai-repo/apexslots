@@ -25,6 +25,7 @@ interface Props {
   externalInput: React.MutableRefObject<ExternalInput>;
   pausedRef: React.MutableRefObject<boolean>;
   cameraSignal: number;
+  finishSignal?: number; // bump to end a time-trial session on demand
   muted: boolean;
   onHud: (h: HudState) => void;
   onFinish: (r: RaceResults) => void;
@@ -61,7 +62,7 @@ export default function GameCanvas(props: Props) {
     const cars = p.racers.map((r, i) => sim.addCar(r.name, r.color, r.stats, r.isAI, i));
     const playerCar = cars[p.playerIndex];
     const aiDrivers = new Map<string, AiDriver>();
-    cars.forEach((c, i) => { if (p.racers[i].isAI || p.spectator) aiDrivers.set(c.id, new AiDriver(0.6 + ((i * 53) % 20) * 0.02)); });
+    cars.forEach((c, i) => { if (p.racers[i].isAI || p.spectator) aiDrivers.set(c.id, new AiDriver(0.6 + ((i * 53) % 20) * 0.02, 12345 + i * 9973)); });
 
     const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
@@ -238,6 +239,7 @@ export default function GameCanvas(props: Props) {
     let lastBeepInt = 4;
     let started = false;
     let finishedSent = false;
+    let lastFinishSignal = p.finishSignal ?? 0;
 
     // ── Ghost recording ──
     let recording: Array<{ t: number; s: number; lateral: number }> = [];
@@ -429,6 +431,11 @@ export default function GameCanvas(props: Props) {
         }
       }
 
+      const fs = propsRef.current.finishSignal ?? 0;
+      if (fs !== lastFinishSignal) {
+        lastFinishSignal = fs;
+        if (started && p.mode === 'timetrial') finish();
+      }
       if (started) {
         // Online finishes are server-authoritative ONLY: the local sim
         // reaching its own finish must never trigger results.

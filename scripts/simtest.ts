@@ -1,6 +1,6 @@
 // Headless checks: official tracks validate, AI can complete laps,
 // full-throttle driving deslots, lane zones gate lane changes.
-import { officialTracks, starterTrack, templateTracks, makeTrack, piece, planFinish, validateTrack, validateTrackShape, walkSequence, LEVEL_HEIGHT } from '../shared/trackModel.js';
+import { officialTracks, starterTrack, templateTracks, makeTrack, piece, planFinish, validateTrack, validateTrackShape, walkSequence, CATALOG, LEVEL_HEIGHT } from '../shared/trackModel.js';
 import { TrackSpline, fullValidation } from '../shared/spline.js';
 import { RaceSim, STOCK_STATS, statsForLevels, statsForLoadout } from '../shared/sim.js';
 import { loadSave } from '../src/store/save.js';
@@ -97,6 +97,8 @@ for (const t of officialTracks()) {
   }
   const finished = sim.cars.every((c) => c.finished);
   check(`AI finishes 2 laps: ${t.name}`, finished, `time=${sim.time.toFixed(1)}s deslots=${sim.cars.map((c) => c.deslotCount).join(',')}`);
+  check(`AI never requests a blocked lane change: ${t.name}`, sim.events.filter((e) => e.type === 'lanechange-blocked').length === 0,
+    `blocked=${sim.events.filter((e) => e.type === 'lanechange-blocked').length}`);
   check(`AI no stuck cars: ${t.name}`, !sim.cars.some((c) => c.speed < 0.1 && !c.finished && !c.deslothed), '');
 }
 
@@ -224,6 +226,22 @@ for (const t of officialTracks()) {
   check('lift-off doubles deslot-energy recovery', lifted <= 0.85 && powered >= 1.3, `lifted=${lifted.toFixed(2)} powered=${powered.toFixed(2)}`);
 }
 
+// totalProgress continuity at the first crossing: the leader's progress
+// must pass smoothly through 0, not jump by a whole lap (gap HUD bug).
+{
+  const spline = new TrackSpline(officialTracks()[0]);
+  const sim = new RaceSim(spline, { laps: 3, weather: 'dry', pitRule: false });
+  const car = sim.addCar('Prog', '#888', STOCK_STATS, false, 0);
+  const L = spline.length;
+  car.s = L - 1; car.lap = -1;
+  const before = sim.totalProgress(car);
+  car.s = L + 1; car.lap = 0;
+  const after = sim.totalProgress(car);
+  check('totalProgress continuous across first line crossing', Math.abs((after - before) - 2) < 0.01 && before < 0 && after > 0,
+    `before=${before.toFixed(2)} after=${after.toFixed(2)}`);
+  check('catalog palette includes a pit piece', CATALOG.some((c) => c.zone === 'pit'));
+}
+
 // Finished cars are frozen: after the finish is stamped, lap/best-lap/
 // deslot/penalty state must never move again — and a DNF car lets the
 // race complete instead of blocking it forever.
@@ -267,6 +285,12 @@ for (const t of officialTracks()) {
   car.deslotTimer = 2.99;
   sim.step(1 / 60, new Map([[car.id, { throttle: 0, brake: 0, laneChange: false }]]));
   check('auto-reset after timer is free', !car.deslothed && car.penaltyTime === 3, `penalty=${car.penaltyTime}`);
+
+  // Reset just after the line must never GAIN ground forward across it.
+  const L = spline.length;
+  car.s = L + 1; car.lap = 0; car.deslothed = true;
+  sim.resetCar(car);
+  check('reset after the line never teleports forward', car.s === L + 1, `s=${car.s.toFixed(1)} L=${L.toFixed(1)}`);
 }
 
 // Lane change outside a zone is blocked, inside works (event scan by zone membership).
@@ -484,5 +508,5 @@ for (const t of [...officialTracks(), ...templateTracks()]) {
   check('loadSave: unparseable storage falls back to defaults', s3.credits === 250 && s3.customTracks.length === 0);
 }
 
-// Malformed track defs must fail validation, never throw (server crash regression).
+console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`);
 process.exit(failures ? 1 : 0);

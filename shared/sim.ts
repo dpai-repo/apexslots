@@ -181,12 +181,13 @@ export class RaceSim {
   start() { this.started = true; this.time = 0; for (const c of this.cars) c.lapStart = 0; }
 
   totalProgress(car: CarState): number {
-    // Unwrapped progress for standings: laps completed * L + s, but before the
-    // first crossing lap=-1 with s near L (grid behind line) → normalise.
+    // Unwrapped progress for standings/gaps: laps completed * L + sMod.
+    // Before the first crossing lap=-1 with sMod near L (grid behind the
+    // line) this gives small negative values (-ε) that continue seamlessly
+    // to +ε just after crossing — no lap-sized jump for the first crosser.
     const L = this.spline.length;
-    let sMod = ((car.s % L) + L) % L;
-    if (car.lap < 0) sMod -= L; // still on the out-lap behind the line
-    return car.lap * L + sMod + L; // +L keeps early values positive; monotonic either way
+    const sMod = ((car.s % L) + L) % L;
+    return car.lap * L + sMod;
   }
 
   standings(): CarState[] {
@@ -237,7 +238,9 @@ export class RaceSim {
     const L = this.spline.length;
     let ns = car.s - 4;
     const boundary = Math.floor(car.s / L) * L;
-    if (car.lap >= 0 && ns < boundary) ns = boundary + 2;
+    // Never gain ground from a reset: if 4u behind would cross the line,
+    // respawn exactly where the car left the road instead of ahead of it.
+    if (car.lap >= 0 && ns < boundary) ns = car.s;
     car.s = ns;
     car.laneT = 1;
     car.fromLane = car.lane;

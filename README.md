@@ -95,10 +95,11 @@ crossing — including the final lap.
 
 - **Quick Race** — 2–5 laps vs AI (2–6 racers) on official or your tracks.
 - **Grand Prix** — longer race, weather grip multipliers (Wet ×0.78,
-  Storm ×0.62) and the **pit rule**: cross the blue pit zone below the speed
-  limit every lap or take +5 s.
-- **Time Trial** — solo against the clock; your best lap is stored as a
-  translucent **ghost** you chase on the next run.
+  Storm ×0.62) and, on tracks with a pit lane, the **pit rule**: cross the
+  blue pit zone below the speed limit every lap or take +5 s.
+- **Time Trial** — solo against the clock (end the session any time from the
+  pause menu); your best lap is stored as a translucent **ghost** you chase
+  on the next run.
 - **Custom Track** — anything from the Track Hub or the editor.
 - **Multiplayer** — private rooms (6-digit codes), quick-match that drops
   you into an open lobby or auto-starts a race, and **spectator joins**
@@ -181,7 +182,7 @@ Concept) with paint swatches, on a 3D display rack. Progress persists in
 ## Architecture
 
 ```
-shared/            deterministic core, runs identically on client & server
+shared/            fixed-step core, runs identically on client & server (seeded AI RNG)
   trackModel.ts    piece catalog, sequence walk, closure checks, officials
   spline.ts        closed Catmull-Rom centreline, curvature κ(s), zones
   sim.ts           fixed-step RaceSim: throttle, grip/deslot, laps, penalties
@@ -191,14 +192,21 @@ src/game/          Three.js tabletop scene, cars, procedural audio, prediction
 src/screens/       Menu, Garage, Editor, Track Hub, Lobby, Race HUD/results
 scripts/simtest.ts headless validation + AI-lap + deslot checks
 scripts/socktest.ts two-client authoritative race to the finish
+scripts/sectest.ts adversarial socket tests (malformed payloads, ownership)
 ```
 
 **Physics:** cars live on the spline as *(distance, lane offset, speed)* —
 no rigid-body engine, per spec. The shared `RaceSim` is pure math:
 the server steps it authoritatively at 60 Hz and broadcasts 18 Hz
 snapshots; clients send **inputs only** (throttle/brake/lane-change edge),
-predict locally, and reconcile against snapshots (anti-cheat by
-construction, spec §3.2). A dropped player is taken over by AI.
+predict locally, and reconcile against snapshots. The server validates every
+payload (types, weather/laps unions, clamped upgrade levels, catalogued
+bodies) and owns each car's stats and the official results, so a modified
+client can't claim pace or a finish it didn't earn (spec §3.2). Inputs are
+leased: pausing or dropping stops refreshing them and the car decays to
+neutral. A dropped player is taken over by AI; an idle car is DNF-retired
+after 30s without progress. Cars don't collide with each other (same-lane
+overtaking ghosts through) — a deliberate simplification.
 
 Deliberate simplifications vs. the spec's aspirational stack (documented,
 not hidden): Three.js instead of Babylon (spec allows either); the shared
@@ -212,6 +220,7 @@ CSS vignette instead of a DOF post-pass for the tilt-shift feel.
 
 ```bash
 npm run test:sim        # headless physics/validation checks
+npm run test:server     # adversarial socket tests (needs a running server)
 npm run typecheck
 npm run build
 tsx scripts/socktest.ts # needs `npm run server` running; full 2-client race

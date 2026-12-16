@@ -77,6 +77,7 @@ export const CATALOG: CatalogEntry[] = [
   // Specials — the changeover track. (Chicanes are built from standard
   // curve/straight assemblies, as in the guide's plans — no dedicated pieces.)
   { key: 'changeover', label: 'Changeover Track', descriptor: 'Lane-change crossover straight · 35 cm', ref: 'C182', group: 'Specials', kind: 'straight', length: STRAIGHT_LEN, zone: 'lane' },
+  { key: 'pit-straight', label: 'Pit Lane Straight', descriptor: 'Half-length pit piece — slow zone for the GP pit rule', group: 'Specials', kind: 'straight', length: STRAIGHT_LEN / 2, zone: 'pit' },
 ];
 
 /** Pre-guide pieces kept so older saved/uploaded tracks still load and race identically. */
@@ -712,7 +713,7 @@ export function validateTrack(def: TrackDefinition): ValidationResult {
     warnings.push(`Elastic closure: the plastic flexes — banked/gentle curves are bent up to ${walk.elasticFlexDeg.toFixed(1)}° from nominal to close a ${walk.nominalClosureError.toFixed(1)}-unit nominal gap, just like the guide's banked plans.`);
   }
   if (selfIntersects) {
-    issues.push('The track crosses itself at the same level — cars would collide. Carry one strand over the other: ramp up before the crossing (Elevated Crossover deck pieces help), then ramp down after.');
+    issues.push('The track crosses itself at the same level. Carry one strand over the other instead: ramp up before the crossing (Elevated Crossover deck pieces help), then ramp down after.');
   }
   if (bridged.some((c) => c.clearance < 1)) {
     warnings.push('A bridge crossover has tight clearance (< 1 level). Raise the upper strand another ramp for safety.');

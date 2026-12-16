@@ -307,7 +307,7 @@ function startRace(room: Room) {
     const stats = seatStats(seat);
     const car = sim.addCar(seat.name, seat.color, stats, seat.isAI || !seat.socketId, i);
     seat.carId = car.id;
-    if (!seat.socketId || seat.isAI) room.drivers.set(car.id, new AiDriver(0.72 + Math.random() * 0.26));
+    if (!seat.socketId || seat.isAI) room.drivers.set(car.id, new AiDriver(0.72 + Math.random() * 0.26, (i + 1) * 2654435761));
   });
   room.sim = sim;
   room.state = 'racing';
@@ -341,7 +341,7 @@ function startRace(room: Room) {
       // AI takeover for disconnected seats
       for (const seat of room.seats) {
         if (seat.carId && !seat.socketId && !room.drivers.has(seat.carId)) {
-          room.drivers.set(seat.carId, new AiDriver(0.85));
+          room.drivers.set(seat.carId, new AiDriver(0.85, 777000 + room.seats.indexOf(seat) * 131));
         }
       }
       const inputs = new Map<string, CarInput>();

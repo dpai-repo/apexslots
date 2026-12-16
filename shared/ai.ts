@@ -4,7 +4,6 @@
 // margin), and change lanes inside lane-changer zones to overtake.
 
 import { RaceSim, CarState, CarInput, WEATHER_GRIP, bankGripFactor } from './sim.js';
-import { LANE_OFFSET } from './spline.js';
 
 export class AiDriver {
   private laneCooldown = 0;
@@ -13,13 +12,26 @@ export class AiDriver {
   private brakeDecel: number; // assumed comfortable decel in the lookahead model
   private clock = 0;
   private overdriveUntil = -1;
+  private rngState: number;
 
-  constructor(skill = 0.9) {
+  constructor(skill = 0.9, seed = 0x9e3779b9) {
     // Wider, beatable spread: cautious drivers use ~79% of their grip and
     // brake early; the best use ~88% and brake later. Humans can use 100%.
     this.aggression = 0.68 + skill * 0.2;
     this.gripMargin = 0.8 + skill * 0.08;
     this.brakeDecel = 10 + skill * 4;
+    // Seeded RNG (mulberry32): AI behaviour is reproducible for a given
+    // seed instead of depending on Math.random — callers pass a per-car
+    // seed so drivers don't overdrive in lockstep.
+    this.rngState = seed >>> 0 || 1;
+  }
+
+  private nextRandom(): number {
+    this.rngState = (this.rngState + 0x6d2b79f5) >>> 0;
+    let t = this.rngState;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   }
 
   drive(sim: RaceSim, car: CarState, dt: number): CarInput {
@@ -28,7 +40,7 @@ export class AiDriver {
     const spline = sim.spline;
     // Occasional human moments: a brief overdrive (carrying too much speed)
     // that can tip the car over its limit on a tight bend.
-    if (this.clock > this.overdriveUntil && Math.random() < dt * 0.035) {
+    if (this.clock > this.overdriveUntil && this.nextRandom() < dt * 0.035) {
       this.overdriveUntil = this.clock + 1.1;
     }
     const overdrive = this.clock < this.overdriveUntil ? 1.14 : 1;
@@ -75,31 +87,30 @@ export class AiDriver {
     // Pit rule compliance for Grand Prix AI.
     if (sim.config.pitRule && spline.inPitZone(car.s) && car.speed > 8) { throttle = 0; brake = 0.8; }
 
-    // Overtaking: slower car ahead in my lane within reach + a lane zone near.
+    // Overtaking: slower car ahead in my lane within reach, currently
+    // INSIDE a lane zone (the sim only accepts changes there — requesting
+    // early just earns a blocked event and burns the cooldown past the
+    // whole zone), and the target lane is actually clear.
     let laneChange = false;
-    if (this.laneCooldown <= 0 && car.laneT >= 1 && !car.deslothed) {
+    if (this.laneCooldown <= 0 && car.laneT >= 1 && !car.deslothed && spline.inLaneZone(car.s)) {
       const L = spline.length;
-      let blocked = false;
+      const targetLane = car.lane === 0 ? 1 : 0;
+      let blockedHere = false;
+      let targetBlocked = false;
       for (const other of sim.cars) {
         if (other === car) continue;
         let gap = (((other.s - car.s) % L) + L) % L;
         if (gap > L / 2) gap -= L; // signed gap, ahead positive
-        const otherLane = other.lane;
-        if (gap > 2 && gap < 16 && otherLane === car.lane && other.speed < car.speed + 3 && !other.deslothed) {
-          blocked = true; break;
+        if (gap > 2 && gap < 16 && other.speed < car.speed + 3 && !other.deslothed) {
+          if (other.lane === car.lane) blockedHere = true;
+          if (other.lane === targetLane && gap > -4) targetBlocked = true;
         }
       }
-      const inZoneNow = spline.inLaneZone(car.s);
-      const zoneSoon = spline.inLaneZone(car.s + 10);
-      if (blocked && (inZoneNow || zoneSoon)) {
+      if (blockedHere && !targetBlocked) {
         laneChange = true;
         this.laneCooldown = 1.6;
       }
     }
-
-    // Occasionally the "other lane" is blocked too — stay put. (Deslots still
-    // happen if the margin is misjudged on a tight hairpin at 100% skill.)
-    void LANE_OFFSET;
     return { throttle, brake, laneChange };
   }
 }

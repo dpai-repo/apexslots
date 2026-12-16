@@ -136,12 +136,20 @@ export default function App() {
 
   const handleRaceEnd = (results: RaceResults): number => {
     if (results.spectator) return 0;
+    const trackId = screen.name === 'race' ? screen.setup.track.id : '';
+    const prevBest = trackId ? raceBaselineBestLaps.current[trackId]?.lapTime : undefined;
+    const isRecord = !!(results.playerBestLap && prevBest && results.playerBestLap < prevBest);
+    if (results.mode === 'timetrial') {
+      // Solo session ended early via "Finish session": only a genuine new
+      // record pays (+100); no position/race-count farming.
+      const rec = isRecord ? 100 : 0;
+      if (rec > 0) applySave((prev) => ({ ...prev, credits: prev.credits + rec }));
+      return rec;
+    }
     const base = POSITION_REWARDS[Math.min(5, results.playerPosition - 1)] ?? 30;
     let reward = base;
     if (results.playerBestLap) reward += 40;
-    const trackId = screen.name === 'race' ? screen.setup.track.id : '';
-    const prevBest = trackId ? raceBaselineBestLaps.current[trackId]?.lapTime : undefined;
-    if (results.playerBestLap && prevBest && results.playerBestLap < prevBest) reward += 100;
+    if (isRecord) reward += 100;
     reward = Math.max(10, reward);
     const won = results.playerPosition === 1 && results.rows.length > 1;
     applySave((prev) => ({ ...prev, credits: prev.credits + reward, races: prev.races + 1, wins: prev.wins + (won ? 1 : 0) }));
@@ -304,7 +312,7 @@ export default function App() {
 
           <section className="panel mode-card mode-gp">
             <h2>🏆 Grand Prix</h2>
-            <p>Longer race, dynamic weather grip and the pit rule: cross the blue pit zone slowly every lap or take +5s.</p>
+            <p>Longer race, dynamic weather grip and — on tracks with a pit lane — the pit rule: cross the blue pit zone slowly every lap or take +5s.</p>
             <label className="field-label">Weather
               <select value={gpWeather} onChange={(e) => setGpWeather(e.target.value as Weather)}>
                 <option value="dry">Dry</option><option value="wet">Wet</option><option value="storm">Storm</option>

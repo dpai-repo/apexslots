@@ -446,7 +446,7 @@ function EditorInner(props: Props) {
     a.href = url;
     a.download = `${d.name.toLowerCase().replace(/\s+/g, '-')}.apex-track.json`;
     a.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 1000); // immediate revoke can cancel the download in some browsers
   };
 
   const doImport = (text: string) => {

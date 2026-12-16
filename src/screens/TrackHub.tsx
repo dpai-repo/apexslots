@@ -60,7 +60,7 @@ function MiniTrack({ track }: { track: TrackDefinition }) {
     <svg viewBox="0 0 160 100" className="hub-mini">
       <path d={path} fill="none" stroke="#e8e4d8" strokeWidth="5" strokeLinejoin="round" opacity="0.9" />
       <path d={path} fill="none" stroke="#33353a" strokeWidth="3" strokeLinejoin="round" />
-      <span className="hub-len">{len ? `${Math.round(len)}u` : ''}</span>
+      <text x="80" y="96" textAnchor="middle" fontSize="9" className="hub-len">{len ? `${Math.round(len)}u` : ''}</text>
     </svg>
   );
 }
@@ -130,7 +130,7 @@ export default function TrackHub(props: Props) {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url; a.download = `${track.name.toLowerCase().replace(/\s+/g, '-')}.apex-track.json`; a.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 1000); // immediate revoke can cancel the download in some browsers
   };
 
   return (

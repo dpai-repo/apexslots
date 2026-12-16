@@ -43,6 +43,7 @@ export default function RaceScreen(props: Props) {
   const [paused, setPaused] = useState(false);
   const [raceKey, setRaceKey] = useState(0);
   const [cameraSignal, setCameraSignal] = useState(0);
+  const [finishSignal, setFinishSignal] = useState(0);
 
   const inputRef = useRef<ExternalInput>({ throttle: 0, brake: 0, laneChange: false, reset: false });
   const pausedRef = useRef(false);
@@ -139,6 +140,7 @@ export default function RaceScreen(props: Props) {
         externalInput={inputRef}
         pausedRef={pausedRef}
         cameraSignal={cameraSignal}
+        finishSignal={finishSignal}
         muted={props.muted}
         onHud={setHud}
         onFinish={handleFinish}
@@ -170,7 +172,7 @@ export default function RaceScreen(props: Props) {
           <span className="hud-dim">LAP {fmtTime(hud?.lapTime ?? 0)}</span>
           <span className="hud-dim">BEST {fmtTime(hud?.bestLap ?? null)}</span>
         </div>
-        <div className="hud-weather">{WEATHER_LABEL[props.weather]}{props.pitRule ? ' · Pit rule: slow in the blue zone every lap' : ''}</div>
+        <div className="hud-weather">{WEATHER_LABEL[props.weather]}{props.pitRule && spline && spline.pitZones.length > 0 ? ' · Pit rule: slow in the blue zone every lap' : ''}</div>
         {hud && hud.penaltyTime > 0 && <div className="hud-penalty">Penalty +{hud.penaltyTime.toFixed(0)}s</div>}
       </div>
 
@@ -263,6 +265,7 @@ export default function RaceScreen(props: Props) {
             {props.mode === 'online' && <p className="modal-note">Online races keep running on the server — your input is dropped while paused and the car rolls to a stop. Don't dawdle: a stalled car is retired after 30s.</p>}
             <div className="modal-actions">
               <button className="btn btn-primary" onClick={() => setPaused(false)}>Resume</button>
+              {props.mode === 'timetrial' && <button className="btn" onClick={() => { setPaused(false); setFinishSignal((s) => s + 1); }}>Finish session</button>}
               {props.mode !== 'online' && <button className="btn" onClick={restart}>Restart race</button>}
               <button className="btn btn-danger" onClick={props.onExit}>Quit to menu</button>
             </div>
