@@ -30,6 +30,8 @@ interface LobbyData {
 
 interface Props {
   save: SaveData;
+  existingSocket?: Socket | null; // returning from an online race (rematch): reuse the live connection
+  initialCode?: string;
   onExit: () => void;
   onStartOnline: (session: OnlineSession) => void;
   onStartOffline: (track: TrackDefinition, laps: number, weather: Weather) => void;
@@ -53,8 +55,13 @@ export default function Lobby(props: Props) {
   const mySocketId = useRef<string>('');
 
   useEffect(() => {
-    const socket = io(SOCKET_URL, { transports: ['websocket', 'polling'], timeout: 6000 });
+    const socket = props.existingSocket ?? io(SOCKET_URL, { transports: ['websocket', 'polling'], timeout: 6000 });
     socketRef.current = socket;
+    if (props.existingSocket) {
+      setStatus(socket.connected ? 'online' : 'connecting');
+      mySocketId.current = socket.id ?? '';
+      if (props.initialCode) setCode(props.initialCode);
+    }
     socket.on('connect', () => { setStatus('online'); mySocketId.current = socket.id ?? ''; setMsg(null); });
     socket.on('connect_error', () => setStatus('offline'));
     socket.on('disconnect', () => { if (!startedRef.current) setStatus('offline'); });
@@ -77,6 +84,7 @@ export default function Lobby(props: Props) {
     });
     socket.on('error-msg', (m: string) => setMsg(m));
     socket.on('race-start', (payload: {
+      code?: string;
       track: TrackDefinition; laps: number; weather: Weather;
       carIds: string[]; mySlot: number;
       grid: Array<{ name: string; color: string; isAI: boolean; body?: string; stats?: CarStats }>;
@@ -98,12 +106,14 @@ export default function Lobby(props: Props) {
         body: g.body ?? (i === payload.mySlot ? props.save.selectedBody : 'studio-gt'),
       }));
       props.onStartOnline({
-        socket, code: code || '', track: payload.track, laps: payload.laps, weather: payload.weather,
+        socket, code: payload.code || code || '', track: payload.track, laps: payload.laps, weather: payload.weather,
         racers, playerIndex: Math.max(0, payload.mySlot), serverCarIds: payload.carIds, spectator,
       });
     });
+    // Returning on a live socket (rematch/back-to-lobby): re-fetch room state.
+    if (props.existingSocket) socket.emit('request-lobby');
     return () => {
-      if (!startedRef.current) socket.disconnect();
+      if (!startedRef.current && !props.existingSocket) socket.disconnect();
       socketRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -126,8 +136,13 @@ export default function Lobby(props: Props) {
   const join = () => {
     socketRef.current?.emit('join-room', { code: joinCode.toUpperCase().trim(), name: props.save.name, levels: levels(), bodyId: props.save.selectedBody });
   };
-  const isHost = lobby?.seats.find((s) => s.you) ? lobby.hostId === mySocketId.current || lobby.seats.findIndex((s) => s.you) === 0 : false;
+  const isHost = !!lobby && lobby.hostId === mySocketId.current && lobby.seats.some((s) => s.you);
   const mySeat = lobby?.seats.find((s) => s.you);
+
+  const handleExit = () => {
+    if (props.existingSocket) socketRef.current?.disconnect();
+    props.onExit();
+  };
 
   const offlineRace = () => {
     const payload = resolveTrackPayload(trackKey);
@@ -138,7 +153,7 @@ export default function Lobby(props: Props) {
   return (
     <div className="screen">
       <header className="screen-head">
-        <button className="btn" onClick={props.onExit}>← Menu</button>
+        <button className="btn" onClick={handleExit}>← Menu</button>
         <div className="head-title">
           <h1>Multiplayer Lobby</h1>
           <p>Up to 6 racers · private rooms with 6-digit codes · server-authoritative racing</p>

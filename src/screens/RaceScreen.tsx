@@ -20,7 +20,8 @@ interface Props {
   spectator?: boolean;
   muted: boolean;
   onToggleMute: () => void;
-  onExit: () => void;
+  onExit: () => void; // quit: disconnects the socket
+  onBackToLobby?: () => void; // online: return to lobby keeping the same socket (rematch flow)
   onRaceEnd: (results: RaceResults) => number; // returns credits earned
   onGhostLap: (g: GhostLap) => void;
   onEditTrack: () => void;
@@ -93,6 +94,16 @@ export default function RaceScreen(props: Props) {
     setResults(r);
     const earned = props.onRaceEnd(r);
     setCreditsEarned(earned);
+  };
+
+  const isHost = !!results?.hostId && props.socket?.id === results.hostId;
+  const rematch = () => {
+    if (!props.socket) return;
+    const s = props.socket;
+    const handler = () => props.onBackToLobby?.();
+    s.once('lobby', handler);
+    setTimeout(() => s.off('lobby', handler), 5000);
+    s.emit('rematch');
   };
 
   const restart = () => {
@@ -274,7 +285,7 @@ export default function RaceScreen(props: Props) {
                   <tr key={r.position} className={r.isPlayer ? 'me' : ''}>
                     <td>{r.position}</td>
                     <td><span className="standing-dot" style={{ background: r.color }} /> {r.name}{r.isPlayer ? ' (you)' : ''}</td>
-                    <td>{fmtTime(r.finishTime)}</td>
+                    <td>{r.dnf ? 'DNF' : fmtTime(r.finishTime)}</td>
                     <td>{fmtTime(r.bestLap)}</td>
                     <td>{r.deslots}</td>
                     <td>{r.penalty > 0 ? `+${r.penalty}s` : '—'}</td>
@@ -284,8 +295,9 @@ export default function RaceScreen(props: Props) {
             </table>
             <div className="modal-actions">
               {props.mode !== 'online' && <button className="btn btn-primary" onClick={restart}>Race again</button>}
+              {props.mode === 'online' && isHost && <button className="btn btn-primary" onClick={rematch}>Rematch</button>}
               {props.mode === 'custom' && <button className="btn" onClick={props.onEditTrack}>Back to editor</button>}
-              <button className="btn" onClick={props.onExit}>{props.mode === 'online' ? 'Back to lobby' : 'Main menu'}</button>
+              <button className="btn" onClick={props.mode === 'online' && props.onBackToLobby ? props.onBackToLobby : props.onExit}>{props.mode === 'online' ? 'Back to lobby' : 'Main menu'}</button>
             </div>
           </div>
         </div>

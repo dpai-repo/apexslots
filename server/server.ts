@@ -30,9 +30,14 @@ interface Seat {
   isAI: boolean;
 }
 
+type RoomState = 'lobby' | 'racing' | 'finished' | 'closed';
+
 interface Room {
   code: string;
   hostId: string;
+  state: RoomState;
+  public: boolean; // quick-match may only drop players into public rooms
+  results: ReturnType<RaceSim['snapshot']> | null; // retained after finish for spectators/rematch
   seats: Seat[];
   track: TrackDefinition;
   laps: number;
@@ -267,10 +272,13 @@ function startRace(room: Room) {
     if (!seat.socketId || seat.isAI) room.drivers.set(car.id, new AiDriver(0.72 + Math.random() * 0.26));
   });
   room.sim = sim;
+  room.state = 'racing';
+  room.results = null;
   // Shared 3.2 s countdown on every client: the clock starts together.
   setTimeout(() => { if (room.sim === sim && !sim.started) sim.start(); }, 3200);
   room.seats.forEach((seat, slot) => {
     const payload = {
+      code: room.code,
       track: room.track,
       laps: room.laps,
       weather: room.weather,
@@ -336,14 +344,47 @@ function startRace(room: Room) {
       io.to(room.code).emit('snapshot', { tick: sim.time, cars: sim.snapshot(), standings: sim.standings().map((c) => c.id) });
     }
     if (sim.finished) {
-      io.to(room.code).emit('race-finished', sim.snapshot());
-      stopRoom(room);
+      room.state = 'finished';
+      room.results = sim.snapshot();
+      io.to(room.code).emit('race-finished', {
+        cars: room.results,
+        standings: sim.standings().map((c) => c.id),
+        hostId: room.hostId,
+        code: room.code,
+      });
+      // Nobody left to show results/rematch to: close the room outright.
+      if (room.seats.every((s) => !s.socketId)) closeRoom(room);
+      else stopRoom(room);
     }
   }, 16);
 }
 
 function stopRoom(room: Room) {
   if (room.timer) { clearInterval(room.timer); room.timer = null; }
+}
+
+/** Authoritative results payload from retained post-finish snapshots. */
+function retainedResultsPayload(room: Room) {
+  if (!room.results) return null;
+  const standings = [...room.results]
+    .sort((a, b) => ((a.finishPosition ?? Number.MAX_SAFE_INTEGER) - (b.finishPosition ?? Number.MAX_SAFE_INTEGER))
+      || (b.lap - a.lap) || (b.s - a.s))
+    .map((c) => c.id);
+  return { cars: room.results, standings, hostId: room.hostId, code: room.code };
+}
+
+/** Fully retire a room: stop the sim, drop all state, leave the registry. */
+function closeRoom(room: Room) {
+  stopRoom(room);
+  room.state = 'closed';
+  room.sim = null;
+  room.results = null;
+  room.drivers.clear();
+  room.inputs.clear();
+  room.inputAt.clear();
+  room.progress.clear();
+  room.laneEdges.clear();
+  rooms.delete(room.code);
 }
 
 io.on('connection', (socket) => {
@@ -375,6 +416,7 @@ io.on('connection', (socket) => {
         ready: false, carId: null, isAI: false,
       }],
       track, laps, weather,
+      state: 'lobby', public: false, results: null,
       sim: null, drivers: new Map(), inputs: new Map(), inputAt: new Map(), progress: new Map(), laneEdges: new Set(),
       timer: null, startedAt: 0,
     };
@@ -392,13 +434,14 @@ io.on('connection', (socket) => {
     const code = (typeof payload.code === 'string' ? payload.code : '').toUpperCase().trim();
     const room = rooms.get(code);
     if (!room) { socket.emit('error-msg', `No room with code ${code}.`); return; }
-    // Spectator join: races in progress accept unlimited viewers (spec §3.1).
-    // They receive the same snapshot stream; they just don't drive a car.
-    if (room.sim) {
+    // Finished room: replay the retained authoritative results immediately
+    // instead of trapping the spectator on a dead race screen.
+    if (room.state === 'finished') {
       socket.join(room.code);
       myRoom = room;
       socket.emit('room-joined', { code: room.code, playerId: socket.id, spectating: true });
       socket.emit('race-start', {
+        code: room.code,
         track: room.track,
         laps: room.laps,
         weather: room.weather,
@@ -407,6 +450,27 @@ io.on('connection', (socket) => {
         mySlot: -1,
         myCarId: null,
       });
+      const replay = retainedResultsPayload(room);
+      if (replay) socket.emit('race-finished', replay);
+      return;
+    }
+    // Spectator join: races in progress accept unlimited viewers (spec §3.1).
+    // They receive the same snapshot stream; they just don't drive a car.
+    if (room.sim) {
+      socket.join(room.code);
+      myRoom = room;
+      socket.emit('room-joined', { code: room.code, playerId: socket.id, spectating: true });
+      socket.emit('race-start', {
+        code: room.code,
+        track: room.track,
+        laps: room.laps,
+        weather: room.weather,
+        carIds: room.seats.map((s) => s.carId),
+        grid: room.seats.map((s) => ({ name: s.name, color: s.color, isAI: s.isAI || !s.socketId, body: s.bodyId, stats: seatStats(s) })),
+        mySlot: -1,
+        myCarId: null,
+      });
+      socket.emit('snapshot', { tick: room.sim.time, cars: room.sim.snapshot(), standings: room.sim.standings().map((c) => c.id) });
       return;
     }
     if (room.seats.filter((s) => s.socketId).length >= MAX_PLAYERS) { socket.emit('error-msg', 'That room is full (6 racers max).'); return; }
@@ -432,7 +496,7 @@ io.on('connection', (socket) => {
     const levels = payload.levels === undefined ? [0, 0, 0, 0] as [number, number, number, number] : validLevels(payload.levels);
     if (!weather || laps === null || !levels) { socket.emit('error-msg', 'Invalid match options (weather/laps/upgrades).'); return; }
     const name = cleanName(payload.name, 'Player');
-    const open = [...rooms.values()].find((r) => !r.sim && r.seats.length < MAX_PLAYERS);
+    const open = [...rooms.values()].find((r) => r.state === 'lobby' && r.public && !r.sim && r.seats.length < MAX_PLAYERS);
     let room: Room;
     let created = false;
     if (open && addHumanSeat(open, socket.id, name, levels, validBodyId(payload.bodyId))) {
@@ -444,6 +508,7 @@ io.on('connection', (socket) => {
         seats: [{ socketId: socket.id, name, color: COLORS[0], levels, bodyId: validBodyId(payload.bodyId), ready: true, carId: null, isAI: false }],
         track: pool[Math.floor(Math.random() * pool.length)],
         laps, weather,
+        state: 'lobby', public: true, results: null,
         sim: null, drivers: new Map(), inputs: new Map(), inputAt: new Map(), progress: new Map(), laneEdges: new Set(),
         timer: null, startedAt: 0,
       };
@@ -544,14 +609,56 @@ io.on('connection', (socket) => {
     if (car) myRoom.sim.resetCar(car);
   });
 
+  // Rematch: host resets a finished room back to lobby state (same seats);
+  // everyone gets a fresh lobby broadcast and the host can start again.
+  safe('rematch', () => {
+    if (!myRoom || myRoom.hostId !== socket.id || myRoom.state !== 'finished') return;
+    myRoom.sim = null;
+    myRoom.results = null;
+    myRoom.state = 'lobby';
+    myRoom.drivers.clear();
+    myRoom.inputs.clear();
+    myRoom.inputAt.clear();
+    myRoom.progress.clear();
+    myRoom.laneEdges.clear();
+    for (const seat of myRoom.seats) {
+      seat.carId = null;
+      seat.ready = seat.isAI || !seat.socketId;
+    }
+    emitLobby(myRoom);
+  });
+
+  // A spectator who joined a finished room asks for the retained results
+  // once its listener is mounted (the join-time replay can race mounting).
+  safe('request-results', () => {
+    if (!myRoom || myRoom.state !== 'finished') return;
+    const replay = retainedResultsPayload(myRoom);
+    if (replay) socket.emit('race-finished', replay);
+  });
+
+  // A returning client (same socket, back-to-lobby after rematch) asks for
+  // the current lobby state instead of joining as a new seat.
+  safe('request-lobby', () => {
+    if (!myRoom) return;
+    if (myRoom.seats.some((s) => s.socketId === socket.id)) emitLobby(myRoom);
+  });
+
   safe('disconnect', () => {
     if (!myRoom) return;
     const seat = myRoom.seats.find((s) => s.socketId === socket.id);
     if (seat) { seat.socketId = null; seat.isAI = true; seat.ready = true; }
-    if (myRoom.hostId === socket.id && !myRoom.sim && myRoom.seats.every((s) => !s.socketId)) {
-      stopRoom(myRoom);
-      rooms.delete(myRoom.code);
+    // Empty lobby (whoever left last): retire the room, host or not.
+    if (myRoom.state === 'lobby' && myRoom.seats.every((s) => !s.socketId)) {
+      closeRoom(myRoom);
       return;
+    }
+    // Host migration: next connected human inherits host rights.
+    if (myRoom.hostId === socket.id) {
+      const next = myRoom.seats.find((s) => s.socketId);
+      if (next?.socketId) myRoom.hostId = next.socketId;
+      else if (myRoom.state === 'finished') { closeRoom(myRoom); return; }
+      // Racing with nobody connected: AI takeover runs the race out and
+      // the finish path closes the room.
     }
     emitLobby(myRoom);
   });

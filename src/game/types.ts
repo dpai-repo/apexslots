@@ -59,6 +59,8 @@ export interface RaceResultRow {
   deslots: number;
   penalty: number;
   position: number;
+  finished?: boolean;
+  dnf?: boolean;
 }
 
 export interface RaceResults {
@@ -67,6 +69,7 @@ export interface RaceResults {
   playerPosition: number;
   playerBestLap: number | null;
   mode: RaceMode;
+  hostId?: string; // online: authoritative host socket id (rematch rights)
 }
 
 export interface ExternalInput {

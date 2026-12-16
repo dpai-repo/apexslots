@@ -106,6 +106,19 @@ check('server stats: levels clamped to 10, unknown body = starter',
   cheatMine?.stats?.topSpeed === 48 && cheatMine?.stats?.grip === 60 && cheatMine?.body === 'studio-gt',
   JSON.stringify(cheatMine));
 
+// Private rooms must not be dropped into by quick-match.
+const p1 = await connect();
+p1.emit('create-room', { name: 'Priv', levels: [0, 0, 0, 0] });
+const privCreated = await once(p1, 'room-created') as { code: string } | null;
+const p2 = await connect();
+const qJoinP = Promise.race([once(p2, 'room-created', 3000), once(p2, 'room-joined', 3000)]) as Promise<{ code: string } | null>;
+p2.emit('quick-match', { name: 'Q', levels: [0, 0, 0, 0] });
+const qJoined = await qJoinP;
+check('quick-match does not enter private room', !!privCreated && !!qJoined && qJoined.code !== privCreated.code,
+  `priv=${privCreated?.code} quick=${qJoined?.code}`);
+p1.disconnect();
+p2.disconnect();
+
 // Input lease: after inputs stop, the server car must decay to neutral
 // instead of latching the last throttle (pause/network-loss safety).
 const e = await connect();
@@ -127,10 +140,49 @@ await wait(1800);
 check('car moved under live input', seenMoving);
 check('throttle lease-decays to neutral after inputs stop', lastThrottle < 0.1, `lastThrottle=${lastThrottle.toFixed(2)}`);
 
+// Finished-room lifecycle: idle racers DNF at 30s, race-finished is the
+// authoritative payload, a late spectator gets the retained results, and
+// only the host can rematch (resetting the room to lobby).
+const f = await connect();
+f.emit('create-room', { name: 'Fin', levels: [2, 2, 2, 2], laps: 1 });
+const finCreated = await once(f, 'room-created') as { code: string } | null;
+const g = await connect();
+check('second racer created finished-test room', !!finCreated?.code);
+g.emit('join-room', { code: finCreated!.code, name: 'Guest', levels: [2, 2, 2, 2] });
+await once(g, 'room-joined');
+const finStartP = once(f, 'race-start', 6000);
+f.emit('start-race');
+await finStartP;
+console.log('  (waiting ~35s for idle racers to DNF and the race to finish…)');
+const finPayload = await once(f, 'race-finished', 90_000) as { cars: Array<{ dnf: boolean; finished: boolean }>; standings: string[]; hostId: string } | null;
+check('race-finished payload authoritative (cars+standings+hostId)',
+  !!finPayload && finPayload.cars.length === 2 && finPayload.standings.length === 2 && finPayload.hostId === f.id,
+  finPayload ? `hostIdMatch=${finPayload.hostId === f.id}` : 'timeout');
+
+const h = await connect();
+const hStartP = once(h, 'race-start', 4000);
+h.emit('join-room', { code: finCreated!.code, name: 'Late', levels: [0, 0, 0, 0] });
+await hStartP;
+h.emit('request-results');
+const hReplay = await once(h, 'race-finished', 4000) as { cars: unknown[] } | null;
+check('late spectator receives retained results', !!hReplay && hReplay.cars.length === 2);
+
+g.emit('rematch');
+const gLobby = await once(g, 'lobby', 1500);
+check('non-host rematch rejected', gLobby === null);
+
+const fLobbyP = once(f, 'lobby', 4000);
+f.emit('rematch');
+const fLobby = await fLobbyP as { code: string; seats: unknown[] } | null;
+check('host rematch resets room to lobby', !!fLobby && fLobby.code === finCreated!.code && fLobby.seats.length === 2);
+
 a.disconnect();
 b.disconnect();
 c.disconnect();
 d.disconnect();
 e.disconnect();
+f.disconnect();
+g.disconnect();
+h.disconnect();
 console.log(failures === 0 ? '\nSECURITY TEST PASSED' : `\n${failures} FAILED`);
 process.exit(failures ? 1 : 0);

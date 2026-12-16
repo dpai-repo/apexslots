@@ -441,7 +441,7 @@ export class RaceSim {
       speed: c.speed, lateral: c.lateral, lane: c.lane, laneT: c.laneT,
       deslothed: c.deslothed, lap: c.lap, finished: c.finished, dnf: c.dnf,
       finishTime: c.finishTime, finishPosition: c.finishPosition, penaltyTime: c.penaltyTime,
-      bestLapTime: c.bestLapTime, deslotCount: c.deslotCount,
+      bestLapTime: c.bestLapTime, lastLapTime: c.lastLapTime, deslotCount: c.deslotCount,
       gripRatio: c.gripRatio, throttle: c.throttle,
       slipAngle: c.slipAngle, drift: c.drift, deslotEnergy: c.deslotEnergy,
     }));
@@ -456,6 +456,7 @@ export class RaceSim {
     car.finished = snap.finished; car.dnf = snap.dnf ?? false; car.finishTime = snap.finishTime;
     car.finishPosition = snap.finishPosition ?? null;
     car.penaltyTime = snap.penaltyTime; car.bestLapTime = snap.bestLapTime;
+    car.lastLapTime = snap.lastLapTime ?? null;
     car.deslotCount = snap.deslotCount; car.gripRatio = snap.gripRatio;
     car.slipAngle = snap.slipAngle ?? 0;
     car.drift = snap.drift ?? Math.min(1, Math.abs(car.slipAngle) / MAX_SLIP);

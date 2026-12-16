@@ -157,8 +157,11 @@ export default function GameCanvas(props: Props) {
     let serverFinished = false;
     let serverDeslothed = false;
     let serverDeslotSince = 0;
-    const onSnapshot = (payload: { cars: Array<Record<string, unknown>> }) => {
+    let serverStandings: string[] | null = null;
+    let serverResults: { cars: Array<Record<string, unknown>>; hostId?: string } | null = null;
+    const onSnapshot = (payload: { cars: Array<Record<string, unknown>>; standings?: string[] }) => {
       if (!p.socket || !p.serverCarIds) return;
+      if (Array.isArray(payload.standings)) serverStandings = payload.standings.map(String);
       const L = spline.length;
       for (const snap of payload.cars) {
         const idx = p.serverCarIds.indexOf(String(snap.id));
@@ -191,15 +194,33 @@ export default function GameCanvas(props: Props) {
           car.deslotEnergy = Number(snap.deslotEnergy ?? car.deslotEnergy);
           car.penaltyTime = Number(snap.penaltyTime);
           car.bestLapTime = (snap.bestLapTime as number | null) ?? car.bestLapTime;
+          car.lastLapTime = (snap.lastLapTime as number | null) ?? car.lastLapTime;
+          car.finished = Boolean(snap.finished);
+          car.dnf = Boolean(snap.dnf);
+          car.finishTime = (snap.finishTime as number | null) ?? null;
+          car.finishPosition = (snap.finishPosition as number | null) ?? null;
+          car.deslotCount = Number(snap.deslotCount ?? car.deslotCount);
         } else {
           sim.applySnapshotCar(car.id, snap as unknown as ReturnType<RaceSim['snapshot']>[number]);
         }
       }
     };
-    const onRaceFinished = () => { serverFinished = true; };
+    const onRaceFinished = (payload: unknown) => {
+      serverFinished = true;
+      if (Array.isArray(payload)) {
+        serverResults = { cars: payload as Array<Record<string, unknown>> };
+      } else if (payload && typeof payload === 'object') {
+        const pl = payload as { cars?: Array<Record<string, unknown>>; standings?: string[]; hostId?: string };
+        if (Array.isArray(pl.cars)) serverResults = { cars: pl.cars, hostId: pl.hostId };
+        if (Array.isArray(pl.standings)) serverStandings = pl.standings.map(String);
+      }
+    };
     if (p.socket) {
       p.socket.on('snapshot', onSnapshot);
       p.socket.on('race-finished', onRaceFinished);
+      // If we joined (spectating) a room that already finished, the replay
+      // may have raced this mount — ask the server to re-send results.
+      p.socket.emit('request-results');
     }
 
     // ── Countdown ──
@@ -242,11 +263,40 @@ export default function GameCanvas(props: Props) {
     const finish = () => {
       if (finishedSent) return;
       finishedSent = true;
+      const online = p.mode === 'online' || !!p.socket;
+      if (online && serverResults) {
+        // Authoritative rows from the server's finish snapshot, in the
+        // server's standings order — never the local prediction.
+        const myId = p.serverCarIds?.[p.playerIndex];
+        const byId = new Map(serverResults.cars.map((c) => [String(c.id), c]));
+        const order = (serverStandings ?? []).filter((id) => byId.has(id));
+        for (const c of serverResults.cars) if (!order.includes(String(c.id))) order.push(String(c.id));
+        const rows = order.map((id, i) => {
+          const c = byId.get(id)!;
+          return {
+            name: String(c.name ?? ''), color: String(c.color ?? ''),
+            isPlayer: !p.spectator && id === myId,
+            finishTime: (c.finishTime as number | null) ?? null, bestLap: (c.bestLapTime as number | null) ?? null,
+            deslots: Number(c.deslotCount ?? 0), penalty: Math.round(Number(c.penaltyTime ?? 0) * 10) / 10,
+            position: i + 1, finished: Boolean(c.finished), dnf: Boolean(c.dnf),
+          };
+        });
+        const myRow = rows.find((r) => r.isPlayer);
+        propsRef.current.onFinish({
+          rows,
+          playerPosition: p.spectator ? 0 : (myRow?.position ?? 0),
+          playerBestLap: p.spectator ? null : (myRow?.bestLap ?? null),
+          mode: p.mode,
+          spectator: !!p.spectator,
+          hostId: serverResults.hostId,
+        });
+        return;
+      }
       const rows = sim.standings().map((c, i) => ({
         name: c.name, color: c.color, isPlayer: c === playerCar && !p.spectator,
         finishTime: c.finishTime, bestLap: c.bestLapTime,
         deslots: c.deslotCount, penalty: Math.round(c.penaltyTime * 10) / 10,
-        position: i + 1,
+        position: i + 1, finished: c.finished, dnf: c.dnf,
       }));
       propsRef.current.onFinish({
         rows,
@@ -360,9 +410,11 @@ export default function GameCanvas(props: Props) {
         }
       }
 
-      if ((sim.finished || serverFinished) && started) {
-        if (p.mode === 'online' && serverFinished) finish();
-        else if (sim.finished) finish();
+      if (started) {
+        // Online finishes are server-authoritative ONLY: the local sim
+        // reaching its own finish must never trigger results.
+        if ((p.mode === 'online' || p.socket) && serverFinished) finish();
+        else if (!p.socket && sim.finished) finish();
       }
 
       // ── Sync meshes ──
@@ -512,7 +564,10 @@ export default function GameCanvas(props: Props) {
       hudTimer += dt;
       if (hudTimer >= 0.08) {
         hudTimer = 0;
-        const standings = sim.standings();
+        const localStandings = sim.standings();
+        const standings = (p.socket && serverStandings)
+          ? (() => { const o = serverStandings.map((id) => cars.find((c) => c.id === id)).filter((c) => c !== undefined) as typeof cars; return o.length === cars.length ? o : localStandings; })()
+          : localStandings;
         const leaderProg = sim.totalProgress(standings[0]);
         const L = spline.length;
         propsRef.current.onHud({
@@ -555,7 +610,7 @@ export default function GameCanvas(props: Props) {
       cancelAnimationFrame(raf);
       window.removeEventListener('keydown', downHandler);
       window.removeEventListener('keyup', upHandler);
-      if (p.socket) p.socket.off('snapshot', onSnapshot);
+      if (p.socket) { p.socket.off('snapshot', onSnapshot); p.socket.off('race-finished', onRaceFinished); }
       ro.disconnect();
       audio.stopEngine();
       scene.traverse((obj) => {

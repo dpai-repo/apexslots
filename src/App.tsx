@@ -23,6 +23,7 @@ interface RaceSetup {
   socket: Socket | null;
   serverCarIds: string[] | null;
   spectator?: boolean;
+  code?: string;
 }
 
 type Screen =
@@ -30,7 +31,7 @@ type Screen =
   | { name: 'garage' }
   | { name: 'hub' }
   | { name: 'editor'; track: TrackDefinition | null }
-  | { name: 'lobby' }
+  | { name: 'lobby'; socket?: Socket | null; code?: string }
   | { name: 'race'; setup: RaceSetup };
 
 const AI_NAMES = ['Vex Marlowe', 'Marla Koda', 'Dex Armitage', 'Iris Bellamy', 'Nova Reyes', 'Tomas Lindqvist'];
@@ -153,7 +154,7 @@ export default function App() {
         track: session.track, mode: 'online', laps: session.laps, weather: session.weather,
         pitRule: session.weather !== 'dry',
         racers: session.racers, playerIndex: session.playerIndex,
-        socket: session.socket, serverCarIds: session.serverCarIds, spectator: session.spectator,
+        socket: session.socket, serverCarIds: session.serverCarIds, spectator: session.spectator, code: session.code,
       },
     });
   };
@@ -177,6 +178,7 @@ export default function App() {
         muted={save.muted}
         onToggleMute={toggleMute}
         onExit={() => exitRace(s.socket, s.mode === 'online')}
+        onBackToLobby={s.mode === 'online' ? () => setScreen({ name: 'lobby', socket: s.socket, code: s.code }) : undefined}
         onRaceEnd={handleRaceEnd}
         onGhostLap={handleGhostLap}
         onEditTrack={() => setScreen({ name: 'editor', track: s.track })}
@@ -218,6 +220,8 @@ export default function App() {
       <div className="app-bg">
         <Lobby
           save={save}
+          existingSocket={screen.socket ?? null}
+          initialCode={screen.code}
           onExit={() => setScreen({ name: 'menu' })}
           onStartOnline={startOnline}
           onStartOffline={(track, laps, weather) => startLocalRace(track, 'quick', laps, weather, weather !== 'dry', 6)}
