@@ -161,9 +161,12 @@ Tracks are lightweight JSON: **export/import files, or copy a share link**
 (`#track=…`) that opens the layout straight in the editor. The Hub lists
 official, community, server-published and your local tracks with play counts;
 **Publish** shares a track to every player via the game server (persisted as
-JSON, deletable by its owner), and creators earn ◆5 credits each time their
-track is raced from the Hub. Published and custom tracks are also selectable
-in the multiplayer lobby.
+JSON, deletable only by its owner — ownership is a per-install token presented
+in the socket handshake and stored server-side as a hash, never broadcast).
+Credits are local: racing someone else's community/server track earns you a
+small ◆5 discovery bonus for its first few plays on your client (there is no
+server account to pay creators into). Published and custom tracks are also
+selectable in the multiplayer lobby.
 
 ## Garage & progression
 

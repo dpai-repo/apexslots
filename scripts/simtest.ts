@@ -3,6 +3,7 @@
 import { officialTracks, starterTrack, templateTracks, makeTrack, piece, planFinish, validateTrack, validateTrackShape, walkSequence, LEVEL_HEIGHT } from '../shared/trackModel.js';
 import { TrackSpline, fullValidation } from '../shared/spline.js';
 import { RaceSim, STOCK_STATS, statsForLevels, statsForLoadout } from '../shared/sim.js';
+import { loadSave } from '../src/store/save.js';
 import { AiDriver } from '../shared/ai.js';
 
 let failures = 0;
@@ -454,5 +455,34 @@ for (const t of [...officialTracks(), ...templateTracks()]) {
   }
 }
 
-console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`);
+// Save loading: corrupted/tampered localStorage must degrade per-field to
+// safe defaults, never produce shapes that crash screens (ownedBodies etc).
+{
+  let stored: string | null = null;
+  (globalThis as { localStorage?: unknown }).localStorage = {
+    getItem: () => stored,
+    setItem: (_k: string, v: string) => { stored = v; },
+  };
+  const load = (obj: unknown) => { stored = JSON.stringify(obj); return loadSave(); };
+
+  const s1 = load({ ownedBodies: 'studio-gt', upgrades: { top: 999, grip: -3, acc: 'fast' }, credits: -50, wins: 99, races: 2, selectedBody: 'not-real', color: 'red' });
+  check('loadSave: non-array ownedBodies reset, starter present', Array.isArray(s1.ownedBodies) && s1.ownedBodies.includes('studio-gt'));
+  check('loadSave: upgrades clamped to 0..10', s1.upgrades.top === 10 && s1.upgrades.grip === 0 && s1.upgrades.acc === 0);
+  check('loadSave: credits floored at 0, wins<=races, body/color sanitised', s1.credits === 0 && s1.wins === 2 && s1.selectedBody === 'studio-gt' && s1.color === '#e3402e');
+
+  const s2 = load({
+    customTracks: [starterTrack(), { version: 2, pieces: [null] }, 'junk'],
+    bestLaps: { good: { trackId: 'good', lapTime: 12.5, samples: [{ t: 0, s: 1, lateral: 0 }, { bad: 1 }] }, bad: { lapTime: 'x' } },
+    communityPlays: { a: 3, b: 'x', c: -1 },
+  });
+  check('loadSave: malformed customTracks filtered via shape validator', s2.customTracks.length === 1);
+  check('loadSave: bestLaps sanitised (bad entries/samples dropped)', !!s2.bestLaps.good && s2.bestLaps.good.samples.length === 1 && !s2.bestLaps.bad);
+  check('loadSave: communityPlays keeps only positive finite counts', s2.communityPlays.a === 3 && !('b' in s2.communityPlays) && !('c' in s2.communityPlays));
+
+  stored = '{not json';
+  const s3 = loadSave();
+  check('loadSave: unparseable storage falls back to defaults', s3.credits === 250 && s3.customTracks.length === 0);
+}
+
+// Malformed track defs must fail validation, never throw (server crash regression).
 process.exit(failures ? 1 : 0);

@@ -837,7 +837,7 @@ function EditorInner(props: Props) {
               </div>
             </div>
           )}
-          <p className="fine-print">Tracks are lightweight JSON — a full layout is a few KB. Published tracks earn you ◆5 every time someone races them from the Hub.</p>
+          <p className="fine-print">Tracks are lightweight JSON — a full layout is a few KB. Publishing shares the track to the community hub (deletable only by you); credits are local, so racing others' tracks earns you a small discovery bonus.</p>
           <p className="fine-print">Tip: a loop only closes when every bend adds up to 360° and the straights bring you home. Quarter straights and 22½° curves are your fine-adjustment pieces.</p>
         </aside>
       </div>

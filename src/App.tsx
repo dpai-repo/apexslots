@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import type { Socket } from 'socket.io-client';
 import { TrackDefinition, officialTracks } from '../shared/trackModel.js';
 import { statsForLevels, statsForLoadout, CarStats } from '../shared/sim.js';
@@ -63,6 +63,21 @@ export default function App() {
     persistSave(next);
   };
 
+  // Functional save updates: derive from the LATEST state, never a stale
+  // render closure (ghost-lap vs race-end handlers firing in one frame
+  // previously clobbered each other via {...save}).
+  const applySave = (fn: (prev: SaveData) => SaveData) => {
+    setSave((prev) => {
+      const next = fn(prev);
+      if (next !== prev) persistSave(next);
+      return next;
+    });
+  };
+  // Best laps as they were when the current race started — the "new record"
+  // bonus must compare against the pre-race record, not a ghost lap the
+  // race itself may already have written.
+  const raceBaselineBestLaps = useRef<SaveData['bestLaps']>({});
+
   const playerStats = (s: SaveData): CarStats => {
     const u = s.upgrades;
     return statsForLoadout([u.top, u.acc, u.grip, u.lane], s.selectedBody);
@@ -87,20 +102,29 @@ export default function App() {
     return { racers, playerIndex };
   };
 
-  const recordTrackPlay = (track: TrackDefinition, apply: (s: SaveData) => SaveData) => {
-    if (track.id.startsWith('custom-') || track.id.startsWith('community-')) {
-      const plays = { ...save.communityPlays, [track.id]: (save.communityPlays[track.id] ?? 0) + 1 };
-      let next = { ...save, communityPlays: plays };
-      if (track.author !== save.name) next = { ...next, credits: next.credits + 5 };
-      updateSave(apply(next));
-    } else if (apply) {
-      updateSave(apply(save));
-    }
+  // Local play tracking + small discovery bonus (LOCAL ONLY — credits live
+  // in localStorage; there is no server account to pay creators into. The
+  // copy in Editor/TrackHub/README says so.) Guards against the obvious
+  // farm: no bonus for your own local tracks, and only on the first few
+  // plays of each community/server track id.
+  const recordTrackPlay = (track: TrackDefinition) => {
+    if (!(track.id.startsWith('custom-') || track.id.startsWith('community-') || track.id.startsWith('pub-'))) return;
+    applySave((prev) => {
+      const prevPlays = prev.communityPlays[track.id] ?? 0;
+      const isOwnLocal = prev.customTracks.some((t) => t.id === track.id);
+      const bonus = !isOwnLocal && track.author && track.author !== prev.name && prevPlays < 3 ? 5 : 0;
+      return {
+        ...prev,
+        communityPlays: { ...prev.communityPlays, [track.id]: prevPlays + 1 },
+        credits: prev.credits + bonus,
+      };
+    });
   };
 
   const startLocalRace = (track: TrackDefinition, mode: RaceMode, laps: number, weather: Weather, pitRule: boolean, racerCount: number) => {
     audio.ensure();
-    recordTrackPlay(track, (s) => s);
+    raceBaselineBestLaps.current = { ...save.bestLaps };
+    recordTrackPlay(track);
     const { racers, playerIndex } = mode === 'timetrial'
       ? { racers: [{ name: save.name || 'Rookie', color: save.color, stats: playerStats(save), isAI: false, body: save.selectedBody }], playerIndex: 0 }
       : makeRacers(Math.max(2, Math.min(6, racerCount)), save);
@@ -116,24 +140,20 @@ export default function App() {
     let reward = base;
     if (results.playerBestLap) reward += 40;
     const trackId = screen.name === 'race' ? screen.setup.track.id : '';
-    const prevBest = trackId ? save.bestLaps[trackId]?.lapTime : undefined;
+    const prevBest = trackId ? raceBaselineBestLaps.current[trackId]?.lapTime : undefined;
     if (results.playerBestLap && prevBest && results.playerBestLap < prevBest) reward += 100;
     reward = Math.max(10, reward);
-    const next: SaveData = {
-      ...save,
-      credits: save.credits + reward,
-      races: save.races + 1,
-      wins: save.wins + (results.playerPosition === 1 && results.rows.length > 1 ? 1 : 0),
-    };
-    updateSave(next);
+    const won = results.playerPosition === 1 && results.rows.length > 1;
+    applySave((prev) => ({ ...prev, credits: prev.credits + reward, races: prev.races + 1, wins: prev.wins + (won ? 1 : 0) }));
     return reward;
   };
 
   const handleGhostLap = (g: { trackId: string; lapTime: number; samples: Array<{ t: number; s: number; lateral: number }> }) => {
-    const prev = save.bestLaps[g.trackId];
-    if (!prev || g.lapTime < prev.lapTime) {
-      updateSave({ ...save, bestLaps: { ...save.bestLaps, [g.trackId]: g } });
-    }
+    applySave((prev) => {
+      const prevBest = prev.bestLaps[g.trackId];
+      if (prevBest && g.lapTime >= prevBest.lapTime) return prev;
+      return { ...prev, bestLaps: { ...prev.bestLaps, [g.trackId]: g } };
+    });
   };
 
   const exitRace = (socket: Socket | null, wasOnline: boolean) => {
@@ -142,20 +162,21 @@ export default function App() {
   };
 
   const toggleMute = () => {
-    const next = { ...save, muted: !save.muted };
-    audio.setMuted(next.muted);
-    updateSave(next);
+    audio.setMuted(!save.muted);
+    applySave((prev) => ({ ...prev, muted: !prev.muted }));
   };
 
   const publishTrack = (track: TrackDefinition) => {
-    const exists = save.customTracks.some((t) => t.id === track.id);
-    const customTracks = exists
-      ? save.customTracks.map((t) => (t.id === track.id ? track : t))
-      : [track, ...save.customTracks];
-    updateSave({ ...save, customTracks });
+    applySave((prev) => ({
+      ...prev,
+      customTracks: prev.customTracks.some((t) => t.id === track.id)
+        ? prev.customTracks.map((t) => (t.id === track.id ? track : t))
+        : [track, ...prev.customTracks],
+    }));
   };
 
   const startOnline = (session: OnlineSession) => {
+    raceBaselineBestLaps.current = { ...save.bestLaps };
     setScreen({
       name: 'race',
       setup: {

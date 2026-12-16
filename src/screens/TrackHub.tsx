@@ -193,7 +193,7 @@ export default function TrackHub(props: Props) {
         {filtered.length === 0 && <p className="empty-note">No tracks match “{query}”. Build the first one!</p>}
       </div>
       {toast && <div className="toast">{toast}</div>}
-      <p className="fine-print center">Creators earn ◆5 whenever their track is raced from the Hub.</p>
+      <p className="fine-print center">Racing a community track earns you a ◆5 discovery bonus for its first few plays (credits are local to your profile).</p>
     </div>
   );
 }
