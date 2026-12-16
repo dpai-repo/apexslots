@@ -1,9 +1,9 @@
 import { useMemo, useState } from 'react';
 import type { Socket } from 'socket.io-client';
 import { TrackDefinition, officialTracks } from '../shared/trackModel.js';
-import { statsForLevels, CarStats } from '../shared/sim.js';
+import { statsForLevels, statsForLoadout, CarStats } from '../shared/sim.js';
 import { loadSave, persistSave, SaveData } from './store/save.js';
-import { bodyById, BODIES } from './game/bodies.js';
+import { BODIES } from './game/bodies.js';
 import { RacerSetup, RaceMode, Weather, RaceResults } from './game/types.js';
 import { audio } from './game/audio.js';
 import Garage from './screens/Garage.js';
@@ -56,14 +56,7 @@ export default function App() {
 
   const playerStats = (s: SaveData): CarStats => {
     const u = s.upgrades;
-    const base = statsForLevels(u.top, u.acc, u.grip, u.lane);
-    const mods = bodyById(s.selectedBody).mods;
-    return {
-      ...base,
-      topSpeed: base.topSpeed + mods.top,
-      grip: base.grip + mods.grip,
-      acceleration: base.acceleration + mods.acc,
-    };
+    return statsForLoadout([u.top, u.acc, u.grip, u.lane], s.selectedBody);
   };
 
   const makeRacers = (count: number, s: SaveData): { racers: RacerSetup[]; playerIndex: number } => {

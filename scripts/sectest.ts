@@ -81,7 +81,34 @@ await wait(800);
 check('server alive after garbage inputs', await healthy());
 check('snapshots still flowing after garbage inputs', snapshots > 3, `snapshots=${snapshots}`);
 
+// Server-owned stats: clamped levels + validated body, broadcast in grid.
+// Level-0 + Vortex (+2 top, +1 grip, +1 acc) must arrive as 32/23/19/1.2 —
+// never the old STOCK_STATS special case, never unclamped cheats.
+const c = await connect();
+c.emit('create-room', { name: 'Stats', levels: [0, 0, 0, 0], bodyId: 'vortex' });
+await once(c, 'room-created');
+const statsStartP = once(c, 'race-start', 6000);
+c.emit('start-race');
+const statsStart = await statsStartP as { grid: Array<{ stats?: { topSpeed: number; acceleration: number; grip: number; laneChangeSpeed: number }; body?: string }> } | null;
+const mine = statsStart?.grid?.[0];
+check('server stats: level-0 Vortex = 32/23/19/1.2',
+  mine?.stats?.topSpeed === 32 && mine?.stats?.acceleration === 23 && mine?.stats?.grip === 19 && mine?.stats?.laneChangeSpeed === 1.2 && mine?.body === 'vortex',
+  JSON.stringify(mine));
+
+const d = await connect();
+d.emit('create-room', { name: 'Cheat', levels: [1000, 1000, 1000, 1000], bodyId: 'not-a-body' });
+await once(d, 'room-created');
+const cheatStartP = once(d, 'race-start', 6000);
+d.emit('start-race');
+const cheatStart = await cheatStartP as { grid: Array<{ stats?: { topSpeed: number; grip: number }; body?: string }> } | null;
+const cheatMine = cheatStart?.grid?.[0];
+check('server stats: levels clamped to 10, unknown body = starter',
+  cheatMine?.stats?.topSpeed === 48 && cheatMine?.stats?.grip === 60 && cheatMine?.body === 'studio-gt',
+  JSON.stringify(cheatMine));
+
 a.disconnect();
 b.disconnect();
+c.disconnect();
+d.disconnect();
 console.log(failures === 0 ? '\nSECURITY TEST PASSED' : `\n${failures} FAILED`);
 process.exit(failures ? 1 : 0);

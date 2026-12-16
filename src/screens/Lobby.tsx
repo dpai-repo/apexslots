@@ -79,9 +79,12 @@ export default function Lobby(props: Props) {
     socket.on('race-start', (payload: {
       track: TrackDefinition; laps: number; weather: Weather;
       carIds: string[]; mySlot: number;
-      grid: Array<{ name: string; color: string; isAI: boolean }>;
+      grid: Array<{ name: string; color: string; isAI: boolean; body?: string; stats?: CarStats }>;
     }) => {
       startedRef.current = true;
+      // Server is authoritative for stats/body: use its loadout verbatim for
+      // every car (local prediction must match the server's car exactly).
+      // Fallbacks only for talking to an older server.
       const playerStats: CarStats = (() => {
         const u = props.save.upgrades;
         const base = statsForLevels(u.top, u.acc, u.grip, u.lane);
@@ -91,8 +94,8 @@ export default function Lobby(props: Props) {
       const spectator = payload.mySlot < 0;
       const racers: RacerSetup[] = payload.grid.map((g, i) => ({
         name: g.name, color: g.color, isAI: spectator ? true : g.isAI,
-        stats: i === payload.mySlot ? playerStats : g.isAI ? statsForLevels(2, 2, 2, 2) : statsForLevels(4, 4, 4, 4),
-        body: i === payload.mySlot ? props.save.selectedBody : 'studio-gt',
+        stats: g.stats ?? (i === payload.mySlot ? playerStats : g.isAI ? statsForLevels(2, 2, 2, 2) : statsForLevels(4, 4, 4, 4)),
+        body: g.body ?? (i === payload.mySlot ? props.save.selectedBody : 'studio-gt'),
       }));
       props.onStartOnline({
         socket, code: code || '', track: payload.track, laps: payload.laps, weather: payload.weather,
@@ -118,10 +121,10 @@ export default function Lobby(props: Props) {
   };
 
   const create = () => {
-    socketRef.current?.emit('create-room', { name: props.save.name, levels: levels(), ...resolveTrackPayload(trackKey), laps, weather });
+    socketRef.current?.emit('create-room', { name: props.save.name, levels: levels(), bodyId: props.save.selectedBody, ...resolveTrackPayload(trackKey), laps, weather });
   };
   const join = () => {
-    socketRef.current?.emit('join-room', { code: joinCode.toUpperCase().trim(), name: props.save.name, levels: levels() });
+    socketRef.current?.emit('join-room', { code: joinCode.toUpperCase().trim(), name: props.save.name, levels: levels(), bodyId: props.save.selectedBody });
   };
   const isHost = lobby?.seats.find((s) => s.you) ? lobby.hostId === mySocketId.current || lobby.seats.findIndex((s) => s.you) === 0 : false;
   const mySeat = lobby?.seats.find((s) => s.you);
@@ -180,7 +183,7 @@ export default function Lobby(props: Props) {
           </div>
           <p className="fine-print">Weather sets grip (Wet ×0.78, Storm ×0.62) and enables the Grand Prix pit rule on the server.</p>
           <button className="btn btn-primary btn-block" disabled={status !== 'online' || !!lobby} onClick={create}>Create private room</button>
-          <button className="btn btn-block" disabled={status !== 'online' || !!lobby} onClick={() => { setMsg('Searching for racers… you will be dropped into an open lobby, or a race will start shortly.'); socketRef.current?.emit('quick-match', { name: props.save.name, levels: levels(), laps, weather }); }}>
+          <button className="btn btn-block" disabled={status !== 'online' || !!lobby} onClick={() => { setMsg('Searching for racers… you will be dropped into an open lobby, or a race will start shortly.'); socketRef.current?.emit('quick-match', { name: props.save.name, levels: levels(), bodyId: props.save.selectedBody, laps, weather }); }}>
             ⚡ Quick match — jump into a race
           </button>
           <p className="fine-print">Already racing? Join any room code mid-race to spectate live (press C to change camera).</p>

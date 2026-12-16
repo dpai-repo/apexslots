@@ -9,7 +9,8 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { Server } from 'socket.io';
 import { TrackSpline, fullValidation } from '../shared/spline.js';
-import { RaceSim, CarInput, statsForLevels, STOCK_STATS } from '../shared/sim.js';
+import { RaceSim, CarInput, statsForLoadout } from '../shared/sim.js';
+import { isKnownBody } from '../shared/bodies.js';
 import { AiDriver } from '../shared/ai.js';
 import { isKnownKind, officialTracks, TrackDefinition } from '../shared/trackModel.js';
 
@@ -21,6 +22,7 @@ interface Seat {
   name: string;
   color: string;
   levels: [number, number, number, number];
+  bodyId: string;
   ready: boolean;
   carId: string | null;
   isAI: boolean;
@@ -80,6 +82,14 @@ function validWeather(v: unknown): Room['weather'] | null {
 function optString(v: unknown, max: number): string | undefined | null {
   if (v === undefined) return undefined;
   return typeof v === 'string' && v.length <= max ? v : null;
+}
+/** Body selection: known catalog id, else the starter body. */
+function validBodyId(v: unknown): string {
+  return isKnownBody(v) ? v : 'studio-gt';
+}
+/** Server-owned stats for a seat (levels were validated/clamped at join). */
+function seatStats(seat: Seat) {
+  return statsForLoadout(seat.levels, seat.bodyId);
 }
 const BOT_NAMES = ['Vex', 'Marla', 'Koda', 'Iris', 'Dex', 'Nova'];
 
@@ -209,12 +219,12 @@ function emitLobby(room: Room) {
   }
 }
 
-function addHumanSeat(room: Room, socketId: string, name: unknown, levels: [number, number, number, number]): boolean {
+function addHumanSeat(room: Room, socketId: string, name: unknown, levels: [number, number, number, number], bodyId: string): boolean {
   if (room.seats.filter((s) => s.socketId).length >= MAX_PLAYERS) return false;
   const seat: Seat = {
     socketId, name: cleanName(name, `Player ${room.seats.length + 1}`),
     color: COLORS[room.seats.length % COLORS.length],
-    levels, ready: false, carId: null, isAI: false,
+    levels, bodyId, ready: false, carId: null, isAI: false,
   };
   const slot = room.seats.findIndex((s) => !s.socketId && s.isAI);
   if (slot >= 0) room.seats[slot] = seat; else room.seats.push(seat);
@@ -226,7 +236,7 @@ function fillBots(room: Room, target: number) {
     const i = room.seats.length;
     room.seats.push({
       socketId: null, name: BOT_NAMES[i % BOT_NAMES.length], color: COLORS[i % COLORS.length],
-      levels: [2, 2, 2, 2], ready: true, carId: null, isAI: true,
+      levels: [2, 2, 2, 2], bodyId: 'studio-gt', ready: true, carId: null, isAI: true,
     });
   }
 }
@@ -245,7 +255,7 @@ function startRace(room: Room) {
   room.drivers.clear();
   room.inputs.clear();
   room.seats.forEach((seat, i) => {
-    const stats = seat.levels.some((l) => l > 0) ? statsForLevels(...seat.levels) : STOCK_STATS;
+    const stats = seatStats(seat);
     const car = sim.addCar(seat.name, seat.color, stats, seat.isAI || !seat.socketId, i);
     seat.carId = car.id;
     if (!seat.socketId || seat.isAI) room.drivers.set(car.id, new AiDriver(0.72 + Math.random() * 0.26));
@@ -259,7 +269,7 @@ function startRace(room: Room) {
       laps: room.laps,
       weather: room.weather,
       carIds: room.seats.map((s) => s.carId),
-      grid: room.seats.map((s) => ({ name: s.name, color: s.color, isAI: s.isAI || !s.socketId })),
+      grid: room.seats.map((s) => ({ name: s.name, color: s.color, isAI: s.isAI || !s.socketId, body: s.bodyId, stats: seatStats(s) })),
       mySlot: slot,
       myCarId: seat.carId,
     };
@@ -339,7 +349,7 @@ io.on('connection', (socket) => {
       code: makeCode(), hostId: socket.id,
       seats: [{
         socketId: socket.id, name: cleanName(raw.name, 'Player 1'),
-        color: COLORS[0], levels,
+        color: COLORS[0], levels, bodyId: validBodyId(raw.bodyId),
         ready: false, carId: null, isAI: false,
       }],
       track, laps, weather,
@@ -371,7 +381,7 @@ io.on('connection', (socket) => {
         laps: room.laps,
         weather: room.weather,
         carIds: room.seats.map((s) => s.carId),
-        grid: room.seats.map((s) => ({ name: s.name, color: s.color, isAI: s.isAI || !s.socketId })),
+        grid: room.seats.map((s) => ({ name: s.name, color: s.color, isAI: s.isAI || !s.socketId, body: s.bodyId, stats: seatStats(s) })),
         mySlot: -1,
         myCarId: null,
       });
@@ -382,7 +392,7 @@ io.on('connection', (socket) => {
     const seat: Seat = {
       socketId: socket.id, name: cleanName(payload.name, `Player ${room.seats.length + 1}`),
       color: COLORS[room.seats.length % COLORS.length],
-      levels, ready: false, carId: null, isAI: false,
+      levels, bodyId: validBodyId(payload.bodyId), ready: false, carId: null, isAI: false,
     };
     if (slot >= 0) room.seats[slot] = seat; else room.seats.push(seat);
     myRoom = room;
@@ -403,13 +413,13 @@ io.on('connection', (socket) => {
     const open = [...rooms.values()].find((r) => !r.sim && r.seats.length < MAX_PLAYERS);
     let room: Room;
     let created = false;
-    if (open && addHumanSeat(open, socket.id, name, levels)) {
+    if (open && addHumanSeat(open, socket.id, name, levels, validBodyId(payload.bodyId))) {
       room = open;
     } else {
       const pool = [...officialTracks(), ...[...registry.values()].map((e) => e.def)];
       room = {
         code: makeCode(), hostId: socket.id,
-        seats: [{ socketId: socket.id, name, color: COLORS[0], levels, ready: true, carId: null, isAI: false }],
+        seats: [{ socketId: socket.id, name, color: COLORS[0], levels, bodyId: validBodyId(payload.bodyId), ready: true, carId: null, isAI: false }],
         track: pool[Math.floor(Math.random() * pool.length)],
         laps, weather,
         sim: null, drivers: new Map(), inputs: new Map(), laneEdges: new Set(),

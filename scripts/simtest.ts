@@ -2,7 +2,7 @@
 // full-throttle driving deslots, lane zones gate lane changes.
 import { officialTracks, starterTrack, templateTracks, makeTrack, piece, planFinish, validateTrack, walkSequence, LEVEL_HEIGHT } from '../shared/trackModel.js';
 import { TrackSpline, fullValidation } from '../shared/spline.js';
-import { RaceSim, STOCK_STATS, statsForLevels } from '../shared/sim.js';
+import { RaceSim, STOCK_STATS, statsForLevels, statsForLoadout } from '../shared/sim.js';
 import { AiDriver } from '../shared/ai.js';
 
 let failures = 0;
@@ -157,7 +157,11 @@ for (const t of officialTracks()) {
   const banks = officialTracks().find((t) => t.id === 'official-banks-gp')!;
   const bSpline = new TrackSpline(banks);
   const bSim = new RaceSim(bSpline, { laps: 3, weather: 'dry', pitRule: false });
-  const bCar = bSim.addCar('Panic', '#f00', STOCK_STATS, false, 0);
+  // Explicit test car (~old stock grip 24): the canonical STOCK car now has
+  // grip 18 and scrubs so much speed before the corner that panic-braking
+  // stops it in time instead of deslotting — either way the friction-circle
+  // mechanic is what this check isolates, at a grip where entry is flat-out.
+  const bCar = bSim.addCar('Panic', '#f00', statsForLevels(2, 2, 2, 2), false, 0);
   bSim.start();
   let panicked = false, panicDeslothed = false;
   for (let i = 0; i < 60 * 20 && !panicDeslothed; i++) {
@@ -332,6 +336,28 @@ for (const t of [...officialTracks(), ...templateTracks()]) {
   const seam = Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
   check(`spline seam continuous: ${t.name}`, seam < 0.05 && Math.abs(spline.spacing - spline.length / spline.samples.length) < 1e-9,
     `seam=${seam.toFixed(3)}u spacing=${spline.spacing.toFixed(3)}`);
+}
+
+// Canonical stats: STOCK is exactly level-0, a single upgrade never makes
+// the car slower, body mods apply once, and absurd levels clamp to 10.
+{
+  const eq = (a: ReturnType<typeof statsForLevels>, b: ReturnType<typeof statsForLevels>) =>
+    a.topSpeed === b.topSpeed && a.acceleration === b.acceleration && a.grip === b.grip && a.laneChangeSpeed === b.laneChangeSpeed;
+  check('STOCK_STATS equals statsForLevels(0,0,0,0)', eq(STOCK_STATS, statsForLevels(0, 0, 0, 0)));
+  check('statsForLoadout level-0/starter equals STOCK', eq(statsForLoadout([0, 0, 0, 0], 'studio-gt'), STOCK_STATS));
+  let monotonic = true;
+  for (let f = 0; f < 4; f++) {
+    const lv = [0, 0, 0, 0]; lv[f] = 1;
+    const s = statsForLoadout(lv, 'studio-gt');
+    if (s.topSpeed < STOCK_STATS.topSpeed || s.acceleration < STOCK_STATS.acceleration || s.grip < STOCK_STATS.grip || s.laneChangeSpeed < STOCK_STATS.laneChangeSpeed) monotonic = false;
+    if (s.topSpeed === STOCK_STATS.topSpeed && s.acceleration === STOCK_STATS.acceleration && s.grip === STOCK_STATS.grip && s.laneChangeSpeed === STOCK_STATS.laneChangeSpeed) monotonic = false;
+  }
+  check('single level-1 upgrade never slower than stock', monotonic);
+  const gc = statsForLoadout([0, 0, 0, 0], 'groupc');
+  check('body mods apply (Group C +1 top/+2 grip)', gc.topSpeed === STOCK_STATS.topSpeed + 1 && gc.grip === STOCK_STATS.grip + 2);
+  check('unknown body falls back to starter mods', eq(statsForLoadout([0, 0, 0, 0], 'nope'), STOCK_STATS));
+  const clamped = statsForLoadout([1000, 1000, 1000, 1000], 'studio-gt');
+  check('absurd levels clamp to 10', eq(clamped, statsForLevels(10, 10, 10, 10)), JSON.stringify(clamped));
 }
 
 // Malformed track defs must fail validation, never throw (server crash regression).

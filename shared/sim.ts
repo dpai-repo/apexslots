@@ -5,6 +5,7 @@
 // (throttle 0..1, brake, lane-change request) — anti-cheat by construction.
 
 import { TrackSpline, LANE_OFFSET } from './spline.js';
+import { bodyById } from './bodies.js';
 
 export interface CarStats {
   topSpeed: number;      // world units / s
@@ -13,7 +14,7 @@ export interface CarStats {
   laneChangeSpeed: number; // lanes per second
 }
 
-export const STOCK_STATS: CarStats = { topSpeed: 34, acceleration: 27, grip: 24, laneChangeSpeed: 1.7 };
+
 
 /**
  * Stat level 0..10 → derived stats, calibrated against physical piece
@@ -30,6 +31,30 @@ export function statsForLevels(top: number, acc: number, grip: number, lane: num
     acceleration: 22 + acc * 2.4,       // 22 … 46
     grip: 18 + grip * 4.2,              // 18 … 60
     laneChangeSpeed: 1.2 + lane * 0.25, // 1.2 … 3.7
+  };
+}
+
+/** The one canonical stock car: exactly the level-0 loadout on the starter
+ *  body. (Previously a separate 34/27/24/1.7 that beat level-1 cars.) */
+export const STOCK_STATS: CarStats = statsForLevels(0, 0, 0, 0);
+
+function clampLevel(v: unknown): number {
+  return typeof v === 'number' && Number.isFinite(v) ? Math.min(10, Math.max(0, Math.trunc(v))) : 0;
+}
+
+/**
+ * Authoritative loadout → stats: clamped upgrade levels plus body mods.
+ * Used identically by the server (validation) and the client (prediction),
+ * so client and server can never disagree about a car's stats again.
+ */
+export function statsForLoadout(levels: readonly unknown[], bodyId: unknown): CarStats {
+  const base = statsForLevels(clampLevel(levels[0]), clampLevel(levels[1]), clampLevel(levels[2]), clampLevel(levels[3]));
+  const mods = bodyById(typeof bodyId === 'string' ? bodyId : '').mods;
+  return {
+    topSpeed: Math.max(1, base.topSpeed + mods.top),
+    acceleration: Math.max(1, base.acceleration + mods.acc),
+    grip: Math.max(1, base.grip + mods.grip),
+    laneChangeSpeed: base.laneChangeSpeed,
   };
 }
 
