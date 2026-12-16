@@ -139,15 +139,24 @@ export default function GameCanvas(props: Props) {
     window.addEventListener('keydown', downHandler);
     window.addEventListener('keyup', upHandler);
 
+    // Lane-change edges are QUEUED, not consumed per animation frame: a tap
+    // landing on a frame with zero sim steps (120/144Hz) or before the 30Hz
+    // network send comes due must survive until a consumer actually uses
+    // it. Two delivery queues: laneForSim (next local step) and laneForNet
+    // (next/immediate server send) — each clears only when consumed.
+    let laneForSim = false;
+    let laneForNet = false;
     const readInput = () => {
       const ext = p.externalInput.current;
       const throttle = Math.max(ext.throttle, keys.has('KeyW') || keys.has('ArrowUp') ? 1 : 0);
       const brake = Math.max(ext.brake, keys.has('KeyS') || keys.has('ArrowDown') ? 1 : 0);
-      const lane = pendingLane || ext.laneChange;
+      if (pendingLane || ext.laneChange) { laneForSim = true; laneForNet = true; }
+      pendingLane = false;
+      ext.laneChange = false;
       const reset = pendingReset || ext.reset;
-      pendingLane = false; pendingReset = false;
-      ext.laneChange = false; ext.reset = false;
-      return { throttle, brake, lane, reset };
+      pendingReset = false;
+      ext.reset = false;
+      return { throttle, brake, lane: laneForSim, reset };
     };
 
     // ── Online sync ──
@@ -344,12 +353,20 @@ export default function GameCanvas(props: Props) {
       }
       wasPaused = paused;
 
-      // Online: stream inputs to the authoritative server
+      // Online: stream inputs to the authoritative server. Lane edges go
+      // out immediately (out-of-band from the 30Hz throttle stream) so a
+      // tap can't be lost waiting for the periodic send.
       if (p.socket && !paused && !p.spectator) {
-        sendTimer += dt;
-        if (sendTimer >= 1 / 30) {
+        if (laneForNet) {
+          laneForNet = false;
           sendTimer = 0;
-          p.socket.emit('input', { throttle: inputNow.throttle, brake: inputNow.brake, laneChange: inputNow.lane });
+          p.socket.emit('input', { throttle: inputNow.throttle, brake: inputNow.brake, laneChange: true });
+        } else {
+          sendTimer += dt;
+          if (sendTimer >= 1 / 30) {
+            sendTimer = 0;
+            p.socket.emit('input', { throttle: inputNow.throttle, brake: inputNow.brake, laneChange: false });
+          }
         }
       }
 
@@ -359,16 +376,18 @@ export default function GameCanvas(props: Props) {
       if (started && !paused && !sim.finished) {
         acc += dt;
         let guard = 0;
+        let simLane = laneForSim; // consumed by the first step that actually runs
         while (acc >= STEP && guard++ < 8) {
           const inputs = new Map<string, { throttle: number; brake: number; laneChange: boolean }>();
           cars.forEach((c, i) => {
-            if (i === p.playerIndex && !p.spectator) inputs.set(c.id, { throttle: inputNow.throttle, brake: inputNow.brake, laneChange: inputNow.lane });
+            if (i === p.playerIndex && !p.spectator) inputs.set(c.id, { throttle: inputNow.throttle, brake: inputNow.brake, laneChange: simLane });
             else {
               const d = aiDrivers.get(c.id);
               inputs.set(c.id, d ? d.drive(sim, c, STEP) : { throttle: 0, brake: 0, laneChange: false });
             }
           });
           sim.step(STEP, inputs);
+          if (simLane) { simLane = false; laneForSim = false; }
           acc -= STEP;
         }
         // events → audio + messages + ghost handling
