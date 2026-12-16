@@ -389,6 +389,25 @@ for (const t of [...officialTracks(), ...templateTracks()]) {
   check('absurd levels clamp to 10', eq(clamped, statsForLevels(10, 10, 10, 10)), JSON.stringify(clamped));
 }
 
+// Validation physics matches the sim: Banks GP's predicted minimum corner
+// speed comes from per-lane curvature at level-0 grip (18), not centreline
+// curvature at grip 26 (old check said 12.8 u/s; inside lane allows ~8.9).
+{
+  const banks = officialTracks().find((t) => t.id === 'official-banks-gp')!;
+  const spline = new TrackSpline(banks);
+  let maxLane = 0;
+  spline.samples.forEach((s, i) => {
+    maxLane = Math.max(maxLane,
+      Math.abs(spline.laneCurvatureAt(i * spline.spacing, 1.9)),
+      Math.abs(spline.laneCurvatureAt(i * spline.spacing, -1.9)));
+  });
+  const expected = Math.sqrt(18 / maxLane);
+  const v = fullValidation(banks);
+  check('validation: Banks GP min corner from per-lane curvature @ grip 18',
+    v.ok && Math.abs(v.tightestRadius - 1 / maxLane) < 0.3 && Math.abs(v.minCornerSpeed - expected) < 0.35,
+    `radius=${v.tightestRadius.toFixed(1)} minCorner=${v.minCornerSpeed.toFixed(2)} expected~${expected.toFixed(2)}`);
+}
+
 // Malformed track defs must fail validation, never throw (server crash regression).
 {
   const bad = { ...officialTracks()[0], pieces: [null, null, null] } as unknown as ReturnType<typeof officialTracks>[number];

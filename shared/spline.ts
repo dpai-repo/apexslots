@@ -7,6 +7,7 @@
 import {
   TrackDefinition, walkSequence, rotateToStartingStraight, validateTrack, ValidationResult, MIN_LAP_LENGTH,
 } from './trackModel.js';
+import { bankGripFactor } from './sim.js';
 
 export const BANK_PIVOT = 4.25; // banking pivots on the inside curb edge (matches trackMesh CURB_HALF)
 
@@ -253,16 +254,31 @@ export class TrackSpline {
 }
 
 // Spec §4.2 step 4: physics check — can a ghost car get around at all?
-// A curve is "impossible" only if even at 35% of top speed the required
-// grip exceeds the best achievable car grip.
+// Uses the same model as RaceSim: per-lane curvature (inside lane tighter
+// than centreline) and the banking grip bonus. Weather/friction-circle and
+// the low-speed pin assist are ignored (conservative). A curve is
+// "impossible" only if the cornering speed it allows falls below 6 u/s.
 export function physicsCheck(spline: TrackSpline, stockGrip: number): { ok: boolean; tightestRadius: number; minCornerSpeed: number } {
-  const kappaMax = spline.maxCurvature();
+  let kappaMax = 0;
+  let minCornerSpeed = Infinity;
+  spline.samples.forEach((s, i) => {
+    const x = i * spline.spacing;
+    const k = Math.max(
+      Math.abs(spline.laneCurvatureAt(x, LANE_OFFSET)),
+      Math.abs(spline.laneCurvatureAt(x, -LANE_OFFSET)),
+    );
+    kappaMax = Math.max(kappaMax, k);
+    if (k > 1e-6) {
+      const allowed = Math.sqrt((stockGrip * bankGripFactor(s.banked, s.flex)) / k);
+      if (allowed < minCornerSpeed) minCornerSpeed = allowed;
+    }
+  });
   const radius = kappaMax > 1e-6 ? 1 / kappaMax : Infinity;
-  const minCornerSpeed = kappaMax > 1e-6 ? Math.sqrt(stockGrip / kappaMax) : Infinity;
   return { ok: minCornerSpeed >= 6, tightestRadius: radius, minCornerSpeed };
 }
 
-export function fullValidation(def: TrackDefinition, stockGrip = 26): ValidationResult & { tightestRadius: number; minCornerSpeed: number } {
+/** Default check grip = canonical level-0 car (statsForLevels(0,0,0,0).grip). */
+export function fullValidation(def: TrackDefinition, stockGrip = 18): ValidationResult & { tightestRadius: number; minCornerSpeed: number } {
   try {
     const base = validateTrack(def);
     if (!base.ok && base.lapLength === 0) return { ...base, tightestRadius: 0, minCornerSpeed: 0 };
