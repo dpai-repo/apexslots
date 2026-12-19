@@ -3,7 +3,8 @@
 // curvature they cannot hold at their grip limit (with a personal safety
 // margin), and change lanes inside lane-changer zones to overtake.
 
-import { RaceSim, CarState, CarInput, WEATHER_GRIP, bankGripFactor } from './sim.js';
+import { RaceSim, CarState, CarInput, WEATHER_GRIP, bankGripFactor, CAR_LENGTH, COLLISION_LATERAL } from './sim.js';
+import { LANE_OFFSET } from './spline.js';
 
 export class AiDriver {
   private laneCooldown = 0;
@@ -73,6 +74,25 @@ export class AiDriver {
       if (allowedHere < targetSpeed) targetSpeed = allowedHere;
     }
 
+    // Follow a leader: cap speed with the same braking-distance pattern as
+    // corners — inside the desired following gap, never faster than the car
+    // ahead. Lift off rather than rely on anti-grief phasing to survive.
+    if (car.phaseTimer <= 0 && !car.deslothed) {
+      const L = spline.length;
+      for (const other of sim.cars) {
+        if (other === car || other.deslothed || other.finished || other.dnf || other.phaseTimer > 0) continue;
+        if (Math.abs(other.lateral - car.lateral) >= COLLISION_LATERAL) continue;
+        let gap = (((other.s - car.s) % L) + L) % L;
+        if (gap > L / 2) gap -= L; // signed gap, ahead positive
+        if (gap <= 0 || gap > lookAhead + CAR_LENGTH) continue;
+        const bumperGap = gap - CAR_LENGTH;
+        const allowed = bumperGap <= 2
+          ? other.speed
+          : Math.sqrt(other.speed * other.speed + 2 * this.brakeDecel * (bumperGap - 2));
+        if (allowed < targetSpeed) targetSpeed = allowed;
+      }
+    }
+
     let throttle = 0;
     let brake = 0;
     if (car.speed < targetSpeed - 0.4) throttle = Math.min(1, (targetSpeed - car.speed) / 6 + 0.35);
@@ -97,14 +117,19 @@ export class AiDriver {
       const targetLane = car.lane === 0 ? 1 : 0;
       let blockedHere = false;
       let targetBlocked = false;
+      const targetLateral = targetLane === 0 ? -LANE_OFFSET : LANE_OFFSET;
       for (const other of sim.cars) {
-        if (other === car) continue;
+        if (other === car || other.deslothed || other.finished || other.dnf || other.phaseTimer > 0) continue;
         let gap = (((other.s - car.s) % L) + L) % L;
         if (gap > L / 2) gap -= L; // signed gap, ahead positive
-        if (gap > 2 && gap < 16 && other.speed < car.speed + 3 && !other.deslothed) {
-          if (other.lane === car.lane) blockedHere = true;
-          if (other.lane === targetLane && gap > -4) targetBlocked = true;
-        }
+        // Slower traffic in my corridor ahead is what prompts the move.
+        if (gap > 2 && gap < 16 && other.speed < car.speed + 3
+          && Math.abs(other.lateral - car.lateral) < COLLISION_LATERAL) blockedHere = true;
+        // Never change into an occupied target lane — including traffic
+        // alongside or closing from behind in that lane (lateral, not just
+        // lane id, so a car mid-change into it also blocks the move).
+        if (Math.abs(other.lateral - targetLateral) < COLLISION_LATERAL
+          && gap > -(CAR_LENGTH + 8) && gap < 16) targetBlocked = true;
       }
       if (blockedHere && !targetBlocked) {
         laneChange = true;

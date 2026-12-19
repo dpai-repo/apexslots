@@ -100,6 +100,8 @@ for (const t of officialTracks()) {
   check(`AI never requests a blocked lane change: ${t.name}`, sim.events.filter((e) => e.type === 'lanechange-blocked').length === 0,
     `blocked=${sim.events.filter((e) => e.type === 'lanechange-blocked').length}`);
   check(`AI no stuck cars: ${t.name}`, !sim.cars.some((c) => c.speed < 0.1 && !c.finished && !c.deslothed), '');
+  check(`AI collision counts bounded: ${t.name}`, sim.cars.every((c) => c.collisionCount <= 20),
+    `collisions=${sim.cars.map((c) => c.collisionCount).join(',')}`);
 }
 
 // Full throttle everywhere should deslot in the first tight corner.
@@ -506,6 +508,117 @@ for (const t of [...officialTracks(), ...templateTracks()]) {
   stored = '{not json';
   const s3 = loadSave();
   check('loadSave: unparseable storage falls back to defaults', s3.credits === 250 && s3.customTracks.length === 0);
+}
+
+// Phase 1 — car collision + anti-grief phasing: low-speed rear-end clamps
+// and counts once, high-speed imminent hits phase, and no contact is
+// registered for adjacent-lane passes, far-apart-in-s (bridge) geometry,
+// or deslotted/finished cars. Scenarios run coasting on a straight of the
+// Doubled Oval so speeds at setup are the speeds under test.
+{
+  const spline = new TrackSpline(officialTracks()[0]);
+  let straightS = 0;
+  outer: for (let i = 0; i < spline.samples.length; i++) {
+    for (let d = 0; d < 45; d += 3) {
+      if (spline.laneCurvatureAt(i * spline.spacing + d, 1.9) > 0.01) continue outer;
+    }
+    straightS = i * spline.spacing;
+    break;
+  }
+  const mkPair = () => {
+    const sim = new RaceSim(spline, { laps: 3, weather: 'dry', pitRule: false });
+    const lead = sim.addCar('Lead', '#00f', statsForLevels(5, 5, 5, 5), false, 0);
+    const trail = sim.addCar('Trail', '#f00', statsForLevels(5, 5, 5, 5), false, 1);
+    for (const c of [lead, trail]) { c.lap = 0; c.lane = 1; c.fromLane = 1; c.lateral = 1.9; c.laneT = 1; }
+    lead.s = straightS + 13;
+    trail.s = lead.s - 3;
+    sim.start();
+    return { sim, lead, trail };
+  };
+  const idle = new Map<string, { throttle: number; brake: number; laneChange: boolean }>();
+
+  // Low closing-speed rear-end.
+  {
+    const { sim, lead, trail } = mkPair();
+    lead.speed = 10; trail.speed = 12;
+    sim.step(1 / 60, idle);
+    const snap = sim.snapshot().find((c) => c.id === lead.id)!;
+    check('low-speed rear-end: momentum transfer + clamp, counted once',
+      lead.collisionCount === 1 && trail.collisionCount === 1
+      && lead.speed > 10.3 && trail.speed <= lead.speed + 1 && trail.speed < 11.5,
+      `lead=${lead.speed.toFixed(2)} trail=${trail.speed.toFixed(2)}`);
+    check('snapshot carries collisionCount/phaseTimer', snap.collisionCount === 1 && snap.phaseTimer === 0);
+    const other = new RaceSim(spline, { laps: 3, weather: 'dry', pitRule: false });
+    const oc = other.addCar('Copy', '#0f0', STOCK_STATS, false, 0);
+    other.applySnapshotCar(oc.id, { ...snap, id: oc.id });
+    check('applySnapshotCar copies collisionCount', oc.collisionCount === 1);
+    for (let i = 0; i < 60; i++) sim.step(1 / 60, idle);
+    check('one continuous touch counts once (cooldown)', lead.collisionCount === 1 && trail.collisionCount === 1,
+      `lead=${lead.collisionCount} trail=${trail.collisionCount}`);
+  }
+
+  // High closing-speed approach: attacker phases, no count, no teleport.
+  {
+    const { sim, lead, trail } = mkPair();
+    lead.speed = 18; trail.speed = 38; trail.s = lead.s - 10;
+    for (let i = 0; i < 10; i++) sim.step(1 / 60, idle);
+    const evs = sim.drainEvents();
+    check('high closing speed: trailer phases, no collision count',
+      trail.phaseTimer > 0 && trail.collisionCount === 0 && lead.collisionCount === 0
+      && evs.some((e) => e.type === 'phasing' && e.carId === trail.id)
+      && !evs.some((e) => e.type === 'collision'),
+      `phase=${trail.phaseTimer.toFixed(2)} trailSpeed=${trail.speed.toFixed(1)}`);
+    check('phasing does not clamp/teleport trailing speed', trail.speed > 30 && trail.speed < 38,
+      `trailSpeed=${trail.speed.toFixed(1)} (was 38)`);
+  }
+
+  // Side-swipe while changing lane into the leader's lane: both scrub.
+  {
+    const { sim, lead, trail } = mkPair();
+    lead.speed = 12; trail.speed = 14;
+    trail.fromLane = 0; trail.lane = 1; trail.laneT = 0.8; trail.lateral = 1.5;
+    sim.step(1 / 60, idle);
+    check('lane-change side-swipe scrubs both cars and counts',
+      lead.collisionCount === 1 && trail.collisionCount === 1 && lead.speed < 11 && trail.speed < 13.5,
+      `lead=${lead.speed.toFixed(2)} trail=${trail.speed.toFixed(2)}`);
+  }
+
+  // Adjacent-lane pass at speed: laterally clear, never a collision.
+  {
+    const { sim, lead, trail } = mkPair();
+    lead.speed = 15; trail.speed = 25;
+    trail.lane = 0; trail.fromLane = 0; trail.lateral = -1.9; trail.s = lead.s - 6;
+    for (let i = 0; i < 60; i++) sim.step(1 / 60, idle);
+    check('adjacent-lane pass: no collision', lead.collisionCount === 0 && trail.collisionCount === 0,
+      `gap=${(lead.s - trail.s).toFixed(1)}`);
+  }
+
+  // Bridge crossing: far apart in s (80u) — spline-space detection ignores
+  // Euclidean proximity, so no phantom hit.
+  {
+    const { sim, lead, trail } = mkPair();
+    lead.speed = 15; trail.speed = 15; lead.s = trail.s + 80;
+    for (let i = 0; i < 10; i++) sim.step(1 / 60, idle);
+    check('far apart in s (bridge crossing): no collision', lead.collisionCount === 0 && trail.collisionCount === 0);
+  }
+
+  // Deslotted and finished cars are excluded from contact.
+  {
+    const { sim, lead, trail } = mkPair();
+    lead.speed = 10; lead.deslothed = true; trail.speed = 12;
+    for (let i = 0; i < 5; i++) sim.step(1 / 60, idle);
+    check('deslotted leader: no collision, trailer unclamped',
+      lead.collisionCount === 0 && trail.collisionCount === 0 && trail.speed > 11,
+      `trail=${trail.speed.toFixed(2)}`);
+  }
+  {
+    const { sim, lead, trail } = mkPair();
+    lead.speed = 10; lead.finished = true; trail.speed = 12;
+    for (let i = 0; i < 5; i++) sim.step(1 / 60, idle);
+    check('finished leader: no collision, trailer unclamped',
+      lead.collisionCount === 0 && trail.collisionCount === 0 && trail.speed > 11,
+      `trail=${trail.speed.toFixed(2)}`);
+  }
 }
 
 console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`);

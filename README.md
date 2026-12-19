@@ -42,7 +42,8 @@ server-side as JSON in `server-data/published-tracks.json`.
 | `S` / `↓` | Brake |
 | `Space` / `A` / `D` | Change lane — **only** inside yellow lane-changer zones |
 | `R` | Reset now after deslotting (+3 s penalty) — or wait 3 s for a free auto-reset |
-| `C` | Camera: broadcast → chase → driver → leader |
+| `C` | Camera cycle: broadcast → chase → driver → leader → table → cinematic → reverse |
+| `V` | Chase camera (return from any camera; chase is also the race-start default) |
 | `Esc` / `P` | Pause |
 | Touch | On-screen GAS / BRAKE / LANE / RESET buttons |
 

@@ -1,6 +1,11 @@
 // Procedural "ASMR slot cars" audio (spec §6.2): electric motor whine that
 // tracks throttle/speed, guide-pin click-clack over track joints, hollow
 // plastic crash when a car deslots. Everything is synthesised — no assets.
+// Tunable parameters live in audioPresets.ts (`v1` is the frozen original).
+
+import { ACTIVE_AUDIO_PRESET, AUDIO_PRESETS } from './audioPresets.js';
+
+const P = AUDIO_PRESETS[ACTIVE_AUDIO_PRESET];
 
 class AudioEngine {
   private ctx: AudioContext | null = null;
@@ -21,7 +26,7 @@ class AudioEngine {
     if (!AC) return;
     this.ctx = new AC();
     this.master = this.ctx.createGain();
-    this.master.gain.value = this.muted ? 0 : 0.55;
+    this.master.gain.value = this.muted ? 0 : P.masterGain;
     this.master.connect(this.ctx.destination);
 
     // white-noise buffer reused by clicks/crashes
@@ -35,7 +40,7 @@ class AudioEngine {
     const roomSrc = this.ctx.createBufferSource();
     roomSrc.buffer = this.noiseBuffer; roomSrc.loop = true;
     const roomFilter = this.ctx.createBiquadFilter();
-    roomFilter.type = 'lowpass'; roomFilter.frequency.value = 220;
+    roomFilter.type = 'lowpass'; roomFilter.frequency.value = P.roomTone.filterFrequency;
     this.roomGain = this.ctx.createGain(); this.roomGain.gain.value = 0;
     roomSrc.connect(roomFilter).connect(this.roomGain).connect(this.master);
     roomSrc.start();
@@ -44,7 +49,7 @@ class AudioEngine {
     const skidSrc = this.ctx.createBufferSource();
     skidSrc.buffer = this.noiseBuffer; skidSrc.loop = true;
     const skidFilter = this.ctx.createBiquadFilter();
-    skidFilter.type = 'bandpass'; skidFilter.frequency.value = 1400; skidFilter.Q.value = 0.9;
+    skidFilter.type = 'bandpass'; skidFilter.frequency.value = P.skid.filterFrequency; skidFilter.Q.value = P.skid.filterQ;
     this.skidGain = this.ctx.createGain(); this.skidGain.gain.value = 0;
     skidSrc.connect(skidFilter).connect(this.skidGain).connect(this.master);
     skidSrc.start();
@@ -53,17 +58,17 @@ class AudioEngine {
   /** drift 0..1 — tyre-shriek level while the tail is out. */
   updateSkid(drift: number) {
     if (!this.ctx || !this.skidGain) return;
-    this.skidGain.gain.setTargetAtTime(Math.min(1, Math.max(0, drift)) * 0.055, this.ctx.currentTime, 0.09);
+    this.skidGain.gain.setTargetAtTime(Math.min(1, Math.max(0, drift)) * P.skid.maxGain, this.ctx.currentTime, 0.09);
   }
 
   setMuted(m: boolean) {
     this.muted = m;
-    if (this.master && this.ctx) this.master.gain.setTargetAtTime(m ? 0 : 0.55, this.ctx.currentTime, 0.05);
+    if (this.master && this.ctx) this.master.gain.setTargetAtTime(m ? 0 : P.masterGain, this.ctx.currentTime, 0.05);
   }
 
   private setAmbience(on: boolean) {
     if (this.ctx && this.roomGain) {
-      this.roomGain.gain.setTargetAtTime(on ? 0.012 : 0, this.ctx.currentTime, 0.4);
+      this.roomGain.gain.setTargetAtTime(on ? P.roomTone.gain : 0, this.ctx.currentTime, 0.4);
     }
   }
 
@@ -74,10 +79,10 @@ class AudioEngine {
     const ctx = this.ctx;
     this.motorGain = ctx.createGain(); this.motorGain.gain.value = 0;
     this.motorFilter = ctx.createBiquadFilter();
-    this.motorFilter.type = 'bandpass'; this.motorFilter.frequency.value = 900; this.motorFilter.Q.value = 1.2;
-    this.motorOsc = ctx.createOscillator(); this.motorOsc.type = 'sawtooth'; this.motorOsc.frequency.value = 70;
-    this.motorOsc2 = ctx.createOscillator(); this.motorOsc2.type = 'square'; this.motorOsc2.frequency.value = 35;
-    const g2 = ctx.createGain(); g2.gain.value = 0.5;
+    this.motorFilter.type = 'bandpass'; this.motorFilter.frequency.value = P.motor.filterFrequency; this.motorFilter.Q.value = P.motor.filterQ;
+    this.motorOsc = ctx.createOscillator(); this.motorOsc.type = 'sawtooth'; this.motorOsc.frequency.value = P.motor.oscFrequency;
+    this.motorOsc2 = ctx.createOscillator(); this.motorOsc2.type = 'square'; this.motorOsc2.frequency.value = P.motor.osc2Frequency;
+    const g2 = ctx.createGain(); g2.gain.value = P.motor.osc2Gain;
     this.motorOsc.connect(this.motorFilter);
     this.motorOsc2.connect(g2).connect(this.motorFilter);
     this.motorFilter.connect(this.motorGain).connect(this.master!);
@@ -88,11 +93,11 @@ class AudioEngine {
   updateMotor(speedRatio: number, throttle: number, running: boolean) {
     if (!this.ctx || !this.motorOsc || !this.motorOsc2 || !this.motorGain || !this.motorFilter) return;
     const t = this.ctx.currentTime;
-    const freq = 55 + speedRatio * 320 + throttle * 40;
+    const freq = P.motor.freqBase + speedRatio * P.motor.freqSpeed + throttle * P.motor.freqThrottle;
     this.motorOsc.frequency.setTargetAtTime(freq, t, 0.06);
-    this.motorOsc2.frequency.setTargetAtTime(freq * 0.5 + 2, t, 0.06);
-    this.motorFilter.frequency.setTargetAtTime(500 + speedRatio * 2400, t, 0.08);
-    this.motorGain.gain.setTargetAtTime(running ? 0.015 + throttle * 0.05 + speedRatio * 0.03 : 0, t, 0.07);
+    this.motorOsc2.frequency.setTargetAtTime(freq * P.motor.osc2Ratio + P.motor.osc2Offset, t, 0.06);
+    this.motorFilter.frequency.setTargetAtTime(P.motor.filterBase + speedRatio * P.motor.filterSpeed, t, 0.08);
+    this.motorGain.gain.setTargetAtTime(running ? P.motor.gainBase + throttle * P.motor.gainThrottle + speedRatio * P.motor.gainSpeed : 0, t, 0.07);
   }
 
   stopEngine() {
@@ -129,32 +134,46 @@ class AudioEngine {
   clickClack(intensity = 0.5) {
     if (!this.ctx) return;
     const now = performance.now();
-    if (now - this.lastClick < 45) return;
+    if (now - this.lastClick < P.click.minIntervalMs) return;
     this.lastClick = now;
-    this.burst(0.05, 2600 + Math.random() * 700, 0.05 * intensity + 0.015);
+    this.burst(P.click.duration, P.click.freqBase + Math.random() * P.click.freqSpread, P.click.gainPerIntensity * intensity + P.click.gainBase);
+  }
+
+  /** Short low thump for car-to-car contact (distinct from a deslot crash;
+   *  final sound design lands in the audio refinement pass). */
+  thump(intensity = 0.5) {
+    this.burst(0.14, 160, 0.18 + 0.25 * Math.max(0, Math.min(1, intensity)), 'lowpass');
   }
 
   crash() {
-    this.burst(0.32, 900, 0.3, 'lowpass');
-    this.burst(0.18, 3200, 0.16);
-    setTimeout(() => this.burst(0.1, 1800, 0.1), 70);
-    setTimeout(() => this.burst(0.08, 2400, 0.07), 160);
+    for (const b of P.crash) {
+      if (b.delayMs > 0) setTimeout(() => this.burst(b.duration, b.frequency, b.gain, b.type), b.delayMs);
+      else this.burst(b.duration, b.frequency, b.gain, b.type);
+    }
+  }
+
+  /** Countdown tones: 3|2|1 are short identical ticks, 0 is the longer,
+   *  higher GO tone. Pitches/durations come from the `beep` preset, so the
+   *  frozen v1 sound is unchanged; `beep()` itself stays as-is for the
+   *  lap notification. */
+  countBeep(step: 3 | 2 | 1 | 0) {
+    this.beep(step === 0);
   }
 
   beep(final: boolean) {
     if (!this.ctx || !this.master) return;
     const ctx = this.ctx;
-    const o = ctx.createOscillator(); o.type = 'square';
-    o.frequency.value = final ? 880 : 440;
+    const o = ctx.createOscillator(); o.type = P.beep.type;
+    o.frequency.value = final ? P.beep.finalFrequency : P.beep.frequency;
     const g = ctx.createGain();
     const t = ctx.currentTime;
-    g.gain.setValueAtTime(0.08, t);
-    g.gain.exponentialRampToValueAtTime(0.001, t + (final ? 0.5 : 0.18));
+    g.gain.setValueAtTime(P.beep.gain, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + (final ? P.beep.finalDuration : P.beep.duration));
     o.connect(g).connect(this.master);
-    o.start(t); o.stop(t + (final ? 0.55 : 0.2));
+    o.start(t); o.stop(t + (final ? P.beep.finalStopOffset : P.beep.stopOffset));
   }
 
-  ui() { this.burst(0.04, 1800, 0.05); }
+  ui() { this.burst(P.ui.duration, P.ui.frequency, P.ui.gain); }
 }
 
 export const audio = new AudioEngine();

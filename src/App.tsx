@@ -148,6 +148,11 @@ export default function App() {
     }
     const base = POSITION_REWARDS[Math.min(5, results.playerPosition - 1)] ?? 30;
     let reward = base;
+    // Clean Racing Bonus: finished (not DNF/spectator — spectator returned
+    // above) with zero real collisions earns +5. Deslots don't affect it and
+    // anti-grief phasing pass-throughs never count as collisions.
+    const playerRow = results.rows.find((r) => r.isPlayer);
+    if (playerRow && playerRow.finished && !playerRow.dnf && playerRow.collisions === 0) reward += 5;
     if (results.playerBestLap) reward += 40;
     if (isRecord) reward += 100;
     reward = Math.max(10, reward);
@@ -357,7 +362,7 @@ export default function App() {
             <span><b>S / ↓</b> brake</span>
             <span><b>Space / A / D</b> change lane (only on yellow chevron zones)</span>
             <span><b>R</b> reset after deslot (+3s)</span>
-            <span><b>C</b> camera · <b>Esc</b> pause · <b>M</b> mute</span>
+            <span><b>C</b> camera (cycle) · <b>V</b> chase camera · <b>Esc</b> pause · <b>M</b> mute</span>
             <span>📱 Touch GAS / BRAKE / LANE buttons on mobile</span>
           </div>
           <p className="fine-print">Online play needs the game server: run <code>npm run server</code> alongside <code>npm run dev</code>. Without it, the lobby offers offline AI racing.</p>

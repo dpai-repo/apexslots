@@ -32,13 +32,14 @@ interface Props {
   onGhostLap: (g: GhostLap) => void;
 }
 
-const CAMERA_ORDER: CameraMode[] = ['broadcast', 'chase', 'driver', 'leader'];
+const CAMERA_ORDER: CameraMode[] = ['broadcast', 'chase', 'driver', 'leader', 'table', 'cinematic', 'reverse'];
+const CHASE_CAM_IDX = CAMERA_ORDER.indexOf('chase');
 
 export default function GameCanvas(props: Props) {
   const mountRef = useRef<HTMLDivElement>(null);
   const propsRef = useRef(props);
   propsRef.current = props;
-  const camIdxRef = useRef(0);
+  const camIdxRef = useRef(CHASE_CAM_IDX); // race-start default camera: chase
   const lastCamSignal = useRef(props.cameraSignal);
 
   useEffect(() => {
@@ -58,6 +59,14 @@ export default function GameCanvas(props: Props) {
 
     // ── World ──
     const spline = new TrackSpline(p.track);
+    // Track centroid (XZ centre of the centreline samples) — the table cam
+    // sits on the outside of the track relative to this point.
+    const trackCentroid = { x: 0, z: 0 };
+    for (const s of spline.samples) { trackCentroid.x += s.x; trackCentroid.z += s.z; }
+    if (spline.samples.length > 0) {
+      trackCentroid.x /= spline.samples.length;
+      trackCentroid.z /= spline.samples.length;
+    }
     const sim = new RaceSim(spline, { laps: p.laps, weather: p.weather, pitRule: p.pitRule });
     const cars = p.racers.map((r, i) => sim.addCar(r.name, r.color, r.stats, r.isAI, i));
     const playerCar = cars[p.playerIndex];
@@ -107,6 +116,17 @@ export default function GameCanvas(props: Props) {
       scene.add(v.group);
       return v;
     });
+    // Per-car materials (original opacity/transparency) so a phased car can
+    // be rendered translucent/flickering and restored afterwards.
+    const visualMaterials = visuals.map((v) => {
+      const seen = new Map<THREE.Material, { opacity: number; transparent: boolean }>();
+      v.group.traverse((obj) => {
+        const mesh = obj as THREE.Mesh;
+        const mats = Array.isArray(mesh.material) ? mesh.material : mesh.material ? [mesh.material] : [];
+        for (const m of mats) if (!seen.has(m)) seen.set(m, { opacity: m.opacity, transparent: m.transparent });
+      });
+      return [...seen.entries()].map(([mat, orig]) => ({ mat, ...orig }));
+    });
 
     // Ghost (time-trial best lap replay — time trial ONLY, never in races)
     let ghostVisual: CarVisual | null = null;
@@ -135,6 +155,7 @@ export default function GameCanvas(props: Props) {
       if (e.code === 'Space' || e.code === 'KeyA' || e.code === 'KeyD') pendingLane = true;
       if (e.code === 'KeyR') pendingReset = true;
       if (e.code === 'KeyC') camIdxRef.current = (camIdxRef.current + 1) % CAMERA_ORDER.length;
+      if (e.code === 'KeyV') camIdxRef.current = CHASE_CAM_IDX; // one-press return to chase
     };
     const upHandler = (e: KeyboardEvent) => keys.delete(e.code);
     window.addEventListener('keydown', downHandler);
@@ -147,10 +168,44 @@ export default function GameCanvas(props: Props) {
     // (next/immediate server send) — each clears only when consumed.
     let laneForSim = false;
     let laneForNet = false;
+    // Gamepad (standard mapping, first non-null pad): RT(7)→analog throttle,
+    // LT(6)→analog brake, A/Cross(0)→lane edge, B/Circle(1)→reset edge,
+    // X/Square(2)→camera cycle. Buttons are edge-detected against the
+    // previous poll (kept in this closure) and fed into the same
+    // pendingLane/pendingReset queues as the keyboard — no second path.
+    const GAMEPAD_DEADZONE = 0.1;
+    const applyDeadzone = (v: number) =>
+      THREE.MathUtils.clamp((v - GAMEPAD_DEADZONE) / (1 - GAMEPAD_DEADZONE), 0, 1);
+    let prevPadId: string | null = null;
+    const prevPadButtons = [false, false, false]; // A, B, X pressed at last poll
+    const pollGamepad = () => {
+      const pads = typeof navigator !== 'undefined' && typeof navigator.getGamepads === 'function'
+        ? navigator.getGamepads()
+        : [];
+      let pad: Gamepad | null = null;
+      for (const gp of pads) { if (gp) { pad = gp; break; } }
+      if (!pad) {
+        prevPadId = null;
+        prevPadButtons.fill(false);
+        return { throttle: 0, brake: 0 };
+      }
+      if (pad.id !== prevPadId) { prevPadId = pad.id; prevPadButtons.fill(false); }
+      const pressed = (i: number) => pad!.buttons[i]?.pressed ?? false;
+      const [a, b, x] = [pressed(0), pressed(1), pressed(2)];
+      if (a && !prevPadButtons[0]) pendingLane = true;
+      if (b && !prevPadButtons[1]) pendingReset = true;
+      if (x && !prevPadButtons[2]) camIdxRef.current = (camIdxRef.current + 1) % CAMERA_ORDER.length;
+      prevPadButtons[0] = a; prevPadButtons[1] = b; prevPadButtons[2] = x;
+      return {
+        throttle: applyDeadzone(pad.buttons[7]?.value ?? 0),
+        brake: applyDeadzone(pad.buttons[6]?.value ?? 0),
+      };
+    };
     const readInput = () => {
       const ext = p.externalInput.current;
-      const throttle = Math.max(ext.throttle, keys.has('KeyW') || keys.has('ArrowUp') ? 1 : 0);
-      const brake = Math.max(ext.brake, keys.has('KeyS') || keys.has('ArrowDown') ? 1 : 0);
+      const pad = pollGamepad();
+      const throttle = Math.max(ext.throttle, keys.has('KeyW') || keys.has('ArrowUp') ? 1 : 0, pad.throttle);
+      const brake = Math.max(ext.brake, keys.has('KeyS') || keys.has('ArrowDown') ? 1 : 0, pad.brake);
       if (pendingLane || ext.laneChange) { laneForSim = true; laneForNet = true; }
       pendingLane = false;
       ext.laneChange = false;
@@ -210,6 +265,8 @@ export default function GameCanvas(props: Props) {
           car.finishTime = (snap.finishTime as number | null) ?? null;
           car.finishPosition = (snap.finishPosition as number | null) ?? null;
           car.deslotCount = Number(snap.deslotCount ?? car.deslotCount);
+          car.collisionCount = Number(snap.collisionCount ?? car.collisionCount);
+          car.phaseTimer = Number(snap.phaseTimer ?? 0);
         } else {
           sim.applySnapshotCar(car.id, snap as unknown as ReturnType<RaceSim['snapshot']>[number]);
         }
@@ -258,6 +315,7 @@ export default function GameCanvas(props: Props) {
 
     const camPos = new THREE.Vector3(40, 30, 40);
     const camLook = new THREE.Vector3();
+    let cineAngle = 0; // cinematic orbit angle, advanced per frame below
     let clickAcc = 0;
     let hudTimer = 0;
     let sendTimer = 0;
@@ -288,7 +346,8 @@ export default function GameCanvas(props: Props) {
             name: String(c.name ?? ''), color: String(c.color ?? ''),
             isPlayer: !p.spectator && id === myId,
             finishTime: (c.finishTime as number | null) ?? null, bestLap: (c.bestLapTime as number | null) ?? null,
-            deslots: Number(c.deslotCount ?? 0), penalty: Math.round(Number(c.penaltyTime ?? 0) * 10) / 10,
+            deslots: Number(c.deslotCount ?? 0), collisions: Number(c.collisionCount ?? 0),
+            penalty: Math.round(Number(c.penaltyTime ?? 0) * 10) / 10,
             position: i + 1, finished: Boolean(c.finished), dnf: Boolean(c.dnf),
           };
         });
@@ -306,7 +365,7 @@ export default function GameCanvas(props: Props) {
       const rows = sim.standings().map((c, i) => ({
         name: c.name, color: c.color, isPlayer: c === playerCar && !p.spectator,
         finishTime: c.finishTime, bestLap: c.bestLapTime,
-        deslots: c.deslotCount, penalty: Math.round(c.penaltyTime * 10) / 10,
+        deslots: c.deslotCount, collisions: c.collisionCount, penalty: Math.round(c.penaltyTime * 10) / 10,
         position: i + 1, finished: c.finished, dnf: c.dnf,
       }));
       propsRef.current.onFinish({
@@ -330,11 +389,11 @@ export default function GameCanvas(props: Props) {
         const remain = 3.2 - (now - raceMountTime) / 1000;
         countdown = Math.max(0, Math.ceil(remain));
         const beepNow = Math.ceil(remain);
-        if (beepNow !== lastBeepInt && beepNow >= 1 && beepNow <= 3) { audio.beep(false); lastBeepInt = beepNow; }
+        if (beepNow !== lastBeepInt && (beepNow === 3 || beepNow === 2 || beepNow === 1)) { audio.countBeep(beepNow); lastBeepInt = beepNow; }
         if (remain <= 0 && !paused) {
           started = true;
           sim.start();
-          audio.beep(true);
+          audio.countBeep(0);
           audio.startEngine();
           countdown = 0;
         }
@@ -403,6 +462,8 @@ export default function GameCanvas(props: Props) {
           } else if (!onlineUi && ev.type === 'lanechange-blocked' && ev.carId === playerCar.id) {
             message = 'No lane-change crossover here — find the yellow chevrons!';
             messageUntil = now + 2200;
+          } else if (!onlineUi && ev.type === 'collision' && (ev.carId === playerCar.id || ev.otherId === playerCar.id)) {
+            audio.thump(0.7);
           } else if (!onlineUi && ev.type === 'reset' && ev.carId === playerCar.id) {
             message = 'Back on the slot. Go!';
             messageUntil = now + 1600;
@@ -520,6 +581,20 @@ export default function GameCanvas(props: Props) {
         while (dyaw > Math.PI) dyaw -= Math.PI * 2;
         while (dyaw < -Math.PI) dyaw += Math.PI * 2;
         for (const a of vis.frontAxles) a.rotation.y = THREE.MathUtils.clamp(dyaw * 1.6, -0.45, 0.45);
+
+        // Phased (anti-grief) cars render translucent and flickering.
+        const phased = car.phaseTimer > 0;
+        for (const rec of visualMaterials[i]) {
+          if (phased) {
+            rec.mat.transparent = true;
+            rec.mat.depthWrite = false;
+            rec.mat.opacity = rec.opacity * (0.35 + 0.3 * Math.abs(Math.sin(now * 0.02 + i * 1.7)));
+          } else {
+            rec.mat.opacity = rec.opacity;
+            rec.mat.transparent = rec.transparent;
+            rec.mat.depthWrite = true;
+          }
+        }
       });
 
       // ── Ghost playback ──
@@ -543,13 +618,19 @@ export default function GameCanvas(props: Props) {
 
       // ── Camera ──
       const camMode = CAMERA_ORDER[camIdxRef.current];
-      const focusCar = camMode === 'leader' ? sim.standings()[0] : playerCar;
+      // Spectators have no car of their own, so the new modes follow the
+      // leader for them (as `leader` mode always does); drivers follow theirs.
+      const followLeader = camMode === 'leader'
+        || (!!p.spectator && (camMode === 'table' || camMode === 'cinematic' || camMode === 'reverse'));
+      const focusCar = followLeader ? sim.standings()[0] : playerCar;
       const fIdx = cars.indexOf(focusCar);
       const fPos = displayPos[fIdx] ?? displayPos[p.playerIndex];
       const fSmp = spline.sampleAt(focusCar.s);
       const tangent = new THREE.Vector3(fSmp.tx, fSmp.ty, fSmp.tz).normalize();
       const perp = new THREE.Vector3(fSmp.px, 0, fSmp.pz).normalize();
+      const focusSpeedRatio = THREE.MathUtils.clamp(focusCar.speed / Math.max(1, focusCar.stats.topSpeed), 0, 1);
       let desired: THREE.Vector3, look: THREE.Vector3, stiffness: number;
+      let targetFov = 55;
       if (camMode === 'driver') {
         desired = fPos.clone().addScaledVector(perp, -focusCar.lateral * 0.4).add(new THREE.Vector3(0, 1.9, 0)).addScaledVector(tangent, -1.5);
         look = fPos.clone().addScaledVector(tangent, 24).add(new THREE.Vector3(0, 1.2, 0));
@@ -557,12 +638,41 @@ export default function GameCanvas(props: Props) {
         visuals[p.playerIndex].group.visible = camMode !== 'driver';
       } else {
         visuals[p.playerIndex].group.visible = true;
-        const dist = camMode === 'chase' ? 10.5 : camMode === 'broadcast' ? 15.5 : 17;
-        const height = camMode === 'chase' ? 4.2 : 8.6;
-        const side = camMode === 'chase' ? 0 : 4.6;
-        desired = fPos.clone().addScaledVector(tangent, -dist).addScaledVector(perp, side).add(new THREE.Vector3(0, height + fSmp.y * 0.35, 0));
-        look = fPos.clone().addScaledVector(tangent, camMode === 'chase' ? 12 : 7.5).add(new THREE.Vector3(0, 1, 0));
-        stiffness = camMode === 'chase' ? 5.5 : 2.6;
+        if (camMode === 'table') {
+          // Side-of-table: perpendicular from the car, on the outside of the
+          // track relative to its centroid, pulling back with speed (9u→22u).
+          const dist = 9 + (22 - 9) * focusSpeedRatio;
+          const radialDot = perp.x * (fPos.x - trackCentroid.x) + perp.z * (fPos.z - trackCentroid.z);
+          const sideSign = radialDot >= 0 ? 1 : -1;
+          desired = fPos.clone().addScaledVector(perp, sideSign * dist).add(new THREE.Vector3(0, 2.8, 0));
+          look = fPos.clone().addScaledVector(tangent, 6).add(new THREE.Vector3(0, 1, 0));
+          stiffness = 3.8;
+        } else if (camMode === 'cinematic') {
+          // Slow orbit around the focus car; radius and FOV widen with speed.
+          cineAngle += dt * 0.2;
+          const radius = 12 + 7 * focusSpeedRatio;
+          const height = 4.2 + 1.8 * focusSpeedRatio;
+          desired = fPos.clone()
+            .addScaledVector(tangent, Math.cos(cineAngle) * radius)
+            .addScaledVector(perp, Math.sin(cineAngle) * radius)
+            .add(new THREE.Vector3(0, height, 0));
+          look = fPos.clone().addScaledVector(tangent, 2).add(new THREE.Vector3(0, 1, 0));
+          stiffness = 1.8;
+          targetFov = 55 + 10 * focusSpeedRatio;
+        } else if (camMode === 'reverse') {
+          // Mounted ahead of the car on its tangent, looking back at it so
+          // trailing traffic and incidents behind are visible.
+          desired = fPos.clone().addScaledVector(tangent, 10).add(new THREE.Vector3(0, 3.4, 0));
+          look = fPos.clone().addScaledVector(tangent, -4).add(new THREE.Vector3(0, 1, 0));
+          stiffness = 4.2;
+        } else {
+          const dist = camMode === 'chase' ? 10.5 : camMode === 'broadcast' ? 15.5 : 17;
+          const height = camMode === 'chase' ? 4.2 : 8.6;
+          const side = camMode === 'chase' ? 0 : 4.6;
+          desired = fPos.clone().addScaledVector(tangent, -dist).addScaledVector(perp, side).add(new THREE.Vector3(0, height + fSmp.y * 0.35, 0));
+          look = fPos.clone().addScaledVector(tangent, camMode === 'chase' ? 12 : 7.5).add(new THREE.Vector3(0, 1, 0));
+          stiffness = camMode === 'chase' ? 5.5 : 2.6;
+        }
       }
       if (gripShake && camMode !== 'driver') {
         desired.x += (Math.random() - 0.5) * 0.25;
@@ -572,6 +682,10 @@ export default function GameCanvas(props: Props) {
       camLook.lerp(look, 1 - Math.exp(-dt * (stiffness + 4)));
       camera.position.copy(camPos);
       camera.lookAt(camLook);
+      if (Math.abs(camera.fov - targetFov) > 0.01) {
+        camera.fov = targetFov;
+        camera.updateProjectionMatrix();
+      }
 
       // ── Audio ── (silent while paused: no motor, no joint clicks)
       if (started && !finishedSent && !paused) {
@@ -606,6 +720,7 @@ export default function GameCanvas(props: Props) {
           inPitZone: spline.inPitZone(playerCar.s),
           deslothed: onlineUi ? serverDeslothed : playerCar.deslothed,
           deslotTimer: onlineUi ? (serverDeslothed ? (performance.now() - serverDeslotSince) / 1000 : 0) : playerCar.deslotTimer,
+          phasing: playerCar.phaseTimer > 0,
           lap: Math.min(p.laps, Math.max(1, playerCar.lap + 1)),
           laps: p.laps,
           position: standings.indexOf(playerCar) + 1,
@@ -618,6 +733,8 @@ export default function GameCanvas(props: Props) {
           weather: p.weather,
           penaltyTime: playerCar.penaltyTime,
           cameraMode: camMode,
+          gamepadConnected: typeof navigator !== 'undefined' && typeof navigator.getGamepads === 'function'
+            && navigator.getGamepads().some((g) => g !== null),
           standings: standings.map((c) => ({
             name: c.name, color: c.color, isPlayer: c === playerCar && !p.spectator,
             finished: c.finished,

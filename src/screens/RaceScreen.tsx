@@ -178,7 +178,7 @@ export default function RaceScreen(props: Props) {
 
       {/* top-right buttons */}
       <div className="hud-buttons">
-        <button className="hud-btn" title="Camera (C)" onClick={() => setCameraSignal((s) => s + 1)}>📷 {hud?.cameraMode ?? 'broadcast'}</button>
+        <button className="hud-btn" title="Camera (C cycle · V chase · pad X)" onClick={() => setCameraSignal((s) => s + 1)}>📷 {hud?.cameraMode ?? 'chase'}</button>
         <button className="hud-btn" title="Mute (M)" onClick={props.onToggleMute}>{props.muted ? '🔇' : '🔊'}</button>
         <button className="hud-btn" title="Pause (Esc)" onClick={() => setPaused(true)}>⏸</button>
       </div>
@@ -188,7 +188,9 @@ export default function RaceScreen(props: Props) {
         {hud?.inLaneZone && <span className="chip chip-lane">⇄ LANE CHANGE READY</span>}
         {hud?.inPitZone && <span className="chip chip-pit">{props.pitRule ? 'PIT ZONE — SLOW DOWN' : 'PIT ZONE'}</span>}
         {hud && hud.drift > 0.35 && <span className="chip" style={{ background: '#ff7a1a', color: '#1c1206' }}>🌀 DRIFT {Math.abs(Math.round(hud.slipAngle * 57.3))}° — catch it or bin it</span>}
-        {props.spectator && <span className="chip chip-pit" style={{ background: '#9b59d0', color: '#fff' }}>👁 SPECTATING — press C for camera</span>}
+        {hud?.phasing && <span className="chip" style={{ background: '#35d5ff', color: '#06202b' }}>👻 PHASING…</span>}
+        {hud?.gamepadConnected && <span className="chip" style={{ background: '#2ecc71', color: '#06210f' }}>🎮 PAD</span>}
+        {props.spectator && <span className="chip chip-pit" style={{ background: '#9b59d0', color: '#fff' }}>👁 SPECTATING — press C for camera (V = chase)</span>}
       </div>
 
       {/* bottom-left minimap + speed */}
@@ -226,7 +228,7 @@ export default function RaceScreen(props: Props) {
           </div>
           {(hud?.gripRatio ?? 0) > 0.8 && <span className="grip-warn">!</span>}
         </div>
-        <div className="controls-hint">W/↑ throttle · S/↓ brake · Space lane · R reset · C camera</div>
+        <div className="controls-hint">W/↑ throttle · S/↓ brake · Space lane · R reset · C camera · V chase cam · pad: RT/LT pedals · A lane · B reset · X camera</div>
       </div>
 
       {/* centre message */}
@@ -236,7 +238,7 @@ export default function RaceScreen(props: Props) {
       {hud?.deslothed && !results && !props.spectator && (
         <div className="deslot-overlay">
           <div className="deslot-title">💥 DESLOTTED</div>
-          <div>Press <b>R</b> / tap RESET to reset now (<b>+3s penalty</b>) — or wait {Math.max(0, 3 - hud.deslotTimer).toFixed(1)}s for a <b>free</b> auto-reset</div>
+          <div>Press <b>R</b> / pad <b>B</b> / tap RESET to reset now (<b>+3s penalty</b>) — or wait {Math.max(0, 3 - hud.deslotTimer).toFixed(1)}s for a <b>free</b> auto-reset</div>
         </div>
       )}
 
@@ -282,7 +284,7 @@ export default function RaceScreen(props: Props) {
               {results.spectator ? 'You watched this one from the gantry.' : <>Best lap {fmtTime(results.playerBestLap)} · You earned <b>◆ {creditsEarned}</b> credits</>}
             </div>
             <table className="results-table">
-              <thead><tr><th>#</th><th>Driver</th><th>Time</th><th>Best lap</th><th>Crashes</th><th>Pen.</th></tr></thead>
+              <thead><tr><th>#</th><th>Driver</th><th>Time</th><th>Best lap</th><th>Hits</th><th>Deslots</th><th>Pen.</th></tr></thead>
               <tbody>
                 {results.rows.map((r) => (
                   <tr key={r.position} className={r.isPlayer ? 'me' : ''}>
@@ -290,6 +292,7 @@ export default function RaceScreen(props: Props) {
                     <td><span className="standing-dot" style={{ background: r.color }} /> {r.name}{r.isPlayer ? ' (you)' : ''}</td>
                     <td>{r.dnf ? 'DNF' : fmtTime(r.finishTime)}</td>
                     <td>{fmtTime(r.bestLap)}</td>
+                    <td>{r.collisions}</td>
                     <td>{r.deslots}</td>
                     <td>{r.penalty > 0 ? `+${r.penalty}s` : '—'}</td>
                   </tr>

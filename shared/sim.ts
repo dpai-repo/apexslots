@@ -92,7 +92,9 @@ export type SimEvent =
   | { type: 'lanechange-blocked'; carId: string }
   | { type: 'lap'; carId: string; lap: number; lapTime: number }
   | { type: 'finish'; carId: string; position: number }
-  | { type: 'dnf'; carId: string };
+  | { type: 'dnf'; carId: string }
+  | { type: 'collision'; carId: string; otherId: string }
+  | { type: 'phasing'; carId: string; otherId: string };
 
 export interface CarState {
   id: string;
@@ -123,6 +125,9 @@ export interface CarState {
   finishTime: number | null;
   finishPosition: number | null;
   deslotCount: number;
+  collisionCount: number; // real contacts (phasing pass-throughs never count)
+  phaseTimer: number;     // >0: intangible anti-grief phasing (seconds left)
+  contactCooldowns: Record<string, number>; // per-other-car seconds until a new touch counts again
   penaltyTime: number;  // accumulated penalties (seconds) added to total time
   pitIllegalTime: number; // time spent speeding in the pit zone
   pitVisitedThisLap: boolean;
@@ -139,6 +144,17 @@ export const WEATHER_GRIP: Record<RaceConfig['weather'], number> = { dry: 1, wet
 export const PIT_SPEED_LIMIT = 9; // world units/s inside the pit zone
 export const DESLOT_AUTO_RESET = 3; // seconds (spec §2.1)
 export const MAX_SLIP = 0.55; // rad (~31°) — full opposite-lock drift
+
+// ── Car-to-car contact (spline space) ───────────────────────────────────────
+// Footprint ~4.0u long × ~1.8u wide (src/game/buildCar.ts): centres overlap
+// longitudinally below CAR_LENGTH, laterally below COLLISION_LATERAL.
+export const CAR_LENGTH = 4.0;
+export const CAR_WIDTH = 1.8;
+export const COLLISION_LATERAL = 1.6; // |Δlateral| under this = bodies overlap
+export const COLLISION_COOLDOWN = 1.0; // s per pair: one touch counts once
+export const PHASING_DURATION = 0.9; // s intangible on an imminent high-speed hit
+export const PHASING_CLOSING_SPEED = 14; // u/s closing speed that triggers phasing
+export const PHASING_TTC = 0.45; // s time-to-contact that triggers phasing
 
 let carCounter = 0;
 
@@ -172,7 +188,8 @@ export class RaceSim {
       throttle: 0, deslothed: false, deslotTimer: 0, gripRatio: 0, slipAngle: 0, drift: 0, deslotEnergy: 0,
       lap: -1, lapStart: 0, lastLapTime: null, bestLapTime: null,
       finished: false, dnf: false, finishTime: null, finishPosition: null,
-      deslotCount: 0, penaltyTime: 0, pitIllegalTime: 0, pitVisitedThisLap: false, wrongWay: false,
+      deslotCount: 0, collisionCount: 0, phaseTimer: 0, contactCooldowns: {},
+      penaltyTime: 0, pitIllegalTime: 0, pitVisitedThisLap: false, wrongWay: false,
     };
     this.cars.push(car);
     return car;
@@ -230,6 +247,8 @@ export class RaceSim {
     car.deslotEnergy = 0;
     car.speed = 0;
     car.throttle = 0;
+    car.phaseTimer = 0;
+    car.contactCooldowns = {};
     if (penalize) car.penaltyTime += 3;
     // Respawn snapped to the centre of its lane at the nearest spline point
     // slightly behind where it left the road — but never back across the
@@ -253,6 +272,16 @@ export class RaceSim {
     this.time += dt;
     const L = this.spline.length;
     const gripWeather = WEATHER_GRIP[this.config.weather];
+
+    // Decay phasing / contact-cooldown timers (all cars, before anyone moves).
+    for (const car of this.cars) {
+      if (car.phaseTimer > 0) car.phaseTimer = Math.max(0, car.phaseTimer - dt);
+      for (const otherId of Object.keys(car.contactCooldowns)) {
+        const left = car.contactCooldowns[otherId] - dt;
+        if (left <= 0) delete car.contactCooldowns[otherId];
+        else car.contactCooldowns[otherId] = left;
+      }
+    }
 
     for (const car of this.cars) {
       const input = inputs.get(car.id) ?? IDLE_INPUT;
@@ -387,6 +416,7 @@ export class RaceSim {
         if (car.deslotEnergy >= energyThreshold) {
           car.deslothed = true;
           car.deslotTimer = 0;
+          car.phaseTimer = 0;
           car.deslotCount++;
           car.deslotEnergy = 0;
           this.events.push({ type: 'deslot', carId: car.id });
@@ -427,7 +457,99 @@ export class RaceSim {
       }
     }
 
+    this.resolveContacts();
+
     if (this.cars.every((c) => c.finished || c.dnf)) this.finished = true;
+  }
+
+  /**
+   * Car-to-car contact in spline space: wrapped longitudinal gap from the
+   * unwrapped `s` values (so a bridge crossing far apart in `s` never hits)
+   * and lateral overlap. Deslotted/finished/DNF cars are excluded. Rear-end
+   * contact clamps the trailer to the leader (small momentum transfer on
+   * the counted touch); side-swipes during a lane change scrub both cars.
+   * An imminent high-speed rear-end instead phases the trailing car out
+   * (anti-grief): it passes through intangible, with no count and no
+   * speed teleport — `s` is only ever integrated, never snapped.
+   */
+  private resolveContacts() {
+    const L = this.spline.length;
+    const wrap = (d: number) => {
+      let w = ((d % L) + L) % L;
+      if (w > L / 2) w -= L;
+      return w;
+    };
+    for (let i = 0; i < this.cars.length; i++) {
+      for (let j = i + 1; j < this.cars.length; j++) {
+        const a = this.cars[i], b = this.cars[j];
+        if (a.deslothed || b.deslothed || a.finished || b.finished || a.dnf || b.dnf) continue;
+        const signed = wrap(b.s - a.s); // >0: b ahead of a
+        const gap = Math.abs(signed);
+        const lat = Math.abs(a.lateral - b.lateral);
+        if (lat >= COLLISION_LATERAL) continue;
+        const trailer = signed >= 0 ? a : b;
+        const leader = signed >= 0 ? b : a;
+
+        // A phased car is intangible: no resolution, no count. It turns
+        // solid again once safely past, clear laterally, or no longer
+        // closing imminently with a safe gap ahead of it.
+        const phasedCar = trailer.phaseTimer > 0 ? trailer : leader.phaseTimer > 0 ? leader : null;
+        if (phasedCar) {
+          const other = phasedCar === trailer ? leader : trailer;
+          const rel = wrap(other.s - phasedCar.s); // >0: other ahead of the phased car
+          const closingNow = phasedCar.speed - other.speed;
+          const safeAhead = rel > CAR_LENGTH
+            && (closingNow <= PHASING_CLOSING_SPEED || (rel - CAR_LENGTH) / closingNow >= PHASING_TTC);
+          if (rel < -CAR_LENGTH || safeAhead) phasedCar.phaseTimer = 0;
+          continue;
+        }
+
+        const closing = trailer.speed - leader.speed;
+
+        // Anti-grief phasing: only the trailing/attacker car phases, and
+        // only on a genuinely imminent high-speed hit.
+        if (closing > PHASING_CLOSING_SPEED) {
+          const ttc = (gap - CAR_LENGTH) / closing; // negative when already overlapping
+          if (ttc < PHASING_TTC) {
+            trailer.phaseTimer = PHASING_DURATION;
+            this.events.push({ type: 'phasing', carId: trailer.id, otherId: leader.id });
+            continue;
+          }
+        }
+        if (gap >= CAR_LENGTH) continue; // no overlap yet
+
+        const sideSwipe = lat >= 0.9 || trailer.laneT < 1 || leader.laneT < 1;
+        const cooldown = Math.max(
+          trailer.contactCooldowns[leader.id] ?? 0,
+          leader.contactCooldowns[trailer.id] ?? 0,
+        );
+        if (cooldown <= 0) {
+          trailer.collisionCount++;
+          leader.collisionCount++;
+          trailer.contactCooldowns[leader.id] = COLLISION_COOLDOWN;
+          leader.contactCooldowns[trailer.id] = COLLISION_COOLDOWN;
+          this.events.push({ type: 'collision', carId: trailer.id, otherId: leader.id });
+          if (sideSwipe) {
+            trailer.speed *= 0.85;
+            leader.speed *= 0.85;
+          } else if (closing > 0) {
+            // Small momentum transfer to the leader, scrubbed off the trailer.
+            leader.speed = Math.min(leader.stats.topSpeed * 1.05, leader.speed + closing * 0.25);
+            trailer.speed -= closing * 0.5;
+          }
+        } else {
+          // Still overlapping: refresh the cooldown so one continuous touch
+          // counts once — it must separate before a new touch can count.
+          trailer.contactCooldowns[leader.id] = COLLISION_COOLDOWN;
+          leader.contactCooldowns[trailer.id] = COLLISION_COOLDOWN;
+        }
+        // Every overlapping step (counted or cooling down): never let the
+        // trailer drive through the leader at low speed.
+        if (!sideSwipe && trailer.speed > leader.speed + 0.5) {
+          trailer.speed = leader.speed + 0.5;
+        }
+      }
+    }
   }
 
   drainEvents(): SimEvent[] {
@@ -445,6 +567,7 @@ export class RaceSim {
       deslothed: c.deslothed, lap: c.lap, finished: c.finished, dnf: c.dnf,
       finishTime: c.finishTime, finishPosition: c.finishPosition, penaltyTime: c.penaltyTime,
       bestLapTime: c.bestLapTime, lastLapTime: c.lastLapTime, deslotCount: c.deslotCount,
+      collisionCount: c.collisionCount, phaseTimer: c.phaseTimer,
       gripRatio: c.gripRatio, throttle: c.throttle,
       slipAngle: c.slipAngle, drift: c.drift, deslotEnergy: c.deslotEnergy,
     }));
@@ -461,6 +584,8 @@ export class RaceSim {
     car.penaltyTime = snap.penaltyTime; car.bestLapTime = snap.bestLapTime;
     car.lastLapTime = snap.lastLapTime ?? null;
     car.deslotCount = snap.deslotCount; car.gripRatio = snap.gripRatio;
+    car.collisionCount = snap.collisionCount ?? 0;
+    car.phaseTimer = snap.phaseTimer ?? 0;
     car.slipAngle = snap.slipAngle ?? 0;
     car.drift = snap.drift ?? Math.min(1, Math.abs(car.slipAngle) / MAX_SLIP);
     car.deslotEnergy = snap.deslotEnergy ?? 0;

@@ -2,7 +2,7 @@ import { CarStats } from '../../shared/sim.js';
 
 export type RaceMode = 'quick' | 'timetrial' | 'gp' | 'custom' | 'online';
 export type Weather = 'dry' | 'wet' | 'storm';
-export type CameraMode = 'broadcast' | 'chase' | 'driver' | 'leader';
+export type CameraMode = 'broadcast' | 'chase' | 'driver' | 'leader' | 'table' | 'cinematic' | 'reverse';
 
 export interface RacerSetup {
   name: string;
@@ -34,6 +34,7 @@ export interface HudState {
   inPitZone: boolean;
   deslothed: boolean;
   deslotTimer: number;
+  phasing: boolean; // anti-grief phasing active on the player car
   lap: number; // 1-based display lap
   laps: number;
   position: number;
@@ -48,6 +49,7 @@ export interface HudState {
   standings: StandingRow[];
   penaltyTime: number;
   cameraMode: CameraMode;
+  gamepadConnected: boolean; // a gamepad is present (polled for the HUD chip)
 }
 
 export interface RaceResultRow {
@@ -57,6 +59,7 @@ export interface RaceResultRow {
   finishTime: number | null;
   bestLap: number | null;
   deslots: number;
+  collisions: number; // real contacts (phasing pass-throughs excluded)
   penalty: number;
   position: number;
   finished?: boolean;
