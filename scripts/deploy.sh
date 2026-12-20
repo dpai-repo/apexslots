@@ -503,10 +503,14 @@ apply_nginx() {
   $SUDO mkdir -p "$snippet_dir"
   $SUDO install -m 0644 "$tmp" "$snippet_path"; rm -f "$tmp"
 
-  local confdir=/etc/nginx/sites-enabled
-  [ -d "$confdir" ] || confdir=/etc/nginx/conf.d
+  # Search BOTH config dirs: the block that actually wins for a server_name on
+  # a given listen socket may live in conf.d while sites-enabled holds another
+  # copy — editing only one leaves /socket.io/ unproxied (nginx 404).
+  local confdirs=()
+  [ -d /etc/nginx/sites-enabled ] && confdirs+=(/etc/nginx/sites-enabled)
+  [ -d /etc/nginx/conf.d ] && confdirs+=(/etc/nginx/conf.d)
   local existing_files=""
-  existing_files="$(grep -rl "server_name[^;]*\b$DOMAIN\b" "$confdir" 2>/dev/null || true)"
+  [ ${#confdirs[@]} -gt 0 ] && existing_files="$(grep -rl "server_name[^;]*\b$DOMAIN\b" "${confdirs[@]}" 2>/dev/null | sort -u || true)"
   if [ -n "$existing_files" ]; then
     local f bak out
     for f in $existing_files; do
@@ -540,11 +544,23 @@ verify() {
   wait_for_health
   local scheme=80 port=80
   have_cert && { scheme=https; port=443; }
+  local site_ok=0
   if curl -s --resolve "$DOMAIN:$port:127.0.0.1" -o /dev/null -w '%{http_code}' "http${scheme:+s}://$DOMAIN/$APP_PATH/" 2>/dev/null | grep -q '^200$' \
      || curl -sk --resolve "$DOMAIN:$port:127.0.0.1" "http${scheme:+s}://$DOMAIN/$APP_PATH/" 2>/dev/null | grep -q 'id="root"'; then
+    site_ok=1
     log "site answers at http${scheme:+s}://$DOMAIN/$APP_PATH/"
   else
     warn "could not verify http${scheme:+s}://$DOMAIN/$APP_PATH/ locally (--resolve to 127.0.0.1 failed) — check DNS/firewall, then open the URL in a browser"
+  fi
+  # The proxy is the part that silently breaks (wrong server block wins → nginx
+  # 404 while the static site still serves fine), so probe it explicitly: a
+  # real Socket.io polling handshake returns a session id.
+  if curl -sk --resolve "$DOMAIN:$port:127.0.0.1" "http${scheme:+s}://$DOMAIN/socket.io/?EIO=4&transport=polling" 2>/dev/null | grep -q '"sid"'; then
+    log "socket.io answers through the proxy at http${scheme:+s}://$DOMAIN/socket.io/"
+  elif [ "$site_ok" = 1 ]; then
+    die "site serves but /socket.io/ does not reach the game server through the proxy — check which server block actually wins: sudo nginx -T | grep -nE 'listen|server_name|apexslots' (the snippet must be included in the :443 (or serving) block for $DOMAIN)"
+  else
+    warn "could not verify /socket.io/ through the proxy either (site itself unreachable locally — see warning above)"
   fi
 }
 
