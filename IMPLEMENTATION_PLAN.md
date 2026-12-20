@@ -16,7 +16,7 @@
 | 3 | Additional cameras | P2 | S–M | 0 (parallel with 1) | ☑ |
 | 4 | Grand Prix championship + pit-lane enforcement | P1 | L | 1 | ☑ |
 | 5 | Audio refinement pass | P3 | M | 0, 1, 2 | ☑ |
-| 6 | Track accessories (parked cars, tyre stacks) | P3 | M | 4 (pit anchors; rest parallel-safe) | ☐ |
+| 6 | Track accessories (parked cars, tyre stacks) | P3 | M | 4 (pit anchors; rest parallel-safe) | ☑ |
 | 7 | Track Hub submission backend (moderation/ratings/admin) | P3 | L | 0 only | ☐ |
 
 Execution order is by priority/dependency, not the order features were
@@ -428,6 +428,37 @@ tyre stacks at corners.
 **Acceptance:** build; visual check on all 7 officials — no prop/track or
 prop/prop intersection (including elevated sections); deterministic across
 reloads.
+
+**Completed 2026-12-20:** placement registry inside `buildTrackScene`
+(oriented boxes + `footprintClear(x, z, yaw, hw, hd, margin)` testing
+centreline samples at any height — desk props under elevated decks count
+as blocked, which also covers spectator roofs taller than one level —
+plus 2D SAT against registered boxes). Spectator stands register their
+offset 13.6×5.6 footprint (base centre sits 1.2u away from the group
+origin) and the old `<9` / `<6.2` centre-distance checks are gone;
+gantry posts register too, and trees now footprint-test/register as well.
+Parked cars are groups of 2–3 in parallel rows (size, third-car side and
+colours from an FNV-1a hash of the track id): pit-zone mid first (skipped
+cleanly when `pitZones` is empty), then a start-straight pocket found by
+scanning straight ground-level samples outward from 8u before the line —
+infield side first, increasing lateral offsets, whole-group clearance or
+nothing. Every official gets at least one group (Banks GP's pit spot is
+boxed in by neighbouring strands, so its start-straight group is the one
+placed); 2–6 cars per track. Tyre stacks (3 tori, red/white/red) sit at
+local maxima of `|signedCurvature|` above 0.04 (R3 peaks ≈0.049), outside
+the bend, `sample.y < 0.5`, ≥30u apart, cap 8 — 5–8 per official. One
+deviation: stack centres are at `CURB_HALF + radius + 0.5`
+(≈ ROAD_HALF + 1.85) rather than ROAD_HALF + ~1.2, so the stack clears
+the curb and the banked skirt instead of straddling it (the skirt at a
+ground-level bend rises above tyre height). Verified: `typecheck`,
+`test:sim`, `build`; an independent headless verifier extracted every
+prop footprint from the built scene graph for all 7 officials and
+re-checked prop/track (any height) and prop/prop overlap from scratch —
+clean, and identical across double builds; top-down screenshots of all
+7 officials plus iso/zoom views (temporary harness, removed) show no
+clipping. Pre-existing exceptions left alone: support pillars under
+their decks, the intentionally stacked books, and a fixed gantry post
+on Plan 1 over a neighbouring strand's curb.
 
 ---
 

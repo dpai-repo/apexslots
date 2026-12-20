@@ -13,6 +13,38 @@ function bankY(s: Sample, lateral: number): number {
   return s.y - (lateral - pivot) * Math.tan(s.bankAngle);
 }
 
+/** Oriented footprint (XZ) of a placed prop: centre, yaw (object rotation.y), half-extents along local X/Z. */
+interface OrientedBox { x: number; z: number; yaw: number; hw: number; hd: number; }
+
+/** Local X/Z axes of a yawed box in world XZ: +X → (cos, −sin), +Z → (sin, cos) under rotation.y. */
+function boxAxes(yaw: number): { ux: number; uz: number; vx: number; vz: number } {
+  return { ux: Math.cos(yaw), uz: -Math.sin(yaw), vx: Math.sin(yaw), vz: Math.cos(yaw) };
+}
+
+/** 2D SAT overlap of two oriented boxes; `margin` expands box `a` only. */
+function orientedBoxesOverlap(a: OrientedBox, b: OrientedBox, margin = 0): boolean {
+  const A = boxAxes(a.yaw), B = boxAxes(b.yaw);
+  const dx = b.x - a.x, dz = b.z - a.z;
+  const axes = [
+    [A.ux, A.uz], [A.vx, A.vz], [B.ux, B.uz], [B.vx, B.vz],
+  ] as const;
+  for (const [ax, az] of axes) {
+    const ra = (a.hw + margin) * Math.abs(ax * A.ux + az * A.uz) + (a.hd + margin) * Math.abs(ax * A.vx + az * A.vz);
+    const rb = b.hw * Math.abs(ax * B.ux + az * B.uz) + b.hd * Math.abs(ax * B.vx + az * B.vz);
+    if (Math.abs(dx * ax + dz * az) > ra + rb) return false;
+  }
+  return true;
+}
+
+/** Distance from a point to an oriented box in XZ (0 when inside). */
+function pointToBoxDistance(px: number, pz: number, box: OrientedBox): number {
+  const { ux, uz, vx, vz } = boxAxes(box.yaw);
+  const dx = px - box.x, dz = pz - box.z;
+  const lx = Math.abs(dx * ux + dz * uz) - box.hw;
+  const lz = Math.abs(dx * vx + dz * vz) - box.hd;
+  return Math.hypot(Math.max(lx, 0), Math.max(lz, 0));
+}
+
 function woodTexture(): THREE.Texture {
   const c = document.createElement('canvas');
   c.width = c.height = 512;
@@ -116,6 +148,32 @@ export function buildTrackScene(def: TrackDefinition, spline: TrackSpline): Trac
   const cx = (minX + maxX) / 2, cz = (minZ + maxZ) / 2;
   const tableW = (maxX - minX) + 56;
   const tableD = (maxZ - minZ) + 44;
+
+  // ── Placement registry: every accessory prop registers its oriented XZ
+  // footprint so later props test against earlier ones (no prop/prop clips).
+  // footprintClear tests the candidate box (+ margin) against the track —
+  // every centreline sample at ANY height (a table prop under an elevated
+  // deck still collides with it in plan when the deck is in the footprint,
+  // and spectator roofs are taller than one level) — and against all
+  // registered boxes via SAT. A centreline sample is inside the road strip
+  // when its distance to the box is < CURB_HALF (+ margin). ──
+  const placedBoxes: OrientedBox[] = [];
+  const registerBox = (box: OrientedBox): OrientedBox => { placedBoxes.push(box); return box; };
+  const footprintClear = (x: number, z: number, yaw: number, hw: number, hd: number, margin: number): boolean => {
+    const box: OrientedBox = { x, z, yaw, hw, hd };
+    const trackR = CURB_HALF + margin;
+    const broad = Math.hypot(hw, hd) + trackR;
+    for (let i = 0; i < m; i++) {
+      const o = samples[i];
+      const dx = o.x - x, dz = o.z - z;
+      if (dx * dx + dz * dz > broad * broad) continue;
+      if (pointToBoxDistance(o.x, o.z, box) < trackR) return false;
+    }
+    for (const other of placedBoxes) {
+      if (orientedBoxesOverlap(box, other, margin)) return false;
+    }
+    return true;
+  };
 
   // ── The wooden table the set sits on (macro-photography diorama) ──
   const wood = woodTexture();
@@ -246,11 +304,15 @@ export function buildTrackScene(def: TrackDefinition, spline: TrackSpline): Trac
 
   const gantry = new THREE.Group();
   const postMat = new THREE.MeshStandardMaterial({ color: '#2b2f36', roughness: 0.5, metalness: 0.6 });
+  const gantryUx = Math.cos(heading0), gantryUz = -Math.sin(heading0); // gantry-local +X in world XZ
   for (const sx of [-1, 1]) {
     const post = new THREE.Mesh(new THREE.BoxGeometry(0.5, 7.5, 0.5), postMat);
     post.position.set(sx * (ROAD_HALF + 1.4), 3.75, 0);
     post.castShadow = true;
     gantry.add(post);
+    // Fixed infrastructure: register so accessory props keep clear of the posts.
+    const off = sx * (ROAD_HALF + 1.4);
+    registerBox({ x: s0.x + gantryUx * off, z: s0.z + gantryUz * off, yaw: heading0, hw: 0.25, hd: 0.25 });
   }
   const banner = new THREE.Mesh(
     new THREE.BoxGeometry((ROAD_HALF + 1.4) * 2, 1.6, 0.3),
@@ -320,48 +382,171 @@ export function buildTrackScene(def: TrackDefinition, spline: TrackSpline): Trac
   };
   {
     const startSmp = spline.sampleAt(spline.length - 8);
-    const startIdx = Math.round((spline.length - 8) / spline.spacing);
     for (const side of [-1, 1]) {
       const px = startSmp.x + startSmp.px * side * (ROAD_HALF + 4.3);
       const pz = startSmp.z + startSmp.pz * side * (ROAD_HALF + 4.3);
       if (px < minX - 24 || px > maxX + 24 || pz < minZ - 19 || pz > maxZ + 19) continue; // off the table
-      let blocked = false;
-      for (let idx = 0; idx < m && !blocked; idx += 3) {
-        const circIdx = Math.min(Math.abs(idx - startIdx), m - Math.abs(idx - startIdx));
-        if (circIdx <= 36) continue; // the start segment itself
-        const o = samples[idx];
-        if (Math.hypot(o.x - px, o.z - pz) < 9) blocked = true;
-      }
-      if (blocked) continue;
+      const yaw = Math.atan2(-startSmp.px * side, -startSmp.pz * side);
+      // The stand's base (13.6×5.6) sits at local z=-1.2 — away from the
+      // track — so its footprint centre is offset 1.2u further out along the
+      // perpendicular, not centred on the group origin.
+      const bx = px + startSmp.px * side * 1.2;
+      const bz = pz + startSmp.pz * side * 1.2;
+      if (!footprintClear(bx, bz, yaw, 6.8, 2.8, 0.6)) continue;
       const box = buildSpectatorBox();
       box.position.set(px, 0, pz);
-      box.rotation.y = Math.atan2(-startSmp.px * side, -startSmp.pz * side);
+      box.rotation.y = yaw;
       group.add(box);
+      registerBox({ x: bx, z: bz, yaw, hw: 6.8, hd: 2.8 });
     }
   }
 
-  // ── Paddock: parked cars beside the start straight (only where the
-  // footprint is clear of every strand of track). ──
+  // ── Paddock: parked-car groups in priority order — (1) beside the pit
+  // zone, (2) infield pockets by the start straight found by scanning.
+  // A group is 2–3 cars in parallel rows (size / third-car side / colours
+  // seeded by a hash of the track id — no Math.random for layout). Every
+  // car footprint must clear the track (any height) and all registered
+  // props (spectator stands, gantry posts, earlier cars in the group). ──
   {
     const parkedCols = ['#e3402e', '#2e7fe3', '#f2b705', '#37b24d'];
     const parkedBodies = ['studio-gt', 'dtm', 'groupc', 'classic-f1'];
-    for (let k = 0; k < 4; k++) {
-      const sDistKm = spline.length - 15 + k * 4.6; // beside the starting straight, before the line
-      const s = spline.sampleAt(sDistKm);
-      const lat = -(ROAD_HALF + 3.1); // left of the start straight, on the table
-      const px = s.x + s.px * lat;
-      const pz = s.z + s.pz * lat;
-      if (px < minX - 22 || px > maxX + 22 || pz < minZ - 17 || pz > maxZ + 17) continue;
-      let blocked = false;
-      for (let idx = 0; idx < m && !blocked; idx += 3) {
-        const o = samples[idx];
-        if (Math.hypot(o.x - px, o.z - pz) < 6.2) blocked = true;
+    const CAR_HW = 1.05, CAR_HD = 2.2; // covers every parked body incl. wings/splitters
+    const ROW_GAP = 2.7, COL_GAP = 5.0; // → 0.6u air between footprints in a row/column
+    let seed = 2166136261 >>> 0; // FNV-1a over the track id
+    const seedStr = def.id || def.name || 'track';
+    for (let i = 0; i < seedStr.length; i++) { seed ^= seedStr.charCodeAt(i); seed = Math.imul(seed, 16777619); }
+    seed >>>= 0;
+    let parkedPlaced = 0;
+
+    interface CarSpot { x: number; z: number }
+    const tryPlaceGroup = (anchor: Sample, side: number, baseLat: number, groupIndex: number): boolean => {
+      const size = 2 + ((seed >> (groupIndex * 2)) & 1); // 2 or 3 cars
+      const thirdAhead = ((seed >> (groupIndex * 2 + 1)) & 1) === 0;
+      const tLen = Math.hypot(anchor.tx, anchor.tz) || 1;
+      const tx = anchor.tx / tLen, tz = anchor.tz / tLen;
+      const yaw = Math.atan2(tx, tz);
+      const offsets: Array<{ long: number; row: number }> = [
+        { long: 0, row: 0 },
+        { long: 0, row: 1 },
+        ...(size === 3 ? [{ long: thirdAhead ? COL_GAP : -COL_GAP, row: 0 }] : []),
+      ];
+      const spots: CarSpot[] = offsets.map((o) => ({
+        x: anchor.x + tx * o.long + anchor.px * side * (baseLat + o.row * ROW_GAP),
+        z: anchor.z + tz * o.long + anchor.pz * side * (baseLat + o.row * ROW_GAP),
+      }));
+      for (const s of spots) {
+        if (s.x < minX - 22 || s.x > maxX + 22 || s.z < minZ - 17 || s.z > maxZ + 17) return false; // off the table
       }
-      if (blocked) continue;
-      const parked = buildCarMesh(parkedBodies[k], parkedCols[k], k + 1);
-      parked.group.position.set(px, 0.02, pz);
-      parked.group.rotation.y = Math.atan2(s.tx, s.tz);
-      group.add(parked.group);
+      const saved = placedBoxes.length;
+      for (const s of spots) {
+        if (!footprintClear(s.x, s.z, yaw, CAR_HW, CAR_HD, 0.4)) { placedBoxes.length = saved; return false; }
+        registerBox({ x: s.x, z: s.z, yaw, hw: CAR_HW, hd: CAR_HD });
+      }
+      for (const s of spots) {
+        const idx = (seed + parkedPlaced) % parkedBodies.length;
+        const parked = buildCarMesh(parkedBodies[idx], parkedCols[idx], (parkedPlaced % 9) + 1);
+        parked.group.position.set(s.x, 0.02, s.z);
+        parked.group.rotation.y = yaw;
+        group.add(parked.group);
+        parkedPlaced++;
+      }
+      return true;
+    };
+
+    const tryGroupAt = (anchor: Sample, groupIndex: number): boolean => {
+      // Prefer the infield side (toward the track-bounds centre), then the
+      // other side, at increasing distance from the centreline.
+      const infield = anchor.px * (cx - anchor.x) + anchor.pz * (cz - anchor.z) >= 0 ? 1 : -1;
+      for (const lat of [6.8, 8.4, 10.0]) {
+        for (const side of [infield, -infield]) {
+          if (tryPlaceGroup(anchor, side, lat, groupIndex)) return true;
+        }
+      }
+      return false;
+    };
+
+    // 1) Pit-zone mid anchor (skipped cleanly when a track has no pit zone).
+    for (const zone of spline.pitZones) {
+      const len = zoneLength(zone, spline.length);
+      if (len <= 0) continue;
+      if (tryGroupAt(spline.sampleAt(mod(zone.start + len / 2, spline.length)), 0)) break;
+    }
+
+    // 2) Start-straight pockets: scan straight, ground-level samples outward
+    // from the old paddock spot (8u before the line) for the first pocket
+    // where a whole group clears — stands/other strands block most of the
+    // straight itself, so the scan continues along the approach past them.
+    {
+      let placedStart = false;
+      for (let d = 0; d <= 36 && !placedStart; d += 3) {
+        const candidates = d === 0
+          ? [spline.length - 8]
+          : [spline.length - 8 - d, spline.length - 8 + d];
+        for (const sDist of candidates) {
+          const anchor = spline.sampleAt(mod(sDist, spline.length));
+          if (Math.abs(anchor.signedCurvature) >= 0.02 || anchor.y >= 0.5) continue;
+          if (tryGroupAt(anchor, 1)) { placedStart = true; break; }
+        }
+      }
+    }
+  }
+
+  // ── Tyre stacks: local maxima of |signedCurvature| above a threshold,
+  // on the outside of the bend at ground level (never on bridges), ≥30u of
+  // arc apart, at most 8. The centre sits CURB_HALF + stack radius + 0.5
+  // outside the centreline so the stack clears the curb/skirt entirely
+  // (the banked skirt at a ground-level bend rises well above tyre height).
+  // +perp is the inside of a right-hand bend, so outside = −sign(κ)·perp. ──
+  {
+    const TYRE_RING = 0.42, TYRE_TUBE = 0.18;
+    const TYRE_R = TYRE_RING + TYRE_TUBE; // 0.6 outer radius
+    const TYRE_THRESHOLD = 0.04; // R3 sweepers peak ≈0.049, R2 ≈0.074, R1 ≈0.159
+    const tyreGeo = new THREE.TorusGeometry(TYRE_RING, TYRE_TUBE, 10, 20);
+    const tyreMats = [
+      new THREE.MeshStandardMaterial({ color: '#c93a2c', roughness: 0.75 }),
+      new THREE.MeshStandardMaterial({ color: '#ece7da', roughness: 0.75 }),
+    ];
+    const win = Math.max(3, Math.round(6 / spline.spacing)); // ±~6u local-max window
+    const absK = samples.map((s) => Math.abs(s.signedCurvature));
+    const peaks: number[] = [];
+    for (let i = 0; i < m; i++) {
+      if (absK[i] < TYRE_THRESHOLD) continue;
+      let isMax = true;
+      for (let d = -win; d <= win; d++) {
+        if (absK[(i + d + m) % m] > absK[i]) { isMax = false; break; }
+      }
+      if (isMax) peaks.push(i);
+    }
+    peaks.sort((a, b) => absK[b] - absK[a] || a - b); // strongest bends first, deterministic
+    const placedS: number[] = [];
+    for (const i of peaks) {
+      if (placedS.length >= 8) break;
+      const s = samples[i];
+      if (s.y >= 0.5) continue; // ground level only — not on bridges/elevated bends
+      const sDist = i * spline.spacing;
+      if (placedS.some((p) => { const d = Math.abs(p - sDist); return Math.min(d, spline.length - d) < 30; })) continue;
+      const outside = -Math.sign(s.signedCurvature);
+      if (outside === 0) continue;
+      const lat = outside * (CURB_HALF + TYRE_R + 0.5);
+      const x = s.x + s.px * lat;
+      const z = s.z + s.pz * lat;
+      const tLen = Math.hypot(s.tx, s.tz) || 1;
+      const yaw = Math.atan2(s.tx / tLen, s.tz / tLen);
+      if (!footprintClear(x, z, yaw, TYRE_R, TYRE_R, 0.3)) continue;
+      const stack = new THREE.Group();
+      for (let t = 0; t < 3; t++) {
+        const tyre = new THREE.Mesh(tyreGeo, tyreMats[t % 2]); // red / white / red
+        tyre.rotation.x = Math.PI / 2;
+        tyre.position.y = TYRE_TUBE + t * TYRE_TUBE * 2 * 0.92;
+        tyre.castShadow = true;
+        tyre.receiveShadow = true;
+        stack.add(tyre);
+      }
+      stack.position.set(x, 0, z);
+      stack.rotation.y = yaw;
+      group.add(stack);
+      registerBox({ x, z, yaw, hw: TYRE_R, hd: TYRE_R });
+      placedS.push(sDist);
     }
   }
 
@@ -470,13 +655,10 @@ export function buildTrackScene(def: TrackDefinition, spline: TrackSpline): Trac
     const x = s.x + s.px * off * side, z = s.z + s.pz * off * side;
     if (x < minX - 2 || x > maxX + 2 || z < minZ - 2 || z > maxZ + 2) continue;
     // Keep well clear of the road at ANY height (trees sit on the table,
-    // never on an elevated deck or under a bridge).
-    let ok = true;
-    for (let j = 0; j < m && ok; j += 4) {
-      const o = samples[j];
-      if (Math.hypot(o.x - x, o.z - z) < 6.5) ok = false;
-    }
-    if (!ok) continue;
+    // never on an elevated deck or under a bridge) and of every registered
+    // prop (stands, parked cars, tyre stacks, earlier trees). The cone
+    // base radius is at most ~1.6, so a 1.6 half-extent box covers it.
+    if (!footprintClear(x, z, 0, 1.6, 1.6, 0.3)) continue;
     const tree = new THREE.Group();
     const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.2, 1.1, 6), trunkMat);
     trunk.position.y = 0.55;
@@ -487,6 +669,7 @@ export function buildTrackScene(def: TrackDefinition, spline: TrackSpline): Trac
     tree.add(trunk, cone);
     tree.position.set(x, 0, z); // always rooted on the table
     group.add(tree);
+    registerBox({ x, z, yaw: 0, hw: 1.6, hd: 1.6 });
   }
 
   // Banked-curve tinting (extra-grip zones)
