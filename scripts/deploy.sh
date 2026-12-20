@@ -510,11 +510,14 @@ apply_nginx() {
   [ -d /etc/nginx/sites-enabled ] && confdirs+=(/etc/nginx/sites-enabled)
   [ -d /etc/nginx/conf.d ] && confdirs+=(/etc/nginx/conf.d)
   local existing_files=""
-  [ ${#confdirs[@]} -gt 0 ] && existing_files="$(grep -rl "server_name[^;]*\b$DOMAIN\b" "${confdirs[@]}" 2>/dev/null | sort -u || true)"
+  [ ${#confdirs[@]} -gt 0 ] && existing_files="$(grep -rl "server_name[^;]*\b$DOMAIN\b" "${confdirs[@]}" 2>/dev/null | grep -v '\.bak\.' | sort -u || true)"
   if [ -n "$existing_files" ]; then
-    local f bak out
+    local f bak out bakdir=/var/backups/apexslots
+    $SUDO mkdir -p "$bakdir"
     for f in $existing_files; do
-      bak="$f.bak.$(date +%s)"; out="$(mktemp)"
+      # Backups must NOT live in sites-enabled/conf.d — nginx includes every
+      # file there, so a .bak copy becomes a duplicate (ignored) server block.
+      bak="$bakdir/$(basename "$f").bak.$(date +%s)"; out="$(mktemp)"
       $SUDO cp -a "$f" "$bak"
       if insert_nginx_include "$f" "$snippet_path" "$out" && $SUDO install -m 0644 "$out" "$f" \
          && $SUDO nginx -t 2>/dev/null; then
