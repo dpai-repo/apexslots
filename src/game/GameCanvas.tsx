@@ -464,7 +464,11 @@ export default function GameCanvas(props: Props) {
             message = 'No lane-change crossover here — find the yellow chevrons!';
             messageUntil = now + 2200;
           } else if (!onlineUi && ev.type === 'collision' && (ev.carId === playerCar.id || ev.otherId === playerCar.id)) {
-            audio.thump(0.7);
+            // Contact intensity scales with how fast the player was
+            // travelling (events carry no intensity field).
+            audio.thump(0.35 + 0.65 * Math.min(1, playerCar.speed / Math.max(1, playerCar.stats.topSpeed)));
+          } else if (!onlineUi && ev.type === 'phasing' && ev.carId === playerCar.id) {
+            audio.phasing();
           } else if (!onlineUi && ev.type === 'reset' && ev.carId === playerCar.id) {
             message = 'Back on the slot. Go!';
             messageUntil = now + 1600;
@@ -694,7 +698,9 @@ export default function GameCanvas(props: Props) {
         audio.updateMotor(Math.min(1, ratio), playerCar.throttle, true);
         audio.updateSkid(playerCar.speed > 8 ? playerCar.drift : 0);
         clickAcc += playerCar.speed * dt;
-        if (clickAcc > 16 && !playerCar.deslothed) { clickAcc = 0; audio.clickClack(0.25 + ratio * 0.55); }
+        // Distance-tied (one click-clack per 16u travelled, overshoot kept
+        // so the spacing stays exact at any frame rate), intensity by speed.
+        if (clickAcc > 16 && !playerCar.deslothed) { clickAcc -= 16; audio.clickClack(0.25 + ratio * 0.55); }
       } else {
         clickAcc = 0;
         audio.updateMotor(0, 0, false);

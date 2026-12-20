@@ -15,7 +15,7 @@
 | 2 | Analog controller (gamepad) + countdown tones | P2 | S | 0 (parallel with 1) | ☑ |
 | 3 | Additional cameras | P2 | S–M | 0 (parallel with 1) | ☑ |
 | 4 | Grand Prix championship + pit-lane enforcement | P1 | L | 1 | ☑ |
-| 5 | Audio refinement pass | P3 | M | 0, 1, 2 | ☐ |
+| 5 | Audio refinement pass | P3 | M | 0, 1, 2 | ☑ |
 | 6 | Track accessories (parked cars, tyre stacks) | P3 | M | 4 (pit anchors; rest parallel-safe) | ☐ |
 | 7 | Track Hub submission backend (moderation/ratings/admin) | P3 | L | 0 only | ☐ |
 
@@ -370,6 +370,31 @@ intensity from Phase 1).
 
 **Acceptance:** typecheck/build; A/B v1↔v2 by flipping one constant; no
 constant hiss at menu; pause still silences motor/skid.
+
+**Completed 2026-12-20:** `v2` is the active preset in `audioPresets.ts`
+(`v1` untouched except the Phase 1 thump constants moved in verbatim; all
+other v2 fields are optional, so flipping `ACTIVE_AUDIO_PRESET` alone
+restores the exact v1 paths — no osc3/hum/phasing, linear freq curve).
+Motor: exponential freq curve (`pow(speedRatio, 1.4)`, 45 + 380·curve +
+55·throttle), detuned square osc3 at 2.02× the fundamental for ring/PWM
+beating on top of the saw + square sub, whine bandpass tracking RPM
+(`freq × 7`), gain staged to a 0.058 peak (cap 0.06) under the skid peak
+0.065. Guide-pin clicks stay distance-tied (16u, remainder preserved so
+spacing is exact) with intensity by speed and, in v2, pitch rising with
+intensity; a faint 100 Hz slot hum (lowpassed, gain 0.01 × throttle) is
+created only with the engine. Tyre skid bandpass now rises with drift
+(1000 → 2400 Hz, proportional to slip angle) as well as gain. Room tone
+unchanged in kind — still gated to races only, darker/quieter in v2.
+Phase 1 sounds finished: thump is preset-driven (v2: 0.11 s / 140 Hz
+lowpass, well below the deslot crash bursts) with intensity scaled by
+player speed at the `GameCanvas` call site, and phasing gets a brief
+900 → 2600 Hz shimmer sweep (`audio.phasing()`, additive — every
+existing public method is unchanged). Verified: `typecheck`, `test:sim`,
+`build` on v2; A/B flip to v1 and back (typecheck/build + a stubbed
+`AudioContext` harness in both modes: node counts, freq/gain targets,
+skid tracking, hum/osc3 lifecycle, pause-path silence, ctx suspend on
+stop); dev-server smoke 200. Listening A/B in a browser remains a manual
+follow-up (flip the one constant).
 
 ---
 
