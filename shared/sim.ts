@@ -129,19 +129,36 @@ export interface CarState {
   phaseTimer: number;     // >0: intangible anti-grief phasing (seconds left)
   contactCooldowns: Record<string, number>; // per-other-car seconds until a new touch counts again
   penaltyTime: number;  // accumulated penalties (seconds) added to total time
-  pitIllegalTime: number; // time spent speeding in the pit zone
-  pitVisitedThisLap: boolean;
+  pitIllegalTime: number; // seconds above the pit limit during the current pass
+  pitPassTime: number;    // seconds spent in the pit zone during the current pass
+  pitZoneIn: boolean;     // was inside a pit zone at the previous step (pass edges)
+  pitZoneLength: number;  // length of the pit zone the current pass is in
+  pitDone: boolean;       // completed one compliant pass — obligation satisfied
+  pitPenalized: boolean;  // the single end-of-race pit penalty has been assessed
   wrongWay: boolean;
 }
 
 export interface RaceConfig {
   laps: number;
   weather: 'dry' | 'wet' | 'storm';
-  pitRule: boolean; // Grand Prix: must pass pit zone below the limit each lap
+  pitRule: boolean; // Grand Prix only: one compliant pit pass per race (see pit logic)
 }
 
 export const WEATHER_GRIP: Record<RaceConfig['weather'], number> = { dry: 1, wet: 0.78, storm: 0.62 };
-export const PIT_SPEED_LIMIT = 9; // world units/s inside the pit zone
+// Pit rule (GP only, once per race): the pit piece lies ON the racing spline,
+// so a per-lap slow mandate would be a forced chicane every lap. Instead one
+// compliant pass — through the zone at/under the limit, allowing a short
+// braking grace at entry — satisfies the obligation for the whole race. A
+// pass counts as speeding only if above the limit for more than the grace, or
+// if the car blasts through so fast it never truly slows (dwell check: pass
+// time must be at least PIT_DWELL_FRACTION of the time a limit-paced traversal
+// of the zone takes — a flat-out 8u blast otherwise lasts under the grace).
+// Failing every pass (or never slowing) costs a single +5 s, assessed once at
+// the finish (or DNF), never per lap.
+export const PIT_SPEED_LIMIT = 14; // world units/s inside the pit zone
+export const PIT_SPEED_GRACE = 0.5; // s above the limit tolerated within one pass (entry braking)
+export const PIT_PENALTY_TIME = 5; // s, assessed once at finish/DNF if no compliant pass
+export const PIT_DWELL_FRACTION = 0.85; // min pass time vs a limit-paced traversal
 export const DESLOT_AUTO_RESET = 3; // seconds (spec §2.1)
 export const MAX_SLIP = 0.55; // rad (~31°) — full opposite-lock drift
 
@@ -189,7 +206,8 @@ export class RaceSim {
       lap: -1, lapStart: 0, lastLapTime: null, bestLapTime: null,
       finished: false, dnf: false, finishTime: null, finishPosition: null,
       deslotCount: 0, collisionCount: 0, phaseTimer: 0, contactCooldowns: {},
-      penaltyTime: 0, pitIllegalTime: 0, pitVisitedThisLap: false, wrongWay: false,
+      penaltyTime: 0, pitIllegalTime: 0, pitPassTime: 0, pitZoneIn: false, pitZoneLength: 0,
+      pitDone: false, pitPenalized: false, wrongWay: false,
     };
     this.cars.push(car);
     return car;
@@ -223,6 +241,7 @@ export class RaceSim {
    *  freezes exactly like a finisher's; the race can now complete. */
   markDnf(car: CarState) {
     if (car.finished || car.dnf) return;
+    this.assessPitPenalty(car);
     car.dnf = true;
     this.events.push({ type: 'dnf', carId: car.id });
     if (this.cars.every((c) => c.finished || c.dnf)) this.finished = true;
@@ -230,6 +249,43 @@ export class RaceSim {
 
   positionOf(car: CarState): number {
     return this.standings().indexOf(car) + 1;
+  }
+
+  /** Pit enforcement applies only under the GP pit rule on a track that has pit zones. */
+  private pitEnforced(): boolean {
+    return this.config.pitRule && this.spline.pitZones.length > 0;
+  }
+
+  /** Length of the pit zone containing spline position s (wrap-aware), 0 if outside. */
+  private pitZoneLengthAt(s: number): number {
+    const L = this.spline.length;
+    const x = ((s % L) + L) % L;
+    for (const z of this.spline.pitZones) {
+      const len = z.end >= z.start ? z.end - z.start : L - z.start + z.end;
+      const inside = z.start <= z.end ? (x >= z.start && x <= z.end) : (x >= z.start || x <= z.end);
+      if (inside) return len;
+    }
+    return 0;
+  }
+
+  /** Is the pass currently accumulated in the car's counters a compliant one? */
+  private pitPassCompliant(car: CarState): boolean {
+    if (car.pitIllegalTime > PIT_SPEED_GRACE) return false;
+    const dwellNeeded = (car.pitZoneLength / PIT_SPEED_LIMIT) * PIT_DWELL_FRACTION;
+    return car.pitPassTime >= dwellNeeded;
+  }
+
+  /**
+   * Assess the once-per-race pit penalty (single +5 s) at finish/DNF: a car
+   * whose current in-zone pass is already compliant-so-far completes its
+   * obligation instead. No-op when the rule is off, already satisfied, or
+   * already assessed.
+   */
+  private assessPitPenalty(car: CarState) {
+    if (!this.pitEnforced() || car.pitDone || car.pitPenalized) return;
+    if (car.pitZoneIn && this.pitPassCompliant(car)) { car.pitDone = true; return; }
+    car.pitPenalized = true;
+    car.penaltyTime += PIT_PENALTY_TIME;
   }
 
   /**
@@ -249,6 +305,8 @@ export class RaceSim {
     car.throttle = 0;
     car.phaseTimer = 0;
     car.contactCooldowns = {};
+    // A deslot abandons any pit pass in progress (pitDone, once earned, stands).
+    car.pitIllegalTime = 0; car.pitPassTime = 0; car.pitZoneIn = false; car.pitZoneLength = 0;
     if (penalize) car.penaltyTime += 3;
     // Respawn snapped to the centre of its lane at the nearest spline point
     // slightly behind where it left the road — but never back across the
@@ -316,8 +374,7 @@ export class RaceSim {
 
       // ── Longitudinal ──
       const inPit = this.spline.inPitZone(car.s);
-      let topSpeed = st.topSpeed;
-      if (this.config.pitRule && inPit) topSpeed = Math.min(topSpeed, PIT_SPEED_LIMIT + 2);
+      const topSpeed = st.topSpeed; // no in-zone speed clamp: entry must not be a wall
       const engine = st.acceleration * car.throttle * Math.max(0, 1 - car.speed / Math.max(1, topSpeed));
       const brakeForce = 34 * input.brake;
       const drag = 0.18 * car.speed + 0.004 * car.speed * car.speed;
@@ -329,12 +386,25 @@ export class RaceSim {
       car.speed += (engine - brakeForce - drag - scrub) * dt;
       car.speed = Math.max(0, Math.min(car.speed, topSpeed * 1.05));
 
-      // Pit rule: speeding in the pit zone banks a penalty. (Only active
-      // when the track actually has pit pieces.)
-      if (this.config.pitRule && this.spline.pitZones.length > 0) {
-        car.pitVisitedThisLap = car.pitVisitedThisLap || inPit;
-        if (inPit && car.speed > PIT_SPEED_LIMIT) car.pitIllegalTime += dt;
+      // Pit rule (once per race): track the current pass through the zone.
+      // Exiting with ≤ grace seconds above the limit (and a genuine slow
+      // dwell) completes the obligation permanently; once done, later passes
+      // are unrestricted. Entry/exit are zone-membership edges.
+      if (this.pitEnforced() && !car.pitDone) {
+        if (inPit && !car.pitZoneIn) {
+          car.pitIllegalTime = 0;
+          car.pitPassTime = 0;
+          car.pitZoneLength = this.pitZoneLengthAt(car.s) || 8;
+        }
+        if (inPit) {
+          car.pitPassTime += dt;
+          if (car.speed > PIT_SPEED_LIMIT) car.pitIllegalTime += dt;
+        } else if (car.pitZoneIn) {
+          if (this.pitPassCompliant(car)) car.pitDone = true;
+          car.pitIllegalTime = 0; car.pitPassTime = 0; car.pitZoneLength = 0;
+        }
       }
+      car.pitZoneIn = inPit;
 
       // ── Lane change (only inside lane-changer pieces, spec §2.1) ──
       if (input.laneChange && car.laneT >= 1) {
@@ -438,16 +508,10 @@ export class RaceSim {
           car.lap++;
           car.lapStart = this.time;
           this.events.push({ type: 'lap', carId: car.id, lap: car.lap, lapTime });
-          // Pit penalties apply on every lap including the final one (they
-          // were previously skipped at the finish, so speeding on the last
-          // lap was free). Assessed before finishTime is stamped.
-          if (this.config.pitRule && this.spline.pitZones.length > 0) {
-            if (!car.pitVisitedThisLap) car.penaltyTime += 5;
-            if (car.pitIllegalTime > 0.25) car.penaltyTime += 5;
-            car.pitVisitedThisLap = false;
-            car.pitIllegalTime = 0;
-          }
           if (car.lap >= this.config.laps && !car.finished) {
+            // Single pit penalty (if never completed a compliant pass),
+            // assessed here — before finishTime is stamped — and never again.
+            this.assessPitPenalty(car);
             car.finished = true;
             car.finishTime = this.time + car.penaltyTime;
             car.finishPosition = ++this.finishCounter;
@@ -567,7 +631,7 @@ export class RaceSim {
       deslothed: c.deslothed, lap: c.lap, finished: c.finished, dnf: c.dnf,
       finishTime: c.finishTime, finishPosition: c.finishPosition, penaltyTime: c.penaltyTime,
       bestLapTime: c.bestLapTime, lastLapTime: c.lastLapTime, deslotCount: c.deslotCount,
-      collisionCount: c.collisionCount, phaseTimer: c.phaseTimer,
+      collisionCount: c.collisionCount, phaseTimer: c.phaseTimer, pitDone: c.pitDone,
       gripRatio: c.gripRatio, throttle: c.throttle,
       slipAngle: c.slipAngle, drift: c.drift, deslotEnergy: c.deslotEnergy,
     }));
@@ -586,6 +650,7 @@ export class RaceSim {
     car.deslotCount = snap.deslotCount; car.gripRatio = snap.gripRatio;
     car.collisionCount = snap.collisionCount ?? 0;
     car.phaseTimer = snap.phaseTimer ?? 0;
+    car.pitDone = snap.pitDone ?? false;
     car.slipAngle = snap.slipAngle ?? 0;
     car.drift = snap.drift ?? Math.min(1, Math.abs(car.slipAngle) / MAX_SLIP);
     car.deslotEnergy = snap.deslotEnergy ?? 0;

@@ -14,7 +14,7 @@
 | 1 | Car collision + anti-grief phasing + Clean Racing Bonus | P1 | L | 0 | ☑ |
 | 2 | Analog controller (gamepad) + countdown tones | P2 | S | 0 (parallel with 1) | ☑ |
 | 3 | Additional cameras | P2 | S–M | 0 (parallel with 1) | ☑ |
-| 4 | Grand Prix championship + pit-lane enforcement | P1 | L | 1 | ☐ |
+| 4 | Grand Prix championship + pit-lane enforcement | P1 | L | 1 | ☑ |
 | 5 | Audio refinement pass | P3 | M | 0, 1, 2 | ☐ |
 | 6 | Track accessories (parked cars, tyre stacks) | P3 | M | 4 (pit anchors; rest parallel-safe) | ☐ |
 | 7 | Track Hub submission backend (moderation/ratings/admin) | P3 | L | 0 only | ☐ |
@@ -322,6 +322,25 @@ championship run (refresh mid-championship → state survives; corrupt-save
 
 **Out of scope (v2):** online/multiplayer championship (server rooms are
 single-race; local credits make offline the source of truth for now).
+
+**Completed 2026-12-19:** every official gained a pit zone via `withPitLane()`
+(zero-geometry first-`straight-half` → `pit-straight` swap in race order,
+fallback split of a full straight; builders/templates untouched). Pit rule:
+limit 14 u/s, one compliant pass per race (`pitDone`), ≤0.5 s entry grace plus
+a dwell check (pass time ≥ 85% of a limit-paced traversal, so a flat-out blast
+through the 8u zone cannot pass on grace alone), in-zone speed clamp removed,
+single +5 s assessed once at finish/DNF. AI schedule their pass on lap 1 or 2
+(seeded) and always by the final lap, braking to 13 before the zone; measured
+AI cost on Doubled Oval ≈0.67 s over 3 laps vs no pit rule. Championship in
+`shared/championship.ts` (7 rounds × 3 laps, weather progression, points
+10/8/6/4/2/1 with DNF=0, wins→fastest-laps tie-breaks, purse 500/250/125 at
+the end replacing per-race rewards per decision 5), persisted in `SaveData`
+via strict `sanitizeChampionship()` + points recomputed on load; round
+results apply exactly once (round-index guard in both App and the domain).
+Server rooms carry a host-set validated `pitRule` flag (default false — wet
+online races are unenforced). Verified: `test:sim` (officials' pit zones,
+GP-config 6-AI finishes with all `pitDone`, pit scenarios, championship
+units, corrupt-save), `typecheck`, `build`, `test:server`, `socktest`.
 
 ---
 

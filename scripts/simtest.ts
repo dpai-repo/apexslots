@@ -1,8 +1,9 @@
 // Headless checks: official tracks validate, AI can complete laps,
 // full-throttle driving deslots, lane zones gate lane changes.
-import { officialTracks, starterTrack, templateTracks, makeTrack, piece, planFinish, validateTrack, validateTrackShape, walkSequence, CATALOG, LEVEL_HEIGHT } from '../shared/trackModel.js';
+import { officialTracks, starterTrack, templateTracks, makeTrack, piece, planFinish, validateTrack, validateTrackShape, walkSequence, withPitLane, CATALOG, LEVEL_HEIGHT } from '../shared/trackModel.js';
 import { TrackSpline, fullValidation } from '../shared/spline.js';
-import { RaceSim, STOCK_STATS, statsForLevels, statsForLoadout } from '../shared/sim.js';
+import { RaceSim, STOCK_STATS, statsForLevels, statsForLoadout, PIT_SPEED_LIMIT, PIT_PENALTY_TIME } from '../shared/sim.js';
+import { GP_ROUNDS, GP_PURSE, createChampionship, applyRoundResult, championshipStandings, sanitizeChampionship, pointsForPosition, purseForPosition, playerChampionshipPosition, PLAYER_ENTRANT_ID } from '../shared/championship.js';
 import { loadSave } from '../src/store/save.js';
 import { AiDriver } from '../shared/ai.js';
 
@@ -20,6 +21,21 @@ for (const t of tracks) {
 for (const t of templateTracks()) {
   const v = fullValidation(t);
   check(`validate template ${t.name}`, v.ok, v.ok ? '' : v.issues.join('; '));
+}
+
+// Phase 4 Step 1: every official carries a pit section (zero-geometry swap),
+// while templates/starter reuse the untouched builders and stay pit-free.
+for (const t of officialTracks()) {
+  const spline = new TrackSpline(t);
+  check(`official has pit zone: ${t.name}`, spline.pitZones.length >= 1 && t.pieces.some((p) => p.kind === 'pit-straight'),
+    JSON.stringify(spline.pitZones.map((z) => [Math.round(z.start), Math.round(z.end)])));
+}
+check('templates/starter unchanged (no pit piece)', ![...templateTracks(), starterTrack()].some((t) => t.pieces.some((p) => p.kind === 'pit-straight')));
+{
+  const swapped = withPitLane([piece('starting-straight'), piece('straight'), piece('straight-half'), piece('curve-r2-45')]);
+  check('withPitLane swaps first half-straight after the start straight', swapped[2].kind === 'pit-straight' && swapped.length === 4);
+  const split = withPitLane([piece('starting-straight'), piece('straight'), piece('curve-r2-45')]);
+  check('withPitLane fallback splits a full straight (same total length)', split.length === 4 && split[1].kind === 'pit-straight' && split[2].kind === 'straight-half');
 }
 
 // Elastic closure: Banks GP's nominal 19.2u gap is flexed shut (banked-most).
@@ -102,6 +118,33 @@ for (const t of officialTracks()) {
   check(`AI no stuck cars: ${t.name}`, !sim.cars.some((c) => c.speed < 0.1 && !c.finished && !c.deslothed), '');
   check(`AI collision counts bounded: ${t.name}`, sim.cars.every((c) => c.collisionCount <= 20),
     `collisions=${sim.cars.map((c) => c.collisionCount).join(',')}`);
+}
+
+// Phase 4 GP config: 6-AI races under the pit rule finish on every official,
+// every AI banks its one compliant pass (pitDone) and pays no pit penalty.
+for (const t of officialTracks()) {
+  const spline = new TrackSpline(t);
+  const sim = new RaceSim(spline, { laps: 3, weather: 'dry', pitRule: true });
+  const drivers = new Map<string, AiDriver>();
+  for (let i = 0; i < 6; i++) {
+    const car = sim.addCar(`AI${i}`, '#888', statsForLevels(2, 2, 2, 2), true, i);
+    drivers.set(car.id, new AiDriver(0.85, 12345 + i * 9973));
+  }
+  sim.start();
+  const dt = 1 / 60;
+  let steps = 0;
+  while (!sim.finished && steps < 60 * 300) {
+    const inputs = new Map([...drivers.entries()].map(([id, d]) => {
+      const car = sim.cars.find((c) => c.id === id)!;
+      return [id, d.drive(sim, car, dt)];
+    }));
+    sim.step(dt, inputs);
+    steps++;
+  }
+  check(`GP-config AI finishes 3 laps: ${t.name}`, sim.cars.every((c) => c.finished), `time=${sim.time.toFixed(1)}s`);
+  check(`GP-config: every AI pitDone, no pit penalty: ${t.name}`,
+    sim.cars.every((c) => c.pitDone && !c.pitPenalized && c.penaltyTime === 0),
+    sim.cars.map((c) => `${c.pitDone ? 'done' : 'MISS'} pen=${c.penaltyTime}`).join(' '));
 }
 
 // Full throttle everywhere should deslot in the first tight corner.
@@ -306,9 +349,9 @@ for (const t of officialTracks()) {
   check('inLaneZone outside', !spline.inLaneZone(outside));
 }
 
-// Pit rule: compliant AI pays nothing; a deliberate speeder pays +5s —
-// including on a 1-lap race (final-lap penalties were previously skipped).
-// Uses a legacy pit-piece rectangle (page-3 catalog has no pit piece).
+// Phase 4 pit rule (once per race): one compliant pass = clean; speeding on
+// every attempt = a single +5s at the finish; brief entry overshoot within
+// the braking grace still counts, a flat-out blast does not.
 {
   const pitTrack = makeTrack('Pit Test', 'test', [
     piece('straight'), piece('straight'), piece('straight'),
@@ -322,26 +365,87 @@ for (const t of officialTracks()) {
   ]);
   const spline = new TrackSpline(pitTrack);
   check('pit test track has pit zone', spline.pitZones.length > 0, JSON.stringify(spline.pitZones.map((z) => [Math.round(z.start), Math.round(z.end)])));
-  const sim = new RaceSim(spline, { laps: 1, weather: 'dry', pitRule: true });
-  const good = sim.addCar('Compliant', '#0f0', statsForLevels(2, 2, 2, 2), true, 0);
-  const bad = sim.addCar('Speeder', '#f00', statsForLevels(2, 2, 2, 2), true, 1);
-  const drivers = new Map<string, AiDriver>([[good.id, new AiDriver(0.85)], [bad.id, new AiDriver(0.85)]]);
-  sim.start();
-  const dt = 1 / 60;
-  let steps = 0;
-  while (!sim.finished && steps < 60 * 240) {
-    const inputs = new Map<string, { throttle: number; brake: number; laneChange: boolean }>();
-    for (const car of sim.cars) {
-      const inp = drivers.get(car.id)!.drive(sim, car, dt);
-      if (car === bad && spline.inPitZone(car.s)) inputs.set(car.id, { throttle: 1, brake: 0, laneChange: false });
-      else inputs.set(car.id, inp);
+  const zone = spline.pitZones[0];
+
+  // Full races (lone cars, so traffic can't accidentally slow the speeder
+  // into a compliant pass): compliant AI vs a car that floors it at the zone
+  // approach and through the zone on every lap.
+  const runPitRace = (carName: string, seed: number, speedZone: boolean) => {
+    const rSim = new RaceSim(spline, { laps: 3, weather: 'dry', pitRule: true });
+    const car = rSim.addCar(carName, '#0f0', statsForLevels(2, 2, 2, 2), true, 0);
+    const drv = new AiDriver(0.85, seed);
+    rSim.start();
+    const L = spline.length;
+    let n = 0;
+    while (!rSim.finished && n < 60 * 300) {
+      let inp = drv.drive(rSim, car, 1 / 60);
+      if (speedZone) {
+        const toZone = (((zone.start - car.s) % L) + L) % L;
+        if (toZone < 25 || spline.inPitZone(car.s)) inp = { throttle: 1, brake: 0, laneChange: false };
+      }
+      rSim.step(1 / 60, new Map([[car.id, inp]]));
+      n++;
     }
-    sim.step(dt, inputs);
-    steps++;
-  }
-  check('pit race finished', sim.finished, `t=${sim.time.toFixed(1)}`);
-  check('compliant AI: no pit penalty', Math.round(good.penaltyTime) === 0, `penalty=${good.penaltyTime} illegal=${good.pitIllegalTime.toFixed(2)}`);
-  check('pit speeder penalized (incl. final lap)', bad.penaltyTime >= 5, `penalty=${bad.penaltyTime}`);
+    return { rSim, car };
+  };
+  const { rSim: goodSim, car: good } = runPitRace('Compliant', 4242, false);
+  const { car: bad } = runPitRace('Speeder', 777, true);
+  check('compliant once = clean (pitDone, no penalty)', goodSim.finished && good.pitDone && good.penaltyTime === 0 && !good.pitPenalized,
+    `penalty=${good.penaltyTime} illegal=${good.pitIllegalTime.toFixed(2)}`);
+  check('speeding every attempt = single +5s at finish', !bad.pitDone && bad.pitPenalized && bad.penaltyTime === PIT_PENALTY_TIME,
+    `penalty=${bad.penaltyTime} pitDone=${bad.pitDone} finished=${bad.finished}`);
+  const goodSnap = goodSim.snapshot().find((c) => c.id === good.id)!;
+  check('snapshot carries pitDone', goodSnap.pitDone === true);
+  const copySim = new RaceSim(spline, { laps: 3, weather: 'dry', pitRule: true });
+  const copyCar = copySim.addCar('Copy', '#0f0', statsForLevels(2, 2, 2, 2), false, 0);
+  copySim.applySnapshotCar(copyCar.id, { ...goodSnap, id: copyCar.id });
+  check('applySnapshotCar copies pitDone', copyCar.pitDone === true);
+
+  // Micro-passes: place a lone car just before the zone and drive one pass.
+  const microPass = (startSpeed: number, startBack: number, drive: (speed: number) => { throttle: number; brake: number }) => {
+    const mSim = new RaceSim(spline, { laps: 3, weather: 'dry', pitRule: true });
+    const car = mSim.addCar('Micro', '#f00', statsForLevels(5, 5, 5, 5), false, 0);
+    car.s = zone.start - startBack;
+    car.lap = 0;
+    car.speed = startSpeed;
+    mSim.start();
+    let exited = false;
+    for (let i = 0; i < 60 * 10 && !exited; i++) {
+      const inp = drive(car.speed);
+      mSim.step(1 / 60, new Map([[car.id, { ...inp, laneChange: false }]]));
+      if (car.s > zone.end + 6 && !car.pitZoneIn) exited = true;
+    }
+    return { car, exited };
+  };
+  // Entry overshoot braked away inside the grace, then a genuine slow pass.
+  const grace = microPass(17, 3, (speed) => speed > 15
+    ? { throttle: 0, brake: 1 }
+    : speed < 12 ? { throttle: 0.6, brake: 0 } : { throttle: 0, brake: 0 });
+  check('braking-grace entry still counts compliant', grace.exited && grace.car.pitDone,
+    `speeds ok, pitDone=${grace.car.pitDone} illegal=${grace.car.pitIllegalTime.toFixed(2)}`);
+  // Flat-out blast through the 8u zone: under the grace in time, but no dwell.
+  const blast = microPass(28, 10, () => ({ throttle: 1, brake: 0 }));
+  check('flat-out blast does not count as a compliant pass', blast.exited && !blast.car.pitDone,
+    `pitDone=${blast.car.pitDone} illegal=${blast.car.pitIllegalTime.toFixed(2)}`);
+
+  // AI lap-time cost of the pit rule over 3 laps (same car/seed, rule on vs off).
+  const timedRun = (pitRule: boolean) => {
+    const tSim = new RaceSim(new TrackSpline(officialTracks()[0]), { laps: 3, weather: 'dry', pitRule });
+    const car = tSim.addCar('Timer', '#888', statsForLevels(2, 2, 2, 2), true, 0);
+    const drv = new AiDriver(0.85, 999);
+    tSim.start();
+    let n = 0;
+    while (!tSim.finished && n < 60 * 300) {
+      tSim.step(1 / 60, new Map([[car.id, drv.drive(tSim, car, 1 / 60)]]));
+      n++;
+    }
+    return car;
+  };
+  const noRule = timedRun(false);
+  const withRule = timedRun(true);
+  const delta = (withRule.finishTime ?? 0) - (noRule.finishTime ?? 0);
+  check('AI lap-time delta vs no-pit-rule is small', withRule.pitDone && delta > -2 && delta < 6,
+    `delta=${delta.toFixed(2)}s over 3 laps (with=${withRule.finishTime?.toFixed(1)} without=${noRule.finishTime?.toFixed(1)})`);
 }
 
 // Finish Circuit planner: cut tails on two officials must re-close validly
@@ -619,6 +723,105 @@ for (const t of [...officialTracks(), ...templateTracks()]) {
       lead.collisionCount === 0 && trail.collisionCount === 0 && trail.speed > 11,
       `trail=${trail.speed.toFixed(2)}`);
   }
+}
+
+// Phase 4 championship: rounds derived from officials, seeded fixed roster,
+// exactly-once application, points/DNF scoring, purse at the end, tie-breaks,
+// and strict sanitising (corrupt persisted state -> no championship).
+{
+  const officials = officialTracks();
+  check('GP rounds = officials in order, 3 laps each, weather preset',
+    GP_ROUNDS.length === officials.length
+    && GP_ROUNDS.every((r, i) => r.trackId === officials[i].id && r.laps === 3 && ['dry', 'wet', 'storm'].includes(r.weather)),
+    GP_ROUNDS.map((r) => `${r.trackName}:${r.weather}`).join(' '));
+
+  const playerInput = { name: 'Tester', color: '#e3402e', body: 'studio-gt', levels: [1, 2, 3, 4] as [number, number, number, number] };
+  const champA = createChampionship(playerInput, 42);
+  const champB = createChampionship(playerInput, 42);
+  check('createChampionship deterministic for a seed', JSON.stringify(champA.roster) === JSON.stringify(champB.roster));
+  check('roster: player + 5 distinct AI (names unique, none = player)',
+    champA.roster.length === 6
+    && champA.roster.some((e) => e.id === PLAYER_ENTRANT_ID)
+    && new Set(champA.roster.map((e) => e.name)).size === 6
+    && champA.roster.filter((e) => e.id !== PLAYER_ENTRANT_ID).every((e) => e.levels.every((l) => l >= 0 && l <= 3)),
+    champA.roster.map((e) => e.name).join(', '));
+
+  check('points: P1=10 … P6=1, DNF/unfinished = 0',
+    pointsForPosition(1, true, false) === 10 && pointsForPosition(6, true, false) === 1
+    && pointsForPosition(2, true, true) === 0 && pointsForPosition(3, false, false) === 0);
+
+  // Round 1: roster order finishes P1..P6; applying again must be a no-op.
+  const rowsFor = (order: string[], bestLapBase = 30) => order.map((entrantId, i) => ({
+    entrantId, position: i + 1, finished: true, dnf: false, bestLap: bestLapBase - i,
+  }));
+  const order1 = champA.roster.map((e) => e.id);
+  const r1 = applyRoundResult(champA, 0, rowsFor(order1));
+  const champ1 = r1.state;
+  check('round applies: points + roundIndex advance',
+    r1.applied && champ1.roundIndex === 1 && champ1.points[order1[0]] === 10 && champ1.points[order1[5]] === 1 && r1.purseAwarded === 0);
+  const r1again = applyRoundResult(champ1, 0, rowsFor(order1));
+  check('round applies exactly once (re-fire is a no-op)', !r1again.applied && r1again.state === champ1 && r1again.purseAwarded === 0);
+
+  // Run the remaining rounds with the player always P2 and a fixed winner.
+  let state = champ1;
+  const winnerId = order1.find((id) => id !== PLAYER_ENTRANT_ID)!;
+  for (let round = 1; round < GP_ROUNDS.length; round++) {
+    const rest = state.roster.map((e) => e.id).filter((id) => id !== winnerId && id !== PLAYER_ENTRANT_ID);
+    const order = [winnerId, PLAYER_ENTRANT_ID, ...rest];
+    const res = applyRoundResult(state, round, rowsFor(order));
+    if (!res.applied) break;
+    if (round < GP_ROUNDS.length - 1) {
+      check(`purse not paid before the end (round ${round + 1})`, res.purseAwarded === 0 && !res.state.pursePaid);
+    } else {
+      const expectedPurse = purseForPosition(playerChampionshipPosition(res.state));
+      check('purse paid once at championship end by final position',
+        res.purseAwarded === expectedPurse && res.state.pursePaid && expectedPurse === GP_PURSE[1],
+        `purse=${res.purseAwarded} playerPts=${res.state.points[PLAYER_ENTRANT_ID]}`);
+      const again = applyRoundResult(res.state, round, rowsFor(order));
+      check('no double purse after completion', !again.applied && again.purseAwarded === 0 && again.state === res.state);
+    }
+    state = res.state;
+  }
+  check('championship complete after 7 rounds, player scored 8×6=48 (+round1)', state.roundIndex === 7 && state.points[PLAYER_ENTRANT_ID] >= 48,
+    `playerPts=${state.points[PLAYER_ENTRANT_ID]}`);
+
+  // Tie-break: equal points — more wins ranks ahead (X: P1+P5=12, Y: P3+P3=12).
+  {
+    let tie = createChampionship(playerInput, 7);
+    const ids = tie.roster.map((e) => e.id);
+    const [x, y, ...rest] = ids;
+    const round = (first: string, second: string, third: string, fourth: string, fifth: string, sixth: string) =>
+      applyRoundResult(tie, tie.roundIndex, rowsFor([first, second, third, fourth, fifth, sixth])).state;
+    tie = round(x, rest[0], y, rest[1], rest[2], rest[3]); // X P1, Y P3
+    const before = tie;
+    tie = round(rest[0], rest[1], y, rest[2], x, rest[3]); // Y P3, X P5
+    const standings = championshipStandings(tie);
+    const pos = (id: string) => standings.find((s) => s.entrantId === id)!.position;
+    check('tie-break: wins ahead of equal points', before.points[x] === 10 && tie.points[x] === 12 && tie.points[y] === 12 && pos(x) < pos(y),
+      `X=P${pos(x)} Y=P${pos(y)}`);
+  }
+
+  // Sanitising: a valid persisted state round-trips (points recomputed); junk -> null.
+  const roundTripped = sanitizeChampionship(JSON.parse(JSON.stringify(champ1)));
+  check('sanitizeChampionship round-trips a valid state',
+    !!roundTripped && roundTripped.roundIndex === 1 && roundTripped.points[order1[0]] === 10);
+  check('sanitizeChampionship rejects corrupt states',
+    sanitizeChampionship({ roster: champ1.roster.slice(0, 2), roundResults: [] }) === null
+    && sanitizeChampionship('junk') === null
+    && sanitizeChampionship({ ...champ1, roundResults: [{ roundIndex: 0, trackId: GP_ROUNDS[0].trackId, standings: [] }] }) === null);
+
+  // loadSave: championship survives storage; corruption degrades to null only.
+  let stored: string | null = null;
+  (globalThis as { localStorage?: unknown }).localStorage = {
+    getItem: () => stored,
+    setItem: (_k: string, v: string) => { stored = v; },
+  };
+  stored = JSON.stringify({ championship: JSON.parse(JSON.stringify(champ1)), credits: 777 });
+  const loadedGood = loadSave();
+  check('loadSave keeps a valid championship', loadedGood.championship?.roundIndex === 1 && loadedGood.credits === 777);
+  stored = JSON.stringify({ championship: { roster: [{ id: 'player' }], roundResults: 'nope' }, credits: 555 });
+  const loadedBad = loadSave();
+  check('loadSave: corrupt championship -> null, other fields intact', loadedBad.championship === null && loadedBad.credits === 555);
 }
 
 console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`);

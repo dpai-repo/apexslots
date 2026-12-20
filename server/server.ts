@@ -44,6 +44,7 @@ interface Room {
   track: TrackDefinition;
   laps: number;
   weather: 'dry' | 'wet' | 'storm';
+  pitRule: boolean; // host-set at room creation; GP pit enforcement only when true
   sim: RaceSim | null;
   drivers: Map<string, AiDriver>;
   inputs: Map<string, CarInput>;
@@ -89,6 +90,11 @@ function validLaps(v: unknown, fallback = 3): number | null {
 function validWeather(v: unknown): Room['weather'] | null {
   if (v === undefined) return 'dry';
   return typeof v === 'string' && WEATHERS.has(v) ? (v as Room['weather']) : null;
+}
+/** Pit-rule flag: undefined → false; boolean → it; anything else → null. */
+function validPitRule(v: unknown): boolean | null {
+  if (v === undefined) return false;
+  return typeof v === 'boolean' ? v : null;
 }
 function optString(v: unknown, max: number): string | undefined | null {
   if (v === undefined) return undefined;
@@ -251,6 +257,7 @@ function publicRoom(room: Room, selfSocketId?: string) {
     hostId: room.hostId,
     laps: room.laps,
     weather: room.weather,
+    pitRule: room.pitRule,
     trackName: room.track.name,
     trackId: room.track.id,
     seats: room.seats.map((s, i) => ({
@@ -299,7 +306,7 @@ function startRace(room: Room) {
     io.to(room.code).emit('error-msg', 'That track failed validation on the server.');
     return;
   }
-  const sim = new RaceSim(spline, { laps: room.laps, weather: room.weather, pitRule: room.weather !== 'dry' });
+  const sim = new RaceSim(spline, { laps: room.laps, weather: room.weather, pitRule: room.pitRule });
   room.drivers.clear();
   room.inputs.clear();
   room.inputAt.clear();
@@ -321,6 +328,7 @@ function startRace(room: Room) {
       track: room.track,
       laps: room.laps,
       weather: room.weather,
+      pitRule: room.pitRule,
       carIds: room.seats.map((s) => s.carId),
       grid: room.seats.map((s) => ({ name: s.name, color: s.color, isAI: s.isAI || !s.socketId, body: s.bodyId, stats: seatStats(s) })),
       mySlot: slot,
@@ -444,8 +452,9 @@ io.on('connection', (socket) => {
     if (!isRecord(raw)) { socket.emit('error-msg', 'Invalid room data.'); return; }
     const weather = validWeather(raw.weather);
     const laps = validLaps(raw.laps);
+    const pitRule = validPitRule(raw.pitRule);
     const levels = raw.levels === undefined ? [0, 0, 0, 0] as [number, number, number, number] : validLevels(raw.levels);
-    if (!weather || laps === null || !levels) { socket.emit('error-msg', 'Invalid room options (weather/laps/upgrades).'); return; }
+    if (!weather || laps === null || !levels || pitRule === null) { socket.emit('error-msg', 'Invalid room options (weather/laps/upgrades).'); return; }
     const track = resolveTrack(raw);
     if (!track) { socket.emit('error-msg', 'That custom track failed validation on the server.'); return; }
     const room: Room = {
@@ -455,7 +464,7 @@ io.on('connection', (socket) => {
         color: COLORS[0], levels, bodyId: validBodyId(raw.bodyId),
         ready: false, carId: null, isAI: false,
       }],
-      track, laps, weather,
+      track, laps, weather, pitRule,
       state: 'lobby', public: false, results: null,
       sim: null, drivers: new Map(), inputs: new Map(), inputAt: new Map(), progress: new Map(), laneEdges: new Set(),
       timer: null, startedAt: 0,
@@ -533,8 +542,9 @@ io.on('connection', (socket) => {
     const payload: Record<string, unknown> = isRecord(raw) ? raw : {};
     const weather = validWeather(payload.weather);
     const laps = validLaps(payload.laps);
+    const pitRule = validPitRule(payload.pitRule);
     const levels = payload.levels === undefined ? [0, 0, 0, 0] as [number, number, number, number] : validLevels(payload.levels);
-    if (!weather || laps === null || !levels) { socket.emit('error-msg', 'Invalid match options (weather/laps/upgrades).'); return; }
+    if (!weather || laps === null || !levels || pitRule === null) { socket.emit('error-msg', 'Invalid match options (weather/laps/upgrades).'); return; }
     const name = cleanName(payload.name, 'Player');
     const open = [...rooms.values()].find((r) => r.state === 'lobby' && r.public && !r.sim && r.seats.length < MAX_PLAYERS);
     let room: Room;
@@ -547,7 +557,7 @@ io.on('connection', (socket) => {
         code: makeCode(), hostId: socket.id,
         seats: [{ socketId: socket.id, name, color: COLORS[0], levels, bodyId: validBodyId(payload.bodyId), ready: true, carId: null, isAI: false }],
         track: pool[Math.floor(Math.random() * pool.length)],
-        laps, weather,
+        laps, weather, pitRule,
         state: 'lobby', public: true, results: null,
         sim: null, drivers: new Map(), inputs: new Map(), inputAt: new Map(), progress: new Map(), laneEdges: new Set(),
         timer: null, startedAt: 0,

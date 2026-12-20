@@ -32,6 +32,7 @@ export interface HudState {
   drift: number;     // 0..1 slide intensity
   inLaneZone: boolean;
   inPitZone: boolean;
+  pitDone: boolean; // GP pit rule: one compliant pass already banked this race
   deslothed: boolean;
   deslotTimer: number;
   phasing: boolean; // anti-grief phasing active on the player car

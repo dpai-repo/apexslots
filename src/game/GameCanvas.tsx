@@ -267,6 +267,7 @@ export default function GameCanvas(props: Props) {
           car.deslotCount = Number(snap.deslotCount ?? car.deslotCount);
           car.collisionCount = Number(snap.collisionCount ?? car.collisionCount);
           car.phaseTimer = Number(snap.phaseTimer ?? 0);
+          car.pitDone = Boolean(snap.pitDone ?? car.pitDone);
         } else {
           sim.applySnapshotCar(car.id, snap as unknown as ReturnType<RaceSim['snapshot']>[number]);
         }
@@ -718,6 +719,7 @@ export default function GameCanvas(props: Props) {
           slipAngle: playerCar.slipAngle, drift: playerCar.drift,
           inLaneZone: spline.inLaneZone(playerCar.s),
           inPitZone: spline.inPitZone(playerCar.s),
+          pitDone: playerCar.pitDone,
           deslothed: onlineUi ? serverDeslothed : playerCar.deslothed,
           deslotTimer: onlineUi ? (serverDeslothed ? (performance.now() - serverDeslotSince) / 1000 : 0) : playerCar.deslotTimer,
           phasing: playerCar.phaseTimer > 0,

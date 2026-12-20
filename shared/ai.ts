@@ -3,7 +3,7 @@
 // curvature they cannot hold at their grip limit (with a personal safety
 // margin), and change lanes inside lane-changer zones to overtake.
 
-import { RaceSim, CarState, CarInput, WEATHER_GRIP, bankGripFactor, CAR_LENGTH, COLLISION_LATERAL } from './sim.js';
+import { RaceSim, CarState, CarInput, WEATHER_GRIP, bankGripFactor, CAR_LENGTH, COLLISION_LATERAL, PIT_SPEED_LIMIT } from './sim.js';
 import { LANE_OFFSET } from './spline.js';
 
 export class AiDriver {
@@ -14,6 +14,7 @@ export class AiDriver {
   private clock = 0;
   private overdriveUntil = -1;
   private rngState: number;
+  private pitLap: number; // lap on which to make the one compliant pit pass (seeded)
 
   constructor(skill = 0.9, seed = 0x9e3779b9) {
     // Wider, beatable spread: cautious drivers use ~79% of their grip and
@@ -25,6 +26,9 @@ export class AiDriver {
     // seed instead of depending on Math.random — callers pass a per-car
     // seed so drivers don't overdrive in lockstep.
     this.rngState = seed >>> 0 || 1;
+    // Scheduled pit lap, varied by seed: mostly lap 1, sometimes lap 2 —
+    // and always by the final lap (see needsPit in drive()).
+    this.pitLap = this.nextRandom() < 0.6 ? 0 : 1;
   }
 
   private nextRandom(): number {
@@ -51,14 +55,22 @@ export class AiDriver {
     // require we can slow for the tightest point within braking distance.
     // Lookahead window grows with speed.
     const lookAhead = 14 + car.speed * 1.35;
+    // Pit obligation (GP only): slow for the zone only on the scheduled lap
+    // (or the final lap if it hasn't been served yet) and only until one
+    // compliant pass is banked — other laps run flat through the zone.
+    const effLap = Math.max(0, car.lap);
+    const needsPit = sim.config.pitRule && !car.pitDone && spline.pitZones.length > 0
+      && (effLap >= this.pitLap || effLap >= sim.config.laps - 1);
     let targetSpeed = car.stats.topSpeed;
     const steps = 26;
     for (let i = 0; i <= steps; i++) {
       const ahead = (i / steps) * lookAhead;
       // Pit rule: brake *before* the zone, not inside it — treat the pit
-      // limit like a corner speed at the zone entry.
-      if (sim.config.pitRule && spline.inPitZone(car.s + ahead)) {
-        const pitAllowed = Math.sqrt(8.5 * 8.5 + 2 * this.brakeDecel * Math.max(0, ahead - 2));
+      // limit like a corner speed at the zone entry (1 u/s margin under the
+      // limit so trigger smoothing never bills illegal seconds).
+      if (needsPit && spline.inPitZone(car.s + ahead)) {
+        const pitTarget = PIT_SPEED_LIMIT - 1;
+        const pitAllowed = Math.sqrt(pitTarget * pitTarget + 2 * this.brakeDecel * Math.max(0, ahead - 2));
         if (pitAllowed < targetSpeed) targetSpeed = pitAllowed;
       }
       // Per-lane curvature at my lane offset (inside lane is tighter), with
@@ -104,8 +116,8 @@ export class AiDriver {
     if (car.gripRatio > 0.85) { throttle = 0; brake = 0; }
     else if (Math.abs(car.slipAngle) > 0.38) throttle = Math.min(throttle, 0.3);
 
-    // Pit rule compliance for Grand Prix AI.
-    if (sim.config.pitRule && spline.inPitZone(car.s) && car.speed > 8) { throttle = 0; brake = 0.8; }
+    // Pit rule compliance for Grand Prix AI (only while a compliant pass is due).
+    if (needsPit && spline.inPitZone(car.s) && car.speed > PIT_SPEED_LIMIT - 0.5) { throttle = 0; brake = 0.8; }
 
     // Overtaking: slower car ahead in my lane within reach, currently
     // INSIDE a lane zone (the sim only accepts changes there — requesting

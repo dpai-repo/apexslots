@@ -1000,35 +1000,66 @@ export function tarndanyaPieces(): SeqPiece[] {
 }
 
 /**
+ * Give an official circuit a pit section without touching its geometry:
+ * swap the first Half Straight (8u) in race order — just after the Starting
+ * Straight — for the equal-length Pit Lane Straight (8u), so closure, lap
+ * length and every race line stay identical. Fallback: split the first full
+ * Straight (16u) into Pit Lane Straight + Half Straight (also zero-length
+ * change). Used only by officialTracks(); the shared piece builders (and
+ * therefore templates/starter tracks) are untouched.
+ */
+export function withPitLane(pieces: SeqPiece[]): SeqPiece[] {
+  const startIdx = pieces.findIndex((p) => p.kind === 'starting-straight');
+  const raceOrder = pieces
+    .map((p, i) => ({ p, i }))
+    .sort((a, b) => {
+      const rank = (i: number) => (startIdx < 0 ? i : (((i - startIdx - 1) % pieces.length) + pieces.length) % pieces.length);
+      return rank(a.i) - rank(b.i);
+    });
+  const half = raceOrder.find(({ p }) => p.kind === 'straight-half');
+  if (half) {
+    return pieces.map((p, i) => (i === half.i ? { ...p, kind: 'pit-straight' } : p));
+  }
+  const full = raceOrder.find(({ p }) => p.kind === 'straight');
+  if (!full) return [...pieces];
+  const out: SeqPiece[] = [];
+  pieces.forEach((p, i) => {
+    if (i === full.i) out.push({ ...p, kind: 'pit-straight' }, { ...p, id: `${p.id}-half`, kind: 'straight-half' });
+    else out.push(p);
+  });
+  return out;
+}
+
+/**
  * Official circuits as a progression: doubled oval → Ram GP → Plan 1 →
  * Lamikaya (Kyalami) → Banks GP → Lollipop Loop → Plan 8 paperclip.
  */
 export function officialTracks(): TrackDefinition[] {
-  const doubled = makeTrack('Doubled Oval', 'Apex Studios', doubledOvalPieces(), 'official-doubled-oval');
+  const doubled = makeTrack('Doubled Oval', 'Apex Studios', withPitLane(doubledOvalPieces()), 'official-doubled-oval');
   doubled.difficulty = 'Beginner';
   doubled.blurb = 'Folded oval with gentle sweepers — a bridge on the way home.';
 
-  const ram = makeTrack('Ram GP', 'd0gZpAw', ramGpPieces(), 'official-ram-gp');
+  const ram = makeTrack('Ram GP', 'd0gZpAw', withPitLane(ramGpPieces()), 'official-ram-gp');
   ram.difficulty = 'Easy';
   ram.blurb = 'Compact club racer — banked sweepers and a lane-change straight.';
 
-  const plan1 = makeTrack('Plan 1', 'Apex Studios', plan1Pieces(), 'official-plan-1');
+  const plan1 = makeTrack('Plan 1', 'Apex Studios', withPitLane(plan1Pieces()), 'official-plan-1');
   plan1.difficulty = 'Easy';
   plan1.blurb = 'The guide’s opening layout, faithfully rebuilt piece for piece.';
 
-  const lamikaya = makeTrack('Lamikaya GP', 'Rookie', lamikayaPieces(), 'official-lamikaya-gp');
+  const lamikaya = makeTrack('Lamikaya GP', 'Rookie', withPitLane(lamikayaPieces()), 'official-lamikaya-gp');
   lamikaya.difficulty = 'Medium';
   lamikaya.blurb = 'The Kyalami layout piece for piece — sweepers, hairpins and a hill climb.';
 
-  const banks = makeTrack('Banks GP', 'd0gZpAw', banksGpPieces(), 'official-banks-gp');
+  const banks = makeTrack('Banks GP', 'd0gZpAw', withPitLane(banksGpPieces()), 'official-banks-gp');
   banks.difficulty = 'Technical';
   banks.blurb = 'Six banked curves flex to close the loop — smooth hands, fast laps.';
 
-  const lollipop = makeTrack('Lollipop Loop', 'Apex Studios', plan14Pieces(), 'official-lollipop-loop');
+  const lollipop = makeTrack('Lollipop Loop', 'Apex Studios', withPitLane(plan14Pieces()), 'official-lollipop-loop');
   lollipop.difficulty = 'Technical';
   lollipop.blurb = 'Long oval with a loop-the-loop circle and a bridge return.';
 
-  const plan8 = makeTrack('Paperclip Chicane', 'Apex Studios', plan8Pieces(), 'official-paperclip-chicane');
+  const plan8 = makeTrack('Paperclip Chicane', 'Apex Studios', withPitLane(plan8Pieces()), 'official-paperclip-chicane');
   plan8.difficulty = 'Expert';
   plan8.blurb = 'Dented paperclip: banked kink up top, assembled chicane in the dent.';
 

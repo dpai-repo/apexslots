@@ -2,6 +2,7 @@ import { useMemo, useRef, useState } from 'react';
 import type { Socket } from 'socket.io-client';
 import { TrackDefinition, officialTracks } from '../shared/trackModel.js';
 import { statsForLevels, statsForLoadout, CarStats } from '../shared/sim.js';
+import { GP_ROUNDS, createChampionship, applyRoundResult, isChampionshipComplete } from '../shared/championship.js';
 import { loadSave, persistSave, SaveData } from './store/save.js';
 import { BODIES } from './game/bodies.js';
 import { RacerSetup, RaceMode, Weather, RaceResults } from './game/types.js';
@@ -10,6 +11,7 @@ import Garage from './screens/Garage.js';
 import Editor, { decodeShare } from './screens/Editor.js';
 import TrackHub from './screens/TrackHub.js';
 import Lobby, { OnlineSession } from './screens/Lobby.js';
+import GrandPrix from './screens/GrandPrix.js';
 import RaceScreen from './screens/RaceScreen.js';
 
 interface RaceSetup {
@@ -24,6 +26,7 @@ interface RaceSetup {
   serverCarIds: string[] | null;
   spectator?: boolean;
   code?: string;
+  championshipRound?: number; // GP championship round this race counts for (exact-once guard)
 }
 
 type Screen =
@@ -32,6 +35,7 @@ type Screen =
   | { name: 'hub' }
   | { name: 'editor'; track: TrackDefinition | null }
   | { name: 'lobby'; socket?: Socket | null; code?: string }
+  | { name: 'grandprix' }
   | { name: 'race'; setup: RaceSetup };
 
 const AI_NAMES = ['Vex Marlowe', 'Marla Koda', 'Dex Armitage', 'Iris Bellamy', 'Nova Reyes', 'Tomas Lindqvist'];
@@ -53,7 +57,6 @@ export default function App() {
   // menu selections
   const [menuTrackId, setMenuTrackId] = useState(officialTracks()[0].id);
   const [menuLaps, setMenuLaps] = useState(3);
-  const [gpWeather, setGpWeather] = useState<Weather>('dry');
   const [menuRacers, setMenuRacers] = useState(6);
 
   const allPlayable = useMemo(() => [...officialTracks(), ...save.customTracks], [save.customTracks]);
@@ -134,6 +137,44 @@ export default function App() {
     });
   };
 
+  // ── Grand Prix championship ──
+  const startChampionship = () => {
+    applySave((prev) => ({
+      ...prev,
+      championship: createChampionship(
+        { name: prev.name, color: prev.color, body: prev.selectedBody, levels: [prev.upgrades.top, prev.upgrades.acc, prev.upgrades.grip, prev.upgrades.lane] },
+        Math.floor(Math.random() * 2147483647),
+      ),
+    }));
+  };
+
+  const abandonChampionship = () => {
+    applySave((prev) => (prev.championship ? { ...prev, championship: null } : prev));
+  };
+
+  const startChampionshipRound = (roundIndex: number) => {
+    const champ = save.championship;
+    if (!champ || roundIndex !== champ.roundIndex) return;
+    const round = GP_ROUNDS[roundIndex];
+    const track = officialTracks().find((t) => t.id === round.trackId);
+    if (!round || !track) return;
+    audio.ensure();
+    raceBaselineBestLaps.current = { ...save.bestLaps };
+    // Fixed roster every round: the player drives their current save loadout,
+    // AI entrants drive exactly the cars frozen at championship creation.
+    const racers: RacerSetup[] = champ.roster.map((e) => (e.id === 'player'
+      ? { name: save.name || 'Rookie', color: save.color, stats: playerStats(save), isAI: false, body: save.selectedBody }
+      : { name: e.name, color: e.color, stats: statsForLoadout(e.levels, e.body), isAI: true, body: e.body }));
+    setScreen({
+      name: 'race',
+      setup: {
+        track, mode: 'gp', laps: round.laps, weather: round.weather, pitRule: true,
+        racers, playerIndex: champ.roster.findIndex((e) => e.id === 'player'),
+        socket: null, serverCarIds: null, championshipRound: roundIndex,
+      },
+    });
+  };
+
   const handleRaceEnd = (results: RaceResults): number => {
     if (results.spectator) return 0;
     const trackId = screen.name === 'race' ? screen.setup.track.id : '';
@@ -145,6 +186,39 @@ export default function App() {
       const rec = isRecord ? 100 : 0;
       if (rec > 0) applySave((prev) => ({ ...prev, credits: prev.credits + rec }));
       return rec;
+    }
+    if (results.mode === 'gp' && screen.name === 'race' && screen.setup.championshipRound !== undefined) {
+      // Championship round (decision 5): the purse replaces per-race position
+      // rewards; clean-racing / best-lap / record bonuses still pay per race.
+      // The round applies exactly once — a restart re-fire finds roundIndex
+      // already advanced and earns nothing.
+      const roundIndex = screen.setup.championshipRound;
+      const champNow = save.championship;
+      if (!champNow || champNow.roundIndex !== roundIndex) return 0;
+      let bonus = 0;
+      const gpPlayerRow = results.rows.find((r) => r.isPlayer);
+      if (gpPlayerRow && gpPlayerRow.finished && !gpPlayerRow.dnf && gpPlayerRow.collisions === 0) bonus += 5;
+      if (results.playerBestLap) bonus += 40;
+      if (isRecord) bonus += 100;
+      const mapped = results.rows.map((r) => ({
+        entrantId: r.isPlayer ? 'player' : (champNow.roster.find((e) => e.id !== 'player' && e.name === r.name)?.id ?? ''),
+        position: r.position, finished: !!r.finished, dnf: !!r.dnf, bestLap: r.bestLap,
+      }));
+      if (mapped.some((m) => !m.entrantId)) return 0;
+      const preview = applyRoundResult(champNow, roundIndex, mapped);
+      if (!preview.applied) return 0;
+      const won = results.playerPosition === 1 && results.rows.length > 1;
+      applySave((prev) => {
+        if (!prev.championship) return { ...prev, credits: prev.credits + bonus, races: prev.races + 1, wins: prev.wins + (won ? 1 : 0) };
+        const res = applyRoundResult(prev.championship, roundIndex, mapped);
+        if (!res.applied) return prev;
+        return {
+          ...prev, championship: res.state,
+          credits: prev.credits + bonus + res.purseAwarded,
+          races: prev.races + 1, wins: prev.wins + (won ? 1 : 0),
+        };
+      });
+      return bonus + preview.purseAwarded;
     }
     const base = POSITION_REWARDS[Math.min(5, results.playerPosition - 1)] ?? 30;
     let reward = base;
@@ -194,7 +268,7 @@ export default function App() {
       name: 'race',
       setup: {
         track: session.track, mode: 'online', laps: session.laps, weather: session.weather,
-        pitRule: session.weather !== 'dry',
+        pitRule: session.pitRule,
         racers: session.racers, playerIndex: session.playerIndex,
         socket: session.socket, serverCarIds: session.serverCarIds, spectator: session.spectator, code: session.code,
       },
@@ -219,12 +293,26 @@ export default function App() {
         spectator={s.spectator}
         muted={save.muted}
         onToggleMute={toggleMute}
-        onExit={() => exitRace(s.socket, s.mode === 'online')}
+        onExit={() => (s.championshipRound !== undefined ? setScreen({ name: 'grandprix' }) : exitRace(s.socket, s.mode === 'online'))}
         onBackToLobby={s.mode === 'online' ? () => setScreen({ name: 'lobby', socket: s.socket, code: s.code }) : undefined}
         onRaceEnd={handleRaceEnd}
         onGhostLap={handleGhostLap}
         onEditTrack={() => setScreen({ name: 'editor', track: s.track })}
       />
+    );
+  }
+
+  if (screen.name === 'grandprix') {
+    return (
+      <div className="app-bg">
+        <GrandPrix
+          save={save}
+          onExit={() => setScreen({ name: 'menu' })}
+          onCreateChampionship={startChampionship}
+          onAbandonChampionship={abandonChampionship}
+          onStartRound={startChampionshipRound}
+        />
+      </div>
     );
   }
 
@@ -267,7 +355,7 @@ export default function App() {
           initialCode={screen.code}
           onExit={() => setScreen({ name: 'menu' })}
           onStartOnline={startOnline}
-          onStartOffline={(track, laps, weather) => startLocalRace(track, 'quick', laps, weather, weather !== 'dry', 6)}
+          onStartOffline={(track, laps, weather) => startLocalRace(track, 'quick', laps, weather, false, 6)}
         />
       </div>
     );
@@ -317,13 +405,11 @@ export default function App() {
 
           <section className="panel mode-card mode-gp">
             <h2>🏆 Grand Prix</h2>
-            <p>Longer race, dynamic weather grip and — on tracks with a pit lane — the pit rule: cross the blue pit zone slowly every lap or take +5s.</p>
-            <label className="field-label">Weather
-              <select value={gpWeather} onChange={(e) => setGpWeather(e.target.value as Weather)}>
-                <option value="dry">Dry</option><option value="wet">Wet</option><option value="storm">Storm</option>
-              </select>
-            </label>
-            <button className="btn btn-primary btn-block" onClick={() => startLocalRace(menuTrack, 'gp', 5, gpWeather, true, 6)}>Start Grand Prix</button>
+            <p>Seven-round championship over every official circuit: fixed rivals, points table, weather progression, pit rule (one slow pass per race) and a podium purse.</p>
+            <button className="btn btn-primary btn-block" onClick={() => setScreen({ name: 'grandprix' })}>Open championship</button>
+            {save.championship && (
+              <p className="fine-print">{isChampionshipComplete(save.championship) ? 'Championship complete — view the champion.' : `In progress: round ${save.championship.roundIndex + 1} of 7 next.`}</p>
+            )}
           </section>
 
           <section className="panel mode-card mode-tt">

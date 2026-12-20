@@ -5,6 +5,7 @@ import { TrackSpline } from '../../shared/spline.js';
 import GameCanvas from '../game/GameCanvas.js';
 import { ExternalInput, HudState, RaceMode, RaceResults, RacerSetup, Weather } from '../game/types.js';
 import { GhostLap } from '../store/save.js';
+import { PIT_SPEED_LIMIT } from '../../shared/sim.js';
 
 interface Props {
   track: TrackDefinition;
@@ -172,7 +173,7 @@ export default function RaceScreen(props: Props) {
           <span className="hud-dim">LAP {fmtTime(hud?.lapTime ?? 0)}</span>
           <span className="hud-dim">BEST {fmtTime(hud?.bestLap ?? null)}</span>
         </div>
-        <div className="hud-weather">{WEATHER_LABEL[props.weather]}{props.pitRule && spline && spline.pitZones.length > 0 ? ' · Pit rule: slow in the blue zone every lap' : ''}</div>
+        <div className="hud-weather">{WEATHER_LABEL[props.weather]}{props.pitRule && spline && spline.pitZones.length > 0 ? ` · Pit rule: one pass ≤ ${PIT_SPEED_LIMIT} in the blue zone` : ''}</div>
         {hud && hud.penaltyTime > 0 && <div className="hud-penalty">Penalty +{hud.penaltyTime.toFixed(0)}s</div>}
       </div>
 
@@ -186,7 +187,14 @@ export default function RaceScreen(props: Props) {
       {/* zone chips */}
       <div className="hud-chips">
         {hud?.inLaneZone && <span className="chip chip-lane">⇄ LANE CHANGE READY</span>}
-        {hud?.inPitZone && <span className="chip chip-pit">{props.pitRule ? 'PIT ZONE — SLOW DOWN' : 'PIT ZONE'}</span>}
+        {props.pitRule && spline && spline.pitZones.length > 0 && hud && (
+          hud.pitDone
+            ? <span className="chip chip-pit">PIT DONE ✓</span>
+            : hud.inPitZone
+              ? <span className="chip chip-pit">PIT ZONE — SLOW DOWN (≤{PIT_SPEED_LIMIT})</span>
+              : <span className="chip chip-pit">PIT REQUIRED — one slow pass</span>
+        )}
+        {!props.pitRule && hud?.inPitZone && <span className="chip chip-pit">PIT ZONE</span>}
         {hud && hud.drift > 0.35 && <span className="chip" style={{ background: '#ff7a1a', color: '#1c1206' }}>🌀 DRIFT {Math.abs(Math.round(hud.slipAngle * 57.3))}° — catch it or bin it</span>}
         {hud?.phasing && <span className="chip" style={{ background: '#35d5ff', color: '#06202b' }}>👻 PHASING…</span>}
         {hud?.gamepadConnected && <span className="chip" style={{ background: '#2ecc71', color: '#06210f' }}>🎮 PAD</span>}
@@ -300,10 +308,10 @@ export default function RaceScreen(props: Props) {
               </tbody>
             </table>
             <div className="modal-actions">
-              {props.mode !== 'online' && <button className="btn btn-primary" onClick={restart}>Race again</button>}
+              {props.mode !== 'online' && props.mode !== 'gp' && <button className="btn btn-primary" onClick={restart}>Race again</button>}
               {props.mode === 'online' && isHost && <button className="btn btn-primary" onClick={rematch}>Rematch</button>}
               {props.mode === 'custom' && <button className="btn" onClick={props.onEditTrack}>Back to editor</button>}
-              <button className="btn" onClick={props.mode === 'online' && props.onBackToLobby ? props.onBackToLobby : props.onExit}>{props.mode === 'online' ? 'Back to lobby' : 'Main menu'}</button>
+              <button className="btn" onClick={props.mode === 'online' && props.onBackToLobby ? props.onBackToLobby : props.onExit}>{props.mode === 'online' ? 'Back to lobby' : props.mode === 'gp' ? 'Championship' : 'Main menu'}</button>
             </div>
           </div>
         </div>

@@ -50,6 +50,7 @@ for (const [label, payload] of [
   ['godmode weather', { name: 'A', levels: [0, 0, 0, 0], weather: 'godmode' }],
   ['laps string', { name: 'A', levels: [0, 0, 0, 0], laps: 'abc' }],
   ['levels string', { name: 'A', levels: 'nope' }],
+  ['pitRule string', { name: 'A', levels: [0, 0, 0, 0], pitRule: 'yes' }],
   ['null payload', null],
 ] as const) {
   a.emit('create-room', payload);
@@ -106,6 +107,28 @@ const cheatMine = cheatStart?.grid?.[0];
 check('server stats: levels clamped to 10, unknown body = starter',
   cheatMine?.stats?.topSpeed === 48 && cheatMine?.stats?.grip === 60 && cheatMine?.body === 'studio-gt',
   JSON.stringify(cheatMine));
+
+// Pit-rule flag (Phase 4): host-set boolean at room creation; weather no
+// longer implies it — a wet online race is unenforced unless the host opted in.
+{
+  const w = await connect();
+  w.emit('create-room', { name: 'Wet', levels: [0, 0, 0, 0], weather: 'wet' });
+  await once(w, 'room-created');
+  const wetStartP = once(w, 'race-start', 6000);
+  w.emit('start-race');
+  const wetStart = await wetStartP as { weather?: string; pitRule?: boolean } | null;
+  check('wet online race: pitRule defaults false (no enforcement)', wetStart?.weather === 'wet' && wetStart?.pitRule === false, JSON.stringify(wetStart));
+  w.disconnect();
+
+  const pr = await connect();
+  pr.emit('create-room', { name: 'Pit', levels: [0, 0, 0, 0], pitRule: true });
+  await once(pr, 'room-created');
+  const pitStartP = once(pr, 'race-start', 6000);
+  pr.emit('start-race');
+  const pitStart = await pitStartP as { pitRule?: boolean } | null;
+  check('host pitRule=true reaches race-start payload', pitStart?.pitRule === true, JSON.stringify(pitStart));
+  pr.disconnect();
+}
 
 // Private rooms must not be dropped into by quick-match.
 const p1 = await connect();

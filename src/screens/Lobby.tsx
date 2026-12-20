@@ -13,6 +13,7 @@ export interface OnlineSession {
   track: TrackDefinition;
   laps: number;
   weather: Weather;
+  pitRule: boolean;
   racers: RacerSetup[];
   playerIndex: number;
   serverCarIds: string[];
@@ -85,7 +86,7 @@ export default function Lobby(props: Props) {
     socket.on('error-msg', (m: string) => setMsg(m));
     socket.on('race-start', (payload: {
       code?: string;
-      track: TrackDefinition; laps: number; weather: Weather;
+      track: TrackDefinition; laps: number; weather: Weather; pitRule?: boolean;
       carIds: string[]; mySlot: number;
       grid: Array<{ name: string; color: string; isAI: boolean; body?: string; stats?: CarStats }>;
     }) => {
@@ -106,7 +107,7 @@ export default function Lobby(props: Props) {
         body: g.body ?? (i === payload.mySlot ? props.save.selectedBody : 'studio-gt'),
       }));
       props.onStartOnline({
-        socket, code: payload.code || code || '', track: payload.track, laps: payload.laps, weather: payload.weather,
+        socket, code: payload.code || code || '', track: payload.track, laps: payload.laps, weather: payload.weather, pitRule: payload.pitRule === true,
         racers, playerIndex: Math.max(0, payload.mySlot), serverCarIds: payload.carIds, spectator,
       });
     });
@@ -196,7 +197,7 @@ export default function Lobby(props: Props) {
               </select>
             </label>
           </div>
-          <p className="fine-print">Weather sets grip (Wet ×0.78, Storm ×0.62) and enables the Grand Prix pit rule on the server.</p>
+          <p className="fine-print">Weather sets grip (Wet ×0.78, Storm ×0.62). The GP pit rule runs only when a room enables it — online races are unenforced by default.</p>
           <button className="btn btn-primary btn-block" disabled={status !== 'online' || !!lobby} onClick={create}>Create private room</button>
           <button className="btn btn-block" disabled={status !== 'online' || !!lobby} onClick={() => { setMsg('Searching for racers… you will be dropped into an open lobby, or a race will start shortly.'); socketRef.current?.emit('quick-match', { name: props.save.name, levels: levels(), bodyId: props.save.selectedBody, laps, weather }); }}>
             ⚡ Quick match — jump into a race

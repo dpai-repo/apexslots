@@ -374,6 +374,17 @@ code { background: rgba(255,255,255,0.09); padding: 1px 6px; border-radius: 6px;
 .results-table th { color: var(--ink-dim); font-size: 12px; text-transform: uppercase; letter-spacing: .5px; }
 .results-table tr.me td { background: rgba(242,183,5,0.12); font-weight: 800; }
 
+.gp-layout { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; align-items: start; }
+.gp-rounds { display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px; }
+.gp-round { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border: 1px solid var(--panel-edge); border-radius: 10px; }
+.gp-round.next { border-color: var(--accent2); background: rgba(242,183,5,0.10); }
+.gp-round.done { opacity: 0.75; }
+.gp-round-name { flex: 1; display: flex; flex-direction: column; }
+.gp-round-name small { color: var(--ink-dim); }
+.gp-round-state { font-size: 13px; white-space: nowrap; }
+.gp-next { display: flex; flex-direction: column; gap: 8px; }
+.gp-champion { font-size: 20px; font-weight: 800; margin: 4px 0 2px; }
+
 @media (max-width: 640px) {
   .hud-standings { display: none; }
   .hud-bottom-right { width: 190px; bottom: 108px; }

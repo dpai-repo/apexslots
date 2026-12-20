@@ -1,5 +1,6 @@
 import { TrackDefinition, validateTrackShape } from '../../shared/trackModel.js';
 import { BODIES } from '../../shared/bodies.js';
+import { ChampionshipState, sanitizeChampionship } from '../../shared/championship.js';
 
 export interface GhostLap {
   trackId: string;
@@ -18,6 +19,7 @@ export interface SaveData {
   customTracks: TrackDefinition[]; // player-published local tracks
   communityPlays: Record<string, number>;
   bestLaps: Record<string, GhostLap>;
+  championship: ChampionshipState | null; // in-progress/completed Grand Prix, if any
   races: number;
   wins: number;
   muted: boolean;
@@ -37,6 +39,7 @@ export function defaultSave(): SaveData {
     customTracks: [],
     communityPlays: {},
     bestLaps: {},
+    championship: null,
     races: 0,
     wins: 0,
     muted: false,
@@ -109,6 +112,8 @@ export function loadSave(): SaveData {
         : [],
       communityPlays,
       bestLaps,
+      // Corrupted championship state degrades to "no championship", never a crash.
+      championship: sanitizeChampionship(parsed.championship),
       races,
       wins: Math.min(finiteNum(parsed.wins, 0), races),
       muted: typeof parsed.muted === 'boolean' ? parsed.muted : d.muted,
