@@ -162,11 +162,27 @@ Every track is validated before it can be raced or published
 Tracks are lightweight JSON: **export/import files, or copy a share link**
 (`#track=…`) that opens the layout straight in the editor. The Hub lists
 official, community, server-published and your local tracks with play counts;
-**Publish** shares a track to every player via the game server (persisted as
-JSON, deletable only by its owner — ownership is a per-install token presented
-in the socket handshake and stored server-side as a hash, never broadcast).
-Credits are local: racing someone else's community/server track earns you a
-small ◆5 discovery bonus for its first few plays on your client (there is no
+**Publish** submits a track to the game server (persisted as JSON on the
+server, written atomically via temp-file + rename).
+
+Published tracks go through a **moderation queue**: a new submission is
+`pending` — visible only to its owner — until an admin approves it, after
+which every player sees it as a community track. Re-publishing your own
+track bumps its version and sends it back to `pending` for another look;
+rejected/hidden tracks likewise stay visible only to their owner (with a
+status chip in the Hub). Operators enable moderation by setting the
+`ADMIN_TOKEN` env var on the server (`ADMIN_TOKEN=… npm run server`); a
+client that presents that token as its handshake `ownerId` is the admin and
+gets Approve / Reject / Hide / Unhide controls in the Hub (unset env = no
+admins, everything else unaffected). Ownership is a per-install token
+presented in the socket handshake and stored server-side as a hash, never
+broadcast; only the owner can delete their tracks (legacy registry entries
+migrate to `approved` on load). Players can **rate** published tracks
+★1–5 (one vote per install token — re-rating adjusts your vote) and
+**report** tracks for the admins (rate-limited); the Hub shows the real
+average and vote count, or ★ — when nobody has rated a track yet. Credits
+are local: racing someone else's community/server track earns you a small
+◆5 discovery bonus for its first few plays on your client (there is no
 server account to pay creators into). Published and custom tracks are also
 selectable in the multiplayer lobby.
 

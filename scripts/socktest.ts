@@ -1,5 +1,6 @@
-// Smoke test: (1) published-track registry — publish, broadcast, owner-only
-// delete; (2) two socket clients race a CUSTOM track definition on the
+// Smoke test: (1) published-track registry — publish (now 'pending': owner
+// sees it, other clients don't until admin approval — covered in sectest),
+// owner-only delete; (2) two socket clients race a CUSTOM track definition on the
 // authoritative server to completion, snapshots carry moving cars.
 import { io } from 'socket.io-client';
 import { officialTracks } from '../shared/trackModel.js';
@@ -29,7 +30,8 @@ let code = '';
 let snapshots = 0;
 let maxSpeed = 0;
 let finished = false;
-let publishedList: Array<{ def: { id: string }; ownerId: string }> = [];
+let publishedList: Array<{ def: { id: string }; status?: string }> = [];
+let publishedListB: Array<{ def: { id: string }; status?: string }> = [];
 let publishResult: { ok: boolean; error?: string } | null = null;
 let lastError = '';
 let sawPublished = false;
@@ -40,6 +42,7 @@ a.on('published-tracks', (list: typeof publishedList) => {
   if (publishedList.some((e) => e.def.id === pubDef.id)) sawPublished = true;
   else if (sawPublished) sawDeleted = true;
 });
+b.on('published-tracks', (list: typeof publishedListB) => { publishedListB = Array.isArray(list) ? list : []; });
 a.on('publish-result', (r: { ok: boolean; error?: string }) => { publishResult = r; });
 a.on('room-created', ({ code: c }: { code: string }) => {
   code = c;
@@ -76,7 +79,9 @@ async function registryPhase() {
   if (!connected) return;
   a.emit('publish-track', { track: pubDef });
   check('publish accepted', await waitFor(() => publishResult?.ok === true), publishResult ? JSON.stringify(publishResult) : 'no result');
-  check('registry broadcast lists track', await waitFor(() => sawPublished));
+  check('registry broadcast lists own track as pending', await waitFor(() => sawPublished && publishedList.some((e) => e.def.id === pubDef.id && e.status === 'pending')));
+  await new Promise((r) => setTimeout(r, 700));
+  check('pending track not visible to other client', !publishedListB.some((e) => e.def.id === pubDef.id));
   b.emit('delete-track', { id: pubDef.id });
   await new Promise((r) => setTimeout(r, 700));
   check('non-owner delete rejected', /only delete your own/.test(lastError) && publishedList.some((e) => e.def.id === pubDef.id), lastError);

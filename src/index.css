@@ -245,6 +245,11 @@ code { background: rgba(255,255,255,0.09); padding: 1px 6px; border-radius: 6px;
 .tag-community { background: #57a8e833; color: #9fd0ff; border: 1px solid #57a8e866; }
 .tag-yours { background: #f2b70526; color: #ffd35c; border: 1px solid #f2b70566; }
 .tag-difficulty { background: rgba(255,255,255,0.08); color: var(--ink-dim); border: 1px solid rgba(255,255,255,0.16); }
+.tag-pending { background: #f2b70526; color: #ffd35c; border: 1px solid #f2b70566; }
+.tag-rejected { background: #e3402e33; color: #ff9a86; border: 1px solid #e3402e66; }
+.tag-hidden { background: rgba(255,255,255,0.08); color: var(--ink-dim); border: 1px dashed rgba(255,255,255,0.3); }
+.hub-stars { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 8px; }
+.hub-admin { margin-top: 8px; }
 .hub-blurb { margin: 2px 0 0; font-style: italic; }
 .hub-plays { color: var(--ink-dim); font-size: 13px; }
 .hub-mini { width: 100%; height: auto; background: #241a10; border-radius: 10px; }

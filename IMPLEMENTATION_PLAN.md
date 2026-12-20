@@ -17,7 +17,7 @@
 | 4 | Grand Prix championship + pit-lane enforcement | P1 | L | 1 | ☑ |
 | 5 | Audio refinement pass | P3 | M | 0, 1, 2 | ☑ |
 | 6 | Track accessories (parked cars, tyre stacks) | P3 | M | 4 (pit anchors; rest parallel-safe) | ☑ |
-| 7 | Track Hub submission backend (moderation/ratings/admin) | P3 | L | 0 only | ☐ |
+| 7 | Track Hub submission backend (moderation/ratings/admin) | P3 | L | 0 only | ☑ |
 
 Execution order is by priority/dependency, not the order features were
 requested. Phases 2 and 3 touch only client input/rendering files and may run
@@ -508,6 +508,45 @@ loads unchanged in behaviour; typecheck/build; manual two-client check
 
 **Out of scope:** accounts/passwords (owner-token model stays); server-side
 search/pagination (revisit if registry grows).
+
+**Completed 2026-12-20:** `PublishedTrack` gained `status`
+(pending/approved/rejected/hidden), `submittedAt`/`updatedAt`, `version`,
+`ratingSum`/`ratingCount`, per-voter `ratings` (owner-hash → stars, persisted
+in the registry JSON, never broadcast) and `reports`; `loadRegistry()`
+migrates legacy entries to `approved` v1 with zero ratings (sectest seeds a
+legacy-format entry to prove it). New publishes enter `pending` (admin
+publishes go straight to `approved`); owner re-publish bumps `version`,
+resets `submittedAt` and returns to `pending`, preserving plays/ratings/
+reports. `publishedListFor()` is personalised: others see only `approved`,
+owners also see their own pending/rejected/hidden, admins (handshake token
+hash equals `ADMIN_TOKEN` env hash; unset env = no admins) see all, flagged
+per-entry with `isAdmin`. Events via `safe()`: `rate-track` (identity
+required, integer stars clamped 1..5, one vote per owner hash — re-rating
+adjusts in place, invisible tracks unrateable), `moderate-track`
+(admin-only approve/reject/hide/unhide; unhide → `approved`),
+`report-track` (increments `reports`, 10/min per socket like publish;
+anonymous allowed per the plan's literal wording). Results come back as
+`rate-result`/`moderate-result`/`report-result`, and `publish-result` now
+carries `status`/`version`. Persistence writes temp + rename. Beyond the
+listed steps, registry tracks addressed by id in `resolveTrack()` and the
+quick-match pool are now approved-only (owner/admin excepted), so moderation
+can't be bypassed by guessing an id. Client: `TrackHub.tsx` dropped the
+fake `ratingOf()` for server `ratingSum/count` (★ — when unrated) with ★1–5
+rate buttons, a Report button, status chips, owner Re-publish, and admin
+Approve/Reject/Hide/Unhide buttons when `isAdmin`; Editor publish toast now
+reflects pending vs approved. Tests: `sectest.ts` ownership checks updated
+for pending visibility, plus a Phase 7 block that spawns an isolated server
+(temp cwd registry, `ADMIN_TOKEN` set) covering non-admin moderation
+rejected, pending invisibility, admin approve/reject/hide/unhide, rating
+clamp+dedupe, anonymous rate rejection, report rate-limit, admin-publish
+fast-track, re-publish version bump and legacy migration; `socktest.ts`
+asserts owner-sees-pending/other-doesn't alongside the race. Verified:
+`typecheck`, `test:sim`, `build`, `test:server`, `socktest`, dev-server
+smoke (index 200, Hub module serves the new code). Deviations: sectest
+spawns its own admin-enabled server rather than depending on how the main
+test server was started; `report-track` does not require a client identity
+(only publish/rate do); full list rebroadcast on every hub change kept
+(simple-first, per plan).
 
 ---
 

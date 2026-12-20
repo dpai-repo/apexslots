@@ -432,8 +432,12 @@ function EditorInner(props: Props) {
     let settled = false;
     const done = (msg: string) => { if (settled) return; settled = true; setToast(msg); socket.disconnect(); };
     socket.on('connect', () => socket.emit('publish-track', { track: d }));
-    socket.once('publish-result', (r: { ok: boolean; id?: string; error?: string }) =>
-      done(r.ok ? `“${d.name}” published to your garage & the community Track Hub.` : `Saved locally. Server publish failed: ${r.error ?? 'unknown error'}`));
+    socket.once('publish-result', (r: { ok: boolean; id?: string; status?: string; error?: string }) =>
+      done(r.ok
+        ? (r.status === 'pending'
+          ? `“${d.name}” saved to your garage & submitted to the community Track Hub — pending approval before other players can see it.`
+          : `“${d.name}” published to your garage & the community Track Hub.`)
+        : `Saved locally. Server publish failed: ${r.error ?? 'unknown error'}`));
     socket.once('connect_error', () => done('Saved locally — game server unreachable, so not published to the community hub. (Run `npm run server`.)'));
     setTimeout(() => done('Saved locally — server publish timed out.'), 8000);
   };
@@ -837,7 +841,7 @@ function EditorInner(props: Props) {
               </div>
             </div>
           )}
-          <p className="fine-print">Tracks are lightweight JSON — a full layout is a few KB. Publishing shares the track to the community hub (deletable only by you); credits are local, so racing others' tracks earns you a small discovery bonus.</p>
+          <p className="fine-print">Tracks are lightweight JSON — a full layout is a few KB. Publishing submits the track to the community hub, where it appears for other players once approved (pending until then; deletable only by you); credits are local, so racing others' tracks earns you a small discovery bonus.</p>
           <p className="fine-print">Tip: a loop only closes when every bend adds up to 360° and the straights bring you home. Quarter straights and 22½° curves are your fine-adjustment pieces.</p>
         </aside>
       </div>

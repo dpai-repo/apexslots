@@ -2,6 +2,11 @@
 // server must stay alive. Run against a running server:
 //   npm run server &  npm run test:server
 import { io, type Socket } from 'socket.io-client';
+import { spawn } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { officialTracks } from '../shared/trackModel.js';
 
 const url = process.env.APEX_SERVER ?? 'http://localhost:3001';
@@ -172,7 +177,7 @@ check('throttle lease-decays to neutral after inputs stop', lastThrottle < 0.1, 
   const base = structuredClone(officialTracks()[0]);
   const o1 = await connect('owner-token-alpha');
   const o2 = await connect('owner-token-beta');
-  type PubEntry = { def: { id: string; name: string }; mine: boolean };
+  type PubEntry = { def: { id: string; name: string }; mine: boolean; status?: string; ratingSum?: number; ratingCount?: number };
   let list1: PubEntry[] = [], list2: PubEntry[] = [];
   o1.on('published-tracks', (l: PubEntry[]) => { list1 = Array.isArray(l) ? l : []; });
   o2.on('published-tracks', (l: PubEntry[]) => { list2 = Array.isArray(l) ? l : []; });
@@ -184,9 +189,12 @@ check('throttle lease-decays to neutral after inputs stop', lastThrottle < 0.1, 
   const mine1 = list1.find((e) => e.def.id === ownId);
   const mine2 = list2.find((e) => e.def.id === ownId);
   check('owner publish accepted under its id', r1?.ok === true && r1?.id === ownId, JSON.stringify(r1));
-  check('broadcast personalised: mine=true only for owner', mine1?.mine === true && mine2?.mine === false);
+  // Phase 7: a fresh submission is 'pending' — the owner sees it (mine=true),
+  // other clients don't see it at all until an admin approves it.
+  check('pending: owner sees own submission (mine=true, status=pending), other client does not see it',
+    mine1?.mine === true && mine1?.status === 'pending' && mine2 === undefined, JSON.stringify([mine1, mine2]));
   check('no owner token/hash in broadcast payloads',
-    !JSON.stringify([list1, list2]).includes('owner-token') && !/ownerHash|ownerId/.test(JSON.stringify(list1)));
+    !JSON.stringify([list1, list2]).includes('owner-token') && !/ownerHash|ownerId|ratings/.test(JSON.stringify(list1)));
 
   // Attacker republishes the same id with a defaced def: server must issue
   // a FRESH id, leaving the owner's entry untouched.
@@ -218,6 +226,169 @@ check('throttle lease-decays to neutral after inputs stop', lastThrottle < 0.1, 
   check('owner delete works', !list1.some((e) => e.def.id === ownId) && !list2.some((e) => e.def.id === stolenId));
   o1.disconnect();
   o2.disconnect();
+}
+
+// ── Phase 7 Hub backend: moderation lifecycle, real ratings, reports ──
+// Runs against an isolated spawned server (temp cwd → its own registry file,
+// ADMIN_TOKEN set) so the admin flows are exercised regardless of how the
+// main test server was started. Also seeds a legacy-format registry entry
+// to verify migration to 'approved'.
+{
+  const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+  const dataDir = mkdtempSync(join(tmpdir(), 'apexslots-hubtest-'));
+  const port = 20000 + Math.floor(Math.random() * 20000);
+  const hubUrl = `http://127.0.0.1:${port}`;
+  const adminToken = 'sectest-admin-token';
+  const legacyDef = { ...structuredClone(officialTracks()[0]), id: 'legacy-hub-track', name: 'Legacy Track' };
+  mkdirSync(join(dataDir, 'server-data'), { recursive: true });
+  writeFileSync(join(dataDir, 'server-data', 'published-tracks.json'),
+    JSON.stringify([{ def: legacyDef, ownerHash: 'legacy-owner-hash-value', plays: 7, publishedAt: 123456789 }]));
+  const child = spawn(join(root, 'node_modules', '.bin', 'tsx'), [join(root, 'server', 'server.ts')],
+    { cwd: dataDir, env: { ...process.env, PORT: String(port), ADMIN_TOKEN: adminToken }, stdio: 'ignore' });
+  type HubEntry = { def: { id: string; name: string }; mine: boolean; plays?: number; status?: string; version?: number; ratingSum?: number; ratingCount?: number; reports?: number; isAdmin?: boolean };
+  const connectHub = (ownerId: string | null): Promise<Socket> => new Promise((resolve, reject) => {
+    const s = io(hubUrl, { transports: ['websocket'], timeout: 6000, auth: ownerId ? { ownerId } : undefined });
+    s.on('connect', () => resolve(s));
+    s.on('connect_error', reject);
+    setTimeout(() => reject(new Error('hub connect timeout')), 8000);
+  });
+  const waitFor = async (pred: () => boolean, ms = 8000): Promise<boolean> => {
+    const t0 = Date.now();
+    while (Date.now() - t0 < ms) { if (pred()) return true; await wait(100); }
+    return pred();
+  };
+  const emitResult = async (s: Socket, ev: string, payload: unknown, resEv: string) => {
+    const p = once(s, resEv, 4000);
+    s.emit(ev, payload);
+    return await p as Record<string, unknown> | null;
+  };
+  const sockets: Socket[] = [];
+  try {
+    let up = false;
+    for (let i = 0; i < 50 && !up; i++) {
+      try { up = (await fetch(new URL('/health', hubUrl))).ok; } catch { /* not up yet */ }
+      if (!up) await wait(200);
+    }
+    check('hub-test server (isolated, ADMIN_TOKEN set) starts', up);
+    if (up) {
+      const stamp = Date.now().toString(36);
+      const trackId = `hub-sectest-${stamp}`;
+      const track2Id = `hub-sectest2-${stamp}`;
+      const adminTrackId = `hub-sectest-admin-${stamp}`;
+      const base = structuredClone(officialTracks()[0]);
+      const ownerA = await connectHub('hub-owner-alpha');
+      const otherB = await connectHub('hub-owner-beta');
+      const admin = await connectHub(adminToken);
+      const anon = await connectHub(null);
+      sockets.push(ownerA, otherB, admin, anon);
+      let listA: HubEntry[] = [], listB: HubEntry[] = [], listAdmin: HubEntry[] = [];
+      ownerA.on('published-tracks', (l: HubEntry[]) => { listA = Array.isArray(l) ? l : []; });
+      otherB.on('published-tracks', (l: HubEntry[]) => { listB = Array.isArray(l) ? l : []; });
+      admin.on('published-tracks', (l: HubEntry[]) => { listAdmin = Array.isArray(l) ? l : []; });
+
+      // Submit → pending: owner + admin see it, other clients don't.
+      const pub = await emitResult(ownerA, 'publish-track', { track: { ...base, id: trackId, name: 'HubTrack' } }, 'publish-result');
+      check('hub publish accepted as pending v1', pub?.ok === true && pub?.status === 'pending' && pub?.version === 1, JSON.stringify(pub));
+      check('hub broadcasts arrive', await waitFor(() => listA.some((e) => e.def.id === trackId) && listB.length > 0));
+      const legacyB = listB.find((e) => e.def.id === 'legacy-hub-track');
+      check('legacy registry entry migrates to approved (visible to others, plays/version kept, unrated)',
+        legacyB?.status === 'approved' && legacyB?.plays === 7 && legacyB?.version === 1 && legacyB?.ratingCount === 0, JSON.stringify(legacyB));
+      check('pending invisible to other client, visible to owner+admin (isAdmin flagged)',
+        !listB.some((e) => e.def.id === trackId)
+        && listA.find((e) => e.def.id === trackId)?.status === 'pending'
+        && listA.find((e) => e.def.id === trackId)?.mine === true
+        && listAdmin.find((e) => e.def.id === trackId)?.status === 'pending'
+        && listAdmin.find((e) => e.def.id === trackId)?.isAdmin === true);
+      check('no token/hash/ratings in hub broadcasts',
+        !JSON.stringify([listA, listB, listAdmin]).includes('hub-owner')
+        && !JSON.stringify([listA, listB, listAdmin]).includes(adminToken)
+        && !JSON.stringify([listA, listB, listAdmin]).includes('legacy-owner-hash-value')
+        && !/ownerHash|ownerId|"ratings"/.test(JSON.stringify(listB)));
+
+      // Non-admin moderation + rating a pending track are rejected.
+      const modNo = await emitResult(otherB, 'moderate-track', { id: trackId, action: 'approve' }, 'moderate-result');
+      check('non-admin moderation rejected', modNo?.ok === false
+        && listA.find((e) => e.def.id === trackId)?.status === 'pending', JSON.stringify(modNo));
+      const ratePending = await emitResult(otherB, 'rate-track', { id: trackId, stars: 5 }, 'rate-result');
+      check('rating a pending (invisible) track rejected', ratePending?.ok === false, JSON.stringify(ratePending));
+
+      // Admin approves → both see it as approved.
+      const modOk = await emitResult(admin, 'moderate-track', { id: trackId, action: 'approve' }, 'moderate-result');
+      check('admin approve accepted', modOk?.ok === true && modOk?.status === 'approved', JSON.stringify(modOk));
+      check('approved track visible to other client', await waitFor(() => listB.find((e) => e.def.id === trackId)?.status === 'approved'));
+
+      // Ratings: clamp, dedupe (re-rate adjusts), anonymous + malformed rejected.
+      const r1 = await emitResult(otherB, 'rate-track', { id: trackId, stars: 5 }, 'rate-result');
+      check('rate 5★ recorded (sum=5,count=1)', r1?.ok === true && r1?.ratingSum === 5 && r1?.ratingCount === 1, JSON.stringify(r1));
+      const r2 = await emitResult(otherB, 'rate-track', { id: trackId, stars: 3 }, 'rate-result');
+      check('re-rate dedupes to one vote (sum=3,count=1)', r2?.ok === true && r2?.ratingSum === 3 && r2?.ratingCount === 1, JSON.stringify(r2));
+      const r3 = await emitResult(otherB, 'rate-track', { id: trackId, stars: 99 }, 'rate-result');
+      check('stars clamped to 5 (sum=5,count=1)', r3?.ok === true && r3?.stars === 5 && r3?.ratingSum === 5 && r3?.ratingCount === 1, JSON.stringify(r3));
+      const rAnon = await emitResult(anon, 'rate-track', { id: trackId, stars: 5 }, 'rate-result');
+      check('anonymous rate rejected', rAnon?.ok === false, JSON.stringify(rAnon));
+      const rBad = await emitResult(otherB, 'rate-track', { id: trackId, stars: 'five' }, 'rate-result');
+      check('non-numeric stars rejected', rBad?.ok === false, JSON.stringify(rBad));
+      const r4 = await emitResult(ownerA, 'rate-track', { id: trackId, stars: 0 }, 'rate-result');
+      check('second voter, 0★ clamped to 1 (sum=6,count=2)', r4?.ok === true && r4?.ratingSum === 6 && r4?.ratingCount === 2, JSON.stringify(r4));
+
+      // Reports: increments, rate-limited at 10/min like publishes.
+      let lastReport: Record<string, unknown> | null = null;
+      for (let i = 0; i < 10; i++) lastReport = await emitResult(otherB, 'report-track', { id: trackId }, 'report-result');
+      check('10 reports accepted (reports=10)', lastReport?.ok === true && lastReport?.reports === 10, JSON.stringify(lastReport));
+      const overReport = await emitResult(otherB, 'report-track', { id: trackId }, 'report-result');
+      check('11th report within a minute rate-limited', overReport?.ok === false, JSON.stringify(overReport));
+
+      // Admin-published tracks skip the queue (approved immediately).
+      const pubAdmin = await emitResult(admin, 'publish-track', { track: { ...base, id: adminTrackId, name: 'AdminTrack' } }, 'publish-result');
+      check('admin publish is approved immediately, visible to others',
+        pubAdmin?.ok === true && pubAdmin?.status === 'approved'
+        && await waitFor(() => listB.find((e) => e.def.id === adminTrackId)?.status === 'approved'), JSON.stringify(pubAdmin));
+
+      // Reject → owner sees 'rejected', others don't; approve restores.
+      await emitResult(ownerA, 'publish-track', { track: { ...base, id: track2Id, name: 'HubTrack2' } }, 'publish-result');
+      await waitFor(() => listA.some((e) => e.def.id === track2Id && e.status === 'pending'));
+      const rej = await emitResult(admin, 'moderate-track', { id: track2Id, action: 'reject' }, 'moderate-result');
+      check('admin reject: owner sees rejected, other client does not',
+        rej?.ok === true && rej?.status === 'rejected'
+        && await waitFor(() => listA.find((e) => e.def.id === track2Id)?.status === 'rejected')
+        && !listB.some((e) => e.def.id === track2Id), JSON.stringify(rej));
+      const badAction = await emitResult(admin, 'moderate-track', { id: trackId, action: 'explode' }, 'moderate-result');
+      check('invalid moderation action rejected', badAction?.ok === false, JSON.stringify(badAction));
+
+      // Hide → invisible to others, owner/admin still see it; unhide restores.
+      const hide = await emitResult(admin, 'moderate-track', { id: trackId, action: 'hide' }, 'moderate-result');
+      check('admin hide: others lose it, owner sees hidden',
+        hide?.ok === true && hide?.status === 'hidden'
+        && await waitFor(() => listA.find((e) => e.def.id === trackId)?.status === 'hidden')
+        && !listB.some((e) => e.def.id === trackId), JSON.stringify(hide));
+      const unhide = await emitResult(admin, 'moderate-track', { id: trackId, action: 'unhide' }, 'moderate-result');
+      check('admin unhide restores approved visibility',
+        unhide?.ok === true && unhide?.status === 'approved'
+        && await waitFor(() => listB.find((e) => e.def.id === trackId)?.status === 'approved'), JSON.stringify(unhide));
+
+      // Owner re-publish: version bumps, back to pending, ratings/reports kept.
+      const repub = await emitResult(ownerA, 'publish-track', { track: { ...base, id: trackId, name: 'HubTrack v2' } }, 'publish-result');
+      check('owner re-publish bumps version and returns to pending',
+        repub?.ok === true && repub?.status === 'pending' && repub?.version === 2, JSON.stringify(repub));
+      check('re-published pending hidden from others, ratings preserved for owner',
+        await waitFor(() => listA.find((e) => e.def.id === trackId)?.version === 2)
+        && listA.find((e) => e.def.id === trackId)?.ratingCount === 2
+        && !listB.some((e) => e.def.id === trackId));
+
+      // Cleanup on the isolated server.
+      ownerA.emit('delete-track', { id: trackId });
+      ownerA.emit('delete-track', { id: track2Id });
+      admin.emit('delete-track', { id: adminTrackId });
+      check('hub cleanup deletes remove tracks', await waitFor(() =>
+        !listA.some((e) => e.def.id === trackId) && !listB.some((e) => e.def.id === adminTrackId), 4000));
+    }
+  } finally {
+    for (const s of sockets) { try { s.disconnect(); } catch { /* already gone */ } }
+    try { child.kill('SIGTERM'); } catch { /* already gone */ }
+    await wait(400);
+    try { if (child.exitCode === null) child.kill('SIGKILL'); } catch { /* already gone */ }
+    rmSync(dataDir, { recursive: true, force: true });
+  }
 }
 
 // Finished-room lifecycle: idle racers DNF at 30s, race-finished is the

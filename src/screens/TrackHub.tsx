@@ -13,7 +13,13 @@ interface Props {
   onChangeSave: (s: SaveData) => void;
 }
 
-interface ServerTrack { def: TrackDefinition; mine: boolean; plays: number; publishedAt: number }
+type TrackStatus = 'pending' | 'approved' | 'rejected' | 'hidden';
+
+interface ServerTrack {
+  def: TrackDefinition; mine: boolean; plays: number; publishedAt: number;
+  status?: TrackStatus; submittedAt?: number; updatedAt?: number; version?: number;
+  ratingSum?: number; ratingCount?: number; reports?: number; isAdmin?: boolean;
+}
 
 function communityTracks(): TrackDefinition[] {
   // Neon Docks — wide Radius-4 sweepers all round, lane-change straight up top, pit at the back.
@@ -76,8 +82,19 @@ export default function TrackHub(props: Props) {
     const socket = io(SOCKET_URL, { transports: ['websocket', 'polling'], auth: { ownerId: props.save.ownerId } });
     socketRef.current = socket;
     socket.on('published-tracks', (list: ServerTrack[]) => setServerTracks(Array.isArray(list) ? list : []));
-    socket.on('publish-result', (r: { ok: boolean; error?: string }) => {
-      setToast(r.ok ? 'Track published to the Hub for everyone.' : `Publish failed: ${r.error ?? 'unknown error'}`);
+    socket.on('publish-result', (r: { ok: boolean; status?: string; error?: string }) => {
+      setToast(r.ok
+        ? (r.status === 'pending' ? 'Submitted to the Track Hub — pending approval before other players can see it.' : 'Track published to the Hub for everyone.')
+        : `Publish failed: ${r.error ?? 'unknown error'}`);
+    });
+    socket.on('rate-result', (r: { ok: boolean; stars?: number; error?: string }) => {
+      setToast(r.ok ? `Rated ★${r.stars ?? ''} — thanks!` : `Rating failed: ${r.error ?? 'unknown error'}`);
+    });
+    socket.on('moderate-result', (r: { ok: boolean; status?: string; error?: string }) => {
+      setToast(r.ok ? `Moderation applied — track is now ${r.status ?? 'updated'}.` : `Moderation failed: ${r.error ?? 'unknown error'}`);
+    });
+    socket.on('report-result', (r: { ok: boolean; error?: string }) => {
+      setToast(r.ok ? 'Report submitted — thanks, an admin will take a look.' : `Report failed: ${r.error ?? 'unknown error'}`);
     });
     socket.on('error-msg', (m: string) => setToast(m));
     return () => { socket.disconnect(); socketRef.current = null; };
@@ -107,18 +124,15 @@ export default function TrackHub(props: Props) {
     return [...officials, ...fromServer, ...mineLocal, ...comm];
   }, [props.save.customTracks, serverTracks, serverIds, props.save.ownerId]);
 
-  const ratingOf = (id: string) => {
-    let h = 0;
-    for (let i = 0; i < id.length; i++) h = (h * 31 + id.charCodeAt(i)) >>> 0;
-    return 3.8 + (h % 120) / 100;
-  };
+  // Real server ratings (sum/count); unrated tracks average 0 and show "★ —".
+  const ratingAvg = (e: ServerTrack | null) => (e?.ratingCount ? (e.ratingSum ?? 0) / e.ratingCount : 0);
 
   const filtered = all
     .filter(({ track }) => `${track.name} ${track.author}`.toLowerCase().includes(query.toLowerCase()))
     .sort((a, b) => {
       const plays = (e: (typeof all)[number]) => e.server?.plays ?? props.save.communityPlays[e.track.id] ?? (e.track.id.startsWith('official') ? 1200 : e.track.id.startsWith('community') ? 300 : 0);
       switch (sort) {
-        case 'rated': return ratingOf(b.track.id) - ratingOf(a.track.id);
+        case 'rated': return ratingAvg(b.server) - ratingAvg(a.server);
         case 'new': return b.track.createdAt - a.track.createdAt;
         case 'name': return a.track.name.localeCompare(b.track.name);
         default: return plays(b) - plays(a);
@@ -160,7 +174,12 @@ export default function TrackHub(props: Props) {
         {filtered.map(({ track, kind, server }) => {
           const plays = server?.plays ?? props.save.communityPlays[track.id] ?? (track.id.startsWith('official') ? 1200 : track.id.startsWith('community') ? 300 : 0);
           const mine = kind === 'Yours';
+          const status = server?.status ?? 'approved';
+          const ratingLabel = server?.ratingCount ? `★ ${ratingAvg(server).toFixed(1)} (${server.ratingCount})` : '★ —';
           const publishTrack = () => socketRef.current?.emit('publish-track', { track });
+          const rateTrack = (stars: number) => socketRef.current?.emit('rate-track', { id: track.id, stars });
+          const moderateTrack = (action: string) => socketRef.current?.emit('moderate-track', { id: track.id, action });
+          const reportTrack = () => socketRef.current?.emit('report-track', { id: track.id });
           const deleteTrack = () => {
             if (!window.confirm(`Delete “${track.name}” permanently?`)) return;
             if (server) socketRef.current?.emit('delete-track', { id: track.id });
@@ -173,20 +192,38 @@ export default function TrackHub(props: Props) {
             <article key={track.id} className="hub-card panel">
               <div className="hub-card-head">
                 <span className={`tag tag-${kind.toLowerCase()}`}>{kind}</span>
+                {server && status !== 'approved' && <span className={`tag tag-${status}`}>{status}</span>}
                 {track.difficulty && <span className="tag tag-difficulty">{track.difficulty}</span>}
                 <span className="hub-plays">▶ {plays.toLocaleString()}</span>
               </div>
               <MiniTrack track={track} />
               <h3>{track.name}</h3>
-              <p className="fine-print">by {track.author} · {track.pieces.length} pieces · ★ {ratingOf(track.id).toFixed(1)}</p>
+              <p className="fine-print">by {track.author} · {track.pieces.length} pieces · {ratingLabel}{server?.version ? ` · v${server.version}` : ''}{server && (server.isAdmin || mine) && server.reports ? ` · ⚑ ${server.reports}` : ''}</p>
               {track.blurb && <p className="fine-print hub-blurb">{track.blurb}</p>}
               <div className="hub-actions">
                 <button className="btn btn-primary" onClick={() => props.onPlay(track)}>Race</button>
                 <button className="btn" onClick={() => props.onEdit(mine ? track : { ...structuredClone(track), id: `custom-${Date.now().toString(36)}`, name: `${track.name} (remix)` })}>{mine ? 'Edit' : 'Remix'}</button>
                 <button className="btn" onClick={() => download(track)}>JSON</button>
-                {mine && !server && <button className="btn" onClick={publishTrack} title="Share this track with all players via the server">Publish</button>}
+                {mine && <button className="btn" onClick={publishTrack} title={server ? 'Re-publish: bumps the version and sends it back for approval' : 'Share this track with all players via the server (pending approval first)'}>{server ? 'Re-publish' : 'Publish'}</button>}
+                {server && !mine && <button className="btn" onClick={reportTrack} title="Report this track to the admins">⚑ Report</button>}
                 {mine && <button className="btn btn-danger" onClick={deleteTrack}>Delete</button>}
               </div>
+              {server && (
+                <div className="hub-stars">
+                  <span className="fine-print">Rate:</span>
+                  {[1, 2, 3, 4, 5].map((s) => (
+                    <button key={s} className="btn btn-small" onClick={() => rateTrack(s)} title={`Rate ${s} star${s === 1 ? '' : 's'}`}>★{s}</button>
+                  ))}
+                </div>
+              )}
+              {server?.isAdmin && (
+                <div className="hub-actions hub-admin">
+                  {(status === 'pending' || status === 'rejected') && <button className="btn btn-primary" onClick={() => moderateTrack('approve')}>Approve</button>}
+                  {status !== 'rejected' && <button className="btn btn-danger" onClick={() => moderateTrack('reject')}>Reject</button>}
+                  {status === 'approved' && <button className="btn" onClick={() => moderateTrack('hide')}>Hide</button>}
+                  {status === 'hidden' && <button className="btn btn-primary" onClick={() => moderateTrack('unhide')}>Unhide</button>}
+                </div>
+              )}
             </article>
           );
         })}

@@ -5,7 +5,7 @@
 // Players who drop out are taken over by AI drivers so races never stall.
 
 import { createServer } from 'node:http';
-import { existsSync, mkdirSync, readFileSync, writeFile } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFile, rename } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { Server } from 'socket.io';
@@ -117,11 +117,21 @@ const BOT_NAMES = ['Vex', 'Marla', 'Koda', 'Iris', 'Dex', 'Nova'];
 // `mine` flag instead. Legacy entries that carried a plaintext ownerId
 // (previously broadcast, hence compromised) load as unowned: they stay
 // visible but can neither be overwritten nor deleted by anyone.
+type TrackStatus = 'pending' | 'approved' | 'rejected' | 'hidden';
+const TRACK_STATUSES = new Set<string>(['pending', 'approved', 'rejected', 'hidden']);
 interface PublishedTrack {
   def: TrackDefinition;
   ownerHash: string | null;
   plays: number;
   publishedAt: number;
+  status: TrackStatus; // moderation lifecycle: others see 'approved' only
+  submittedAt: number; // when the current version was (re)submitted
+  updatedAt: number; // last publish/moderation change (ratings/reports don't touch it)
+  version: number; // bumps on every (re)publish of the same id
+  ratingSum: number;
+  ratingCount: number;
+  ratings: Record<string, number>; // ownerHash → stars 1..5; persisted, NEVER broadcast
+  reports: number;
 }
 const registry = new Map<string, PublishedTrack>();
 const MAX_TRACKS = 500;
@@ -130,6 +140,27 @@ const DATA_FILE = join(process.cwd(), 'server-data', 'published-tracks.json');
 function tokenHash(v: unknown): string | null {
   if (typeof v !== 'string' || v.length < 8 || v.length > 128) return null;
   return createHash('sha256').update(v).digest('hex');
+}
+// Admin identity: a client whose handshake ownerId hashes to the same value
+// as ADMIN_TOKEN (server env) is an admin. Unset/short env → null → no admins.
+const ADMIN_HASH = tokenHash(process.env.ADMIN_TOKEN);
+function isAdminHash(ownerHash: string | null): boolean {
+  return !!ownerHash && !!ADMIN_HASH && ownerHash === ADMIN_HASH;
+}
+function cleanEpoch(v: unknown, fallback: number): number {
+  return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+}
+function cleanCount(v: unknown): number {
+  return typeof v === 'number' && Number.isFinite(v) ? Math.max(0, Math.trunc(v)) : 0;
+}
+function sanitizeRatings(v: unknown): Record<string, number> {
+  const out: Record<string, number> = {};
+  if (!isRecord(v)) return out;
+  for (const [k, val] of Object.entries(v)) {
+    if (!k || typeof val !== 'number' || !Number.isFinite(val)) continue;
+    out[k] = Math.min(5, Math.max(1, Math.trunc(val)));
+  }
+  return out;
 }
 
 function loadRegistry() {
@@ -140,11 +171,26 @@ function loadRegistry() {
         for (const e of arr) {
           const def = (e?.def ?? null) as TrackDefinition | null;
           if (!def?.id || typeof def.id !== 'string') continue;
+          // Legacy entries (pre-moderation) migrate to 'approved' with
+          // version 1 and no ratings/reports — they stay visible as before.
+          const publishedAt = cleanEpoch(e.publishedAt, Date.now());
+          const submittedAt = cleanEpoch(e.submittedAt, publishedAt);
+          const ratings = sanitizeRatings(e.ratings);
+          const hasRatings = isRecord(e.ratings);
           registry.set(def.id, {
             def,
             ownerHash: typeof e.ownerHash === 'string' ? e.ownerHash : null,
-            plays: typeof e.plays === 'number' && Number.isFinite(e.plays) ? Math.max(0, Math.trunc(e.plays)) : 0,
-            publishedAt: typeof e.publishedAt === 'number' && Number.isFinite(e.publishedAt) ? e.publishedAt : Date.now(),
+            plays: cleanCount(e.plays),
+            publishedAt,
+            status: typeof e.status === 'string' && TRACK_STATUSES.has(e.status) ? (e.status as TrackStatus) : 'approved',
+            submittedAt,
+            updatedAt: cleanEpoch(e.updatedAt, submittedAt),
+            version: typeof e.version === 'number' && Number.isFinite(e.version) ? Math.max(1, Math.trunc(e.version)) : 1,
+            // When a ratings record is stored it is authoritative for sum/count.
+            ratingSum: hasRatings ? Object.values(ratings).reduce((s, n) => s + n, 0) : cleanCount(e.ratingSum),
+            ratingCount: hasRatings ? Object.keys(ratings).length : cleanCount(e.ratingCount),
+            ratings,
+            reports: cleanCount(e.reports),
           });
         }
       }
@@ -158,21 +204,36 @@ function saveRegistry() {
     saveTimer = null;
     try {
       mkdirSync(dirname(DATA_FILE), { recursive: true });
-      writeFile(DATA_FILE, JSON.stringify([...registry.values()], null, 1), () => { /* best-effort */ });
+      // Atomic-ish: write a temp file, then rename over the registry so a
+      // crash mid-write can't leave a truncated JSON behind.
+      const tmp = `${DATA_FILE}.tmp`;
+      writeFile(tmp, JSON.stringify([...registry.values()], null, 1), (err) => {
+        if (err) return; /* best-effort */
+        rename(tmp, DATA_FILE, () => { /* best-effort */ });
+      });
     } catch { /* persistence is best-effort */ }
   }, 250);
 }
 loadRegistry();
 
-function publishedListFor(ownerHash: string | null) {
-  return [...registry.values()].map((e) => ({
-    def: e.def, plays: e.plays, publishedAt: e.publishedAt,
-    mine: !!ownerHash && e.ownerHash === ownerHash,
-  }));
+function publishedListFor(ownerHash: string | null, isAdmin = false) {
+  // Personalised visibility: everyone sees approved tracks; owners also see
+  // their own pending/rejected/hidden submissions; admins see everything.
+  // Token/hash/ratings are never included — only the `mine`/`isAdmin` flags.
+  return [...registry.values()]
+    .filter((e) => isAdmin || e.status === 'approved' || (!!ownerHash && e.ownerHash === ownerHash))
+    .map((e) => ({
+      def: e.def, plays: e.plays, publishedAt: e.publishedAt,
+      status: e.status, submittedAt: e.submittedAt, updatedAt: e.updatedAt, version: e.version,
+      ratingSum: e.ratingSum, ratingCount: e.ratingCount, reports: e.reports,
+      mine: !!ownerHash && e.ownerHash === ownerHash,
+      isAdmin,
+    }));
 }
 function broadcastTracks() {
   for (const sock of io.sockets.sockets.values()) {
-    sock.emit('published-tracks', publishedListFor((sock.data.ownerHash as string | null) ?? null));
+    sock.emit('published-tracks', publishedListFor(
+      (sock.data.ownerHash as string | null) ?? null, sock.data.isAdmin === true));
   }
 }
 function sanitizeTrack(raw: unknown): TrackDefinition | null {
@@ -201,24 +262,42 @@ function sanitizeTrack(raw: unknown): TrackDefinition | null {
     ...(typeof raw.startHeadingDeg === 'number' ? { startHeadingDeg: raw.startHeadingDeg } : {}),
   };
 }
-function resolveTrack(payload: { trackId?: unknown; trackDef?: unknown }): TrackDefinition | null {
+function resolveTrack(payload: { trackId?: unknown; trackDef?: unknown }, viewerHash: string | null = null, isAdmin = false): TrackDefinition | null {
   if (payload.trackDef !== undefined) {
     const def = sanitizeTrack(payload.trackDef);
     if (!def) return null;
     return fullValidation(def).ok ? def : null;
   }
   const trackId = typeof payload.trackId === 'string' ? payload.trackId : undefined;
+  // A registry track addressed by id is only raceable when visible to the
+  // caller (approved for everyone; own/admin for the rest) — moderation
+  // must not be bypassable by guessing an id. (Listing-driven clients send
+  // trackDef, which is validated above whatever the status.)
+  const reg = trackId ? registry.get(trackId) : undefined;
+  const regVisible = reg && (isAdmin || reg.status === 'approved' || (!!viewerHash && reg.ownerHash === viewerHash));
   return officialTracks().find((t) => t.id === trackId)
-    ?? registry.get(trackId ?? '')?.def
+    ?? (regVisible ? reg?.def : undefined)
     ?? officialTracks()[0];
 }
-function registerTrack(def: TrackDefinition, ownerHash: string): PublishedTrack {
+function registerTrack(def: TrackDefinition, ownerHash: string, isAdmin = false): PublishedTrack {
   const existing = registry.get(def.id);
+  const now = Date.now();
   const entry: PublishedTrack = {
     def,
     ownerHash,
     plays: existing?.plays ?? 0,
-    publishedAt: existing?.publishedAt ?? Date.now(),
+    publishedAt: existing?.publishedAt ?? now,
+    // New submissions wait in the moderation queue; admins publish straight
+    // to approved. Re-publishing own track bumps the version and (outside
+    // admin) sends content back through pending, even if it was approved.
+    status: isAdmin ? 'approved' : 'pending',
+    submittedAt: now,
+    updatedAt: now,
+    version: existing ? existing.version + 1 : 1,
+    ratingSum: existing?.ratingSum ?? 0,
+    ratingCount: existing?.ratingCount ?? 0,
+    ratings: existing?.ratings ?? {},
+    reports: existing?.reports ?? 0,
   };
   registry.set(def.id, entry);
   saveRegistry();
@@ -437,7 +516,8 @@ function closeRoom(room: Room) {
 io.on('connection', (socket) => {
   let myRoom: Room | null = null;
   socket.data.ownerHash = tokenHash((socket.handshake.auth as { ownerId?: unknown } | undefined)?.ownerId);
-  socket.emit('published-tracks', publishedListFor(socket.data.ownerHash));
+  socket.data.isAdmin = isAdminHash(socket.data.ownerHash);
+  socket.emit('published-tracks', publishedListFor(socket.data.ownerHash, socket.data.isAdmin === true));
 
   // Error boundary: a malformed payload must never crash the process.
   const safe = <A extends unknown[]>(event: string, fn: (...args: A) => void) => socket.on(event, (...args: A) => {
@@ -447,6 +527,7 @@ io.on('connection', (socket) => {
     }
   });
   const publishTimes: number[] = [];
+  const reportTimes: number[] = [];
 
   safe('create-room', (raw: unknown) => {
     if (!isRecord(raw)) { socket.emit('error-msg', 'Invalid room data.'); return; }
@@ -455,7 +536,7 @@ io.on('connection', (socket) => {
     const pitRule = validPitRule(raw.pitRule);
     const levels = raw.levels === undefined ? [0, 0, 0, 0] as [number, number, number, number] : validLevels(raw.levels);
     if (!weather || laps === null || !levels || pitRule === null) { socket.emit('error-msg', 'Invalid room options (weather/laps/upgrades).'); return; }
-    const track = resolveTrack(raw);
+    const track = resolveTrack(raw, (socket.data.ownerHash as string | null) ?? null, socket.data.isAdmin === true);
     if (!track) { socket.emit('error-msg', 'That custom track failed validation on the server.'); return; }
     const room: Room = {
       code: makeCode(), hostId: socket.id,
@@ -552,7 +633,7 @@ io.on('connection', (socket) => {
     if (open && addHumanSeat(open, socket.id, name, levels, validBodyId(payload.bodyId))) {
       room = open;
     } else {
-      const pool = [...officialTracks(), ...[...registry.values()].map((e) => e.def)];
+      const pool = [...officialTracks(), ...[...registry.values()].filter((e) => e.status === 'approved').map((e) => e.def)];
       room = {
         code: makeCode(), hostId: socket.id,
         seats: [{ socketId: socket.id, name, color: COLORS[0], levels, bodyId: validBodyId(payload.bodyId), ready: true, carId: null, isAI: false }],
@@ -596,7 +677,7 @@ io.on('connection', (socket) => {
   safe('set-track', (payload: unknown) => {
     if (!myRoom || myRoom.hostId !== socket.id || myRoom.sim) return;
     const norm = typeof payload === 'string' ? { trackId: payload } : (isRecord(payload) ? payload : {});
-    const t = resolveTrack(norm);
+    const t = resolveTrack(norm, (socket.data.ownerHash as string | null) ?? null, socket.data.isAdmin === true);
     if (t) { myRoom.track = t; emitLobby(myRoom); }
     else socket.emit('error-msg', 'That custom track failed validation on the server.');
   });
@@ -628,8 +709,8 @@ io.on('connection', (socket) => {
       socket.emit('publish-result', { ok: false, error: v.issues[0] ?? 'Track failed validation.' });
       return;
     }
-    registerTrack(def, ownerHash);
-    socket.emit('publish-result', { ok: true, id: def.id });
+    const entry = registerTrack(def, ownerHash, isAdminHash(ownerHash));
+    socket.emit('publish-result', { ok: true, id: def.id, status: entry.status, version: entry.version });
     broadcastTracks();
   });
 
@@ -644,6 +725,71 @@ io.on('connection', (socket) => {
     }
     registry.delete(entry.def.id);
     saveRegistry();
+    broadcastTracks();
+  });
+
+  // Real ratings: one vote per owner hash, integer stars clamped 1..5.
+  // Anonymous callers (no handshake token) cannot rate, and a track can only
+  // be rated when visible to the caller (approved, own, or admin).
+  safe('rate-track', (raw: unknown) => {
+    const payload = isRecord(raw) ? raw : {};
+    const fail = (error: string) => socket.emit('rate-result', { ok: false, error });
+    const ownerHash = (socket.data.ownerHash as string | null) ?? null;
+    if (!ownerHash) { fail('Connect with a client identity to rate tracks.'); return; }
+    const entry = typeof payload.id === 'string' ? registry.get(payload.id) : undefined;
+    if (!entry) { fail('Unknown track.'); return; }
+    if (!(isAdminHash(ownerHash) || entry.status === 'approved' || entry.ownerHash === ownerHash)) {
+      fail('That track is not available to rate.'); return;
+    }
+    if (typeof payload.stars !== 'number' || !Number.isFinite(payload.stars)) { fail('Stars must be a number from 1 to 5.'); return; }
+    const stars = Math.min(5, Math.max(1, Math.trunc(payload.stars)));
+    const prev = entry.ratings[ownerHash];
+    if (prev === undefined) {
+      entry.ratings[ownerHash] = stars;
+      entry.ratingCount++;
+      entry.ratingSum += stars;
+    } else {
+      entry.ratings[ownerHash] = stars; // re-rate adjusts the existing vote in place
+      entry.ratingSum += stars - prev;
+    }
+    saveRegistry();
+    socket.emit('rate-result', { ok: true, id: entry.def.id, stars, ratingSum: entry.ratingSum, ratingCount: entry.ratingCount });
+    broadcastTracks();
+  });
+
+  // Moderation (admin only — see ADMIN_HASH): approve/reject/hide/unhide.
+  // Unhide restores a hidden track to 'approved'.
+  safe('moderate-track', (raw: unknown) => {
+    const payload = isRecord(raw) ? raw : {};
+    const fail = (error: string) => socket.emit('moderate-result', { ok: false, error });
+    const ownerHash = (socket.data.ownerHash as string | null) ?? null;
+    if (!isAdminHash(ownerHash)) { fail('Admin access required.'); return; }
+    const action = payload.action;
+    if (action !== 'approve' && action !== 'reject' && action !== 'hide' && action !== 'unhide') {
+      fail('Invalid moderation action.'); return;
+    }
+    const entry = typeof payload.id === 'string' ? registry.get(payload.id) : undefined;
+    if (!entry) { fail('Unknown track.'); return; }
+    entry.status = action === 'approve' || action === 'unhide' ? 'approved' : action === 'reject' ? 'rejected' : 'hidden';
+    entry.updatedAt = Date.now();
+    saveRegistry();
+    socket.emit('moderate-result', { ok: true, id: entry.def.id, status: entry.status });
+    broadcastTracks();
+  });
+
+  // Reports flag a track for admins; rate-limited like publishes (10/min).
+  safe('report-track', (raw: unknown) => {
+    const payload = isRecord(raw) ? raw : {};
+    const fail = (error: string) => socket.emit('report-result', { ok: false, error });
+    const now = Date.now();
+    while (reportTimes.length && now - reportTimes[0] > 60_000) reportTimes.shift();
+    if (reportTimes.length >= 10) { fail('Reporting too fast — try again shortly.'); return; }
+    reportTimes.push(now);
+    const entry = typeof payload.id === 'string' ? registry.get(payload.id) : undefined;
+    if (!entry) { fail('Unknown track.'); return; }
+    entry.reports++;
+    saveRegistry();
+    socket.emit('report-result', { ok: true, id: entry.def.id, reports: entry.reports });
     broadcastTracks();
   });
 
