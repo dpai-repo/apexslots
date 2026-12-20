@@ -20,6 +20,7 @@
 #   BRANCH          git branch to deploy              (default: main)
 #   GAME_PORT       game server port                  (default: 3001)
 #   GAME_HOST       game server bind/proxy target     (default: 127.0.0.1)
+#   ADMIN_TOKEN     secret shared by admin clients (default: unset = no admins)
 #   SERVER          auto|apache|nginx                 (default: auto = running server)
 #   CERTBOT_EMAIL   email for certbot                  (default: register without email)
 #   ALLOW_DIRTY=1   deploy the working tree as-is, skip pull (for testing WIP)
@@ -35,6 +36,7 @@ APP_PATH="${APP_PATH:-apexslots}"
 BRANCH="${BRANCH:-main}"
 GAME_PORT="${GAME_PORT:-3001}"
 GAME_HOST="${GAME_HOST:-127.0.0.1}"
+ADMIN_TOKEN="${ADMIN_TOKEN:-}"
 SERVER_MODE="${SERVER:-auto}"
 CERTBOT_EMAIL="${CERTBOT_EMAIL:-}"
 ALLOW_DIRTY="${ALLOW_DIRTY:-0}"
@@ -223,6 +225,8 @@ write_systemd_unit() { # $1 = output path
   owner="$(stat -c %U "$REPO_DIR" 2>/dev/null || id -un)"
   node="$(command -v node)"
   tsx="$REPO_DIR/node_modules/tsx/dist/cli.mjs"
+  local admin_env=""
+  if [ -n "$ADMIN_TOKEN" ]; then admin_env="Environment=ADMIN_TOKEN=$ADMIN_TOKEN"; fi
   cat > "$1" <<EOF
 [Unit]
 Description=Apex Slots authoritative game server
@@ -234,6 +238,7 @@ User=$owner
 WorkingDirectory=$REPO_DIR
 Environment=PORT=$GAME_PORT
 Environment=HOST=$GAME_HOST
+$admin_env
 ExecStart=$node $tsx $REPO_DIR/server/server.ts
 Restart=on-failure
 RestartSec=3
@@ -261,7 +266,7 @@ install_game_service() {
     local pidfile="$REPO_DIR/.deploy-backup/apexslots.pid"
     mkdir -p "$(dirname "$pidfile")"
     [ -f "$pidfile" ] && kill "$(cat "$pidfile")" 2>/dev/null || true
-    (cd "$REPO_DIR" && HOST="$GAME_HOST" PORT="$GAME_PORT" nohup npm run server >"$REPO_DIR/.deploy-backup/apexslots.log" 2>&1 & echo $! > "$pidfile")
+    (cd "$REPO_DIR" && HOST="$GAME_HOST" PORT="$GAME_PORT" ${ADMIN_TOKEN:+ADMIN_TOKEN="$ADMIN_TOKEN"} nohup npm run server >"$REPO_DIR/.deploy-backup/apexslots.log" 2>&1 & echo $! > "$pidfile")
     log "game server started in background (pid $(cat "$pidfile")), log: .deploy-backup/apexslots.log"
   fi
   rm -f "$tmp"
