@@ -453,13 +453,16 @@ EOF
 # Insert "include <snippet>;" just before the closing brace of the first
 # server {} block whose server_name mentions $DOMAIN. Exits 42 if it cannot.
 insert_nginx_include() { # $1 = config file, $2 = snippet include path, $3 = output file
+  # Inserts before the closing brace of EVERY server{} block whose server_name
+  # mentions $DOMAIN (e.g. both the :80 redirect and :443 blocks — inserting
+  # only into the first leaves /socket.io/ unproxied on HTTPS). Exits 42 if none.
   awk -v dom="$DOMAIN" -v inc="    include $2;" '
     function delta(s,   t) { t = s; return gsub(/\{/, "{", t) - gsub(/\}/, "}", t) }
-    BEGIN { depth = 0; found = 0; inserted = 0 }
+    BEGIN { depth = 0; matched = 0; inserted = 0 }
     {
       before = depth; depth += delta($0)
-      if (!found && index($0, "server_name") && index($0, dom)) { found = 1; target = before }
-      if (found && !inserted && depth < target) { print inc; inserted = 1 }
+      if (!matched && index($0, "server_name") && index($0, dom)) { matched = 1; target = before }
+      if (matched && depth < target) { print inc; inserted++; matched = 0 }
       print
     }
     END { if (!inserted) exit 42 }
@@ -485,21 +488,28 @@ apply_nginx() {
   $SUDO mkdir -p "$snippet_dir"
   $SUDO install -m 0644 "$tmp" "$snippet_path"; rm -f "$tmp"
 
-  local confdir=/etc/nginx/sites-enabled existing=""
+  local confdir=/etc/nginx/sites-enabled
   [ -d "$confdir" ] || confdir=/etc/nginx/conf.d
-  existing="$(grep -rl "server_name[^;]*\b$DOMAIN\b" "$confdir" 2>/dev/null | head -1 || true)"
-  if [ -n "$existing" ]; then
-    local bak out
-    bak="$existing.bak.$(date +%s)"; out="$(mktemp)"
-    $SUDO cp -a "$existing" "$bak"
-    if insert_nginx_include "$existing" "$snippet_path" "$out" && $SUDO install -m 0644 "$out" "$existing" \
-       && $SUDO nginx -t 2>/dev/null; then
-      log "inserted include into existing block ($existing; backup $bak)"
-    else
-      $SUDO cp -a "$bak" "$existing"
-      die "could not safely add the Apex Slots locations to $existing (or nginx -t failed) — restored backup. Add this line inside the server_name $DOMAIN block manually:  include $snippet_path;  (snippet already installed)"
-    fi
-    rm -f "$out"
+  local existing_files=""
+  existing_files="$(grep -rl "server_name[^;]*\b$DOMAIN\b" "$confdir" 2>/dev/null || true)"
+  if [ -n "$existing_files" ]; then
+    local inserted_any=0 f bak out
+    for f in $existing_files; do
+      if grep -q "include[[:space:]]*$snippet_path" "$f" 2>/dev/null; then
+        log "include already present in $f — skipping"; continue
+      fi
+      bak="$f.bak.$(date +%s)"; out="$(mktemp)"
+      $SUDO cp -a "$f" "$bak"
+      if insert_nginx_include "$f" "$snippet_path" "$out" && $SUDO install -m 0644 "$out" "$f" \
+         && $SUDO nginx -t 2>/dev/null; then
+        log "inserted include into $f (backup $bak)"; inserted_any=1
+      else
+        $SUDO cp -a "$bak" "$f"
+        die "could not safely add the Apex Slots locations to $f (or nginx -t failed) — restored backup. Add this line inside EVERY server_name $DOMAIN block (e.g. the :443 one) manually:  include $snippet_path;  (snippet already installed)"
+      fi
+      rm -f "$out"
+    done
+    [ "$inserted_any" = 1 ] || warn "no server block needed the include (already present?) — verify /socket.io/ reaches the game server: curl -s https://$DOMAIN/socket.io/?EIO=4\&transport=polling"
   else
     local block; block="$(mktemp)"
     write_nginx_server_block "$block"
