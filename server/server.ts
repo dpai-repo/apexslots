@@ -16,6 +16,7 @@ import { AiDriver } from '../shared/ai.js';
 import { isKnownKind, officialTracks, TrackDefinition } from '../shared/trackModel.js';
 
 const PORT = Number(process.env.PORT ?? 3001);
+const HOST = process.env.HOST; // bind override, e.g. HOST=127.0.0.1 behind a reverse proxy (scripts/deploy.sh)
 const MAX_PLAYERS = 6; // spec §3.1 — six lanes, six racers
 const INPUT_LEASE_MS = 150; // no fresh input within this window → neutral (pause/network loss must not latch throttle)
 const DNF_AFTER_MS = 30_000; // no progress (s/lap) for this long → DNF, so an idle car can't block the race forever
@@ -715,6 +716,6 @@ io.on('connection', (socket) => {
   });
 });
 
-httpServer.listen(PORT, () => {
-  console.log(`[apexslots] authoritative server on :${PORT}`);
+httpServer.listen(PORT, HOST, () => {
+  console.log(`[apexslots] authoritative server on ${HOST ?? '*'}:${PORT}`);
 });
