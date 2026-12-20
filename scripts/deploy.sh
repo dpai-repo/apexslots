@@ -491,7 +491,7 @@ apply_nginx() {
   if [ "$DRY_RUN" = 1 ]; then
     mkdir -p "$OUT_DIR/nginx/snippets"; cp "$tmp" "$OUT_DIR/nginx/snippets/apexslots.conf"
     log "(dry-run) Nginx snippet written to $OUT_DIR/nginx/snippets/apexslots.conf"
-    if ! grep -rl "server_name[^;]*$DOMAIN" /etc/nginx/sites-enabled/ /etc/nginx/conf.d/ 2>/dev/null | grep -q .; then
+    if ! grep -Rl "server_name[^;]*$DOMAIN" /etc/nginx/sites-enabled/ /etc/nginx/conf.d/ 2>/dev/null | grep -q .; then
       write_nginx_server_block "$OUT_DIR/nginx/sites-enabled-$DOMAIN.conf"
       sed -i "s|__SNIPPET_PATH__|/etc/nginx/snippets/apexslots.conf|g; s|__DOMAIN__|$DOMAIN|g; s|__APP_PATH__|$APP_PATH|g; s|__DOCROOT__|$DOCROOT|g" "$OUT_DIR/nginx/sites-enabled-$DOMAIN.conf"
       log "(dry-run) no existing server_name $DOMAIN block found — sample full server block at $OUT_DIR/nginx/sites-enabled-$DOMAIN.conf"
@@ -510,7 +510,7 @@ apply_nginx() {
   [ -d /etc/nginx/sites-enabled ] && confdirs+=(/etc/nginx/sites-enabled)
   [ -d /etc/nginx/conf.d ] && confdirs+=(/etc/nginx/conf.d)
   local existing_files=""
-  [ ${#confdirs[@]} -gt 0 ] && existing_files="$(grep -rl "server_name[^;]*\b$DOMAIN\b" "${confdirs[@]}" 2>/dev/null | grep -v '\.bak\.' | sort -u || true)"
+  [ ${#confdirs[@]} -gt 0 ] && existing_files="$(grep -Rl "server_name[^;]*\b$DOMAIN\b" "${confdirs[@]}" 2>/dev/null | grep -v '\.bak\.' | sort -u || true)"
   if [ -n "$existing_files" ]; then
     local f bak out bakdir=/var/backups/apexslots
     $SUDO mkdir -p "$bakdir"
