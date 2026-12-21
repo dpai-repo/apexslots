@@ -49,6 +49,14 @@ export default function GameCanvas(props: Props) {
     }
   }, [props.cameraSignal]);
 
+  // Mount-immutable props: the []-deps mount effect below captures these
+  // ONCE (via propsRef.current at mount) — track, mode, laps, weather,
+  // pitRule, racers, playerIndex, ghost, socket, serverCarIds, spectator,
+  // externalInput, muted, initial finishSignal. Changing any of them
+  // requires remounting this component (RaceScreen does so via raceKey on
+  // restart); adding them here would recreate the renderer at HUD rate.
+  // Read live through propsRef instead: pausedRef, cameraSignal (its own
+  // effect above), onHud/onFinish/onGhostLap.
   useEffect(() => {
     const p = propsRef.current;
     const mount = mountRef.current;
@@ -168,6 +176,23 @@ export default function GameCanvas(props: Props) {
     // (next/immediate server send) — each clears only when consumed.
     let laneForSim = false;
     let laneForNet = false;
+    const clearPendingQueues = () => {
+      pendingLane = false;
+      pendingReset = false;
+      laneForSim = false;
+      laneForNet = false;
+    };
+    // Focus loss (Alt-Tab, click away): the keyup for a held key never
+    // arrives, so `keys` would latch throttle/brake on and any queued
+    // lane/reset edge would fire stale on refocus. Clear both.
+    const clearLatchedInput = () => {
+      keys.clear();
+      clearPendingQueues();
+    };
+    const onBlur = () => clearLatchedInput();
+    const onVisibilityChange = () => { if (document.hidden) clearLatchedInput(); };
+    window.addEventListener('blur', onBlur);
+    document.addEventListener('visibilitychange', onVisibilityChange);
     // Gamepad (standard mapping, first non-null pad): RT(7)→analog throttle,
     // LT(6)→analog brake, A/Cross(0)→lane edge, B/Circle(1)→reset edge,
     // X/Square(2)→camera cycle. Buttons are edge-detected against the
@@ -408,6 +433,11 @@ export default function GameCanvas(props: Props) {
         if (p.socket) p.socket.emit('reset-request');
         sim.resetCar(playerCar);
       }
+
+      // While paused, drop queued edges every frame (entry included):
+      // a lane/reset pressed before or during pause must not fire stale
+      // on resume. Sends stay gated !paused as before (#7 refuted).
+      if (paused) clearPendingQueues();
 
       // On entering pause, tell the server once to go neutral (it also
       // lease-expires stale input after 150ms — this covers the clean case).
@@ -762,18 +792,28 @@ export default function GameCanvas(props: Props) {
       cancelAnimationFrame(raf);
       window.removeEventListener('keydown', downHandler);
       window.removeEventListener('keyup', upHandler);
+      window.removeEventListener('blur', onBlur);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       if (p.socket) { p.socket.off('snapshot', onSnapshot); p.socket.off('race-finished', onRaceFinished); }
       ro.disconnect();
       audio.stopEngine();
+      // Material.dispose() does not dispose textures — collect maps
+      // (shared ones once) or every restart leaks GPU textures.
+      const textures = new Set<THREE.Texture>();
       scene.traverse((obj) => {
         const mesh = obj as THREE.Mesh;
         if (mesh.geometry) mesh.geometry.dispose();
         const mat = mesh.material as THREE.Material | THREE.Material[] | undefined;
-        if (Array.isArray(mat)) mat.forEach((m) => m.dispose());
-        else mat?.dispose();
+        const mats = Array.isArray(mat) ? mat : mat ? [mat] : [];
+        for (const m of mats) {
+          const map = (m as { map?: THREE.Texture | null }).map;
+          if (map) textures.add(map);
+          m.dispose();
+        }
       });
+      textures.forEach((t) => t.dispose());
       renderer.dispose();
-      mount.removeChild(renderer.domElement);
+      renderer.domElement.remove();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);

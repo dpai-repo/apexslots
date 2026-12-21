@@ -66,14 +66,23 @@ export default function CarPreview({ body, color, number = 1, height = 170 }: { 
     return () => {
       cancelAnimationFrame(raf);
       ro.disconnect();
+      // Material.dispose() does not dispose textures — collect maps
+      // (shared ones once) or every preview remount leaks GPU textures.
+      const textures = new Set<THREE.Texture>();
       scene.traverse((o) => {
         const m = o as THREE.Mesh;
         m.geometry?.dispose();
         const mat = m.material as THREE.Material | THREE.Material[] | undefined;
-        if (Array.isArray(mat)) mat.forEach((x) => x.dispose()); else mat?.dispose();
+        const mats = Array.isArray(mat) ? mat : mat ? [mat] : [];
+        for (const x of mats) {
+          const map = (x as { map?: THREE.Texture | null }).map;
+          if (map) textures.add(map);
+          x.dispose();
+        }
       });
+      textures.forEach((t) => t.dispose());
       renderer.dispose();
-      mount.removeChild(renderer.domElement);
+      renderer.domElement.remove();
       void turntable;
     };
   }, [body, color, number]);

@@ -49,8 +49,6 @@ export default function RaceScreen(props: Props) {
   const inputRef = useRef<ExternalInput>({ throttle: 0, brake: 0, laneChange: false, reset: false });
   const pausedRef = useRef(false);
   const heldRef = useRef({ throttle: false, brake: false });
-  const ghostRef = useRef(props.ghost);
-  ghostRef.current = props.ghost;
 
   useEffect(() => { pausedRef.current = paused; }, [paused]);
 
@@ -134,7 +132,7 @@ export default function RaceScreen(props: Props) {
         pitRule={props.pitRule}
         racers={props.racers}
         playerIndex={props.playerIndex}
-        ghost={ghostRef.current}
+        ghost={props.ghost}
         socket={props.socket}
         serverCarIds={props.serverCarIds}
         spectator={props.spectator}
