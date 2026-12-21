@@ -801,6 +801,39 @@ for (const t of [...officialTracks(), ...templateTracks()]) {
       `X=P${pos(x)} Y=P${pos(y)}`);
   }
 
+  // DNF at P1 must not count as a win (tie-break), and malformed row fields
+  // must reject the round instead of being coerced into the standings.
+  {
+    const dnfChamp = createChampionship(playerInput, 11);
+    const dnfIds = dnfChamp.roster.map((e) => e.id);
+    const dnfRows = dnfIds.map((entrantId, i) => ({
+      entrantId, position: i + 1, finished: i !== 0, dnf: i === 0, bestLap: i === 0 ? null : 30 - i,
+    }));
+    const dnfRes = applyRoundResult(dnfChamp, 0, dnfRows);
+    check('DNF P1 scores 0 and is not a win',
+      dnfRes.applied && dnfRes.state.points[dnfIds[0]] === 0
+      && championshipStandings(dnfRes.state).find((r) => r.entrantId === dnfIds[0])?.wins === 0);
+
+    const base = rowsFor(order1);
+    const variants: Array<{ label: string; rows: unknown }> = [
+      { label: 'finished as string', rows: base.map((r, i) => (i === 0 ? { ...r, finished: 'yes' } : r)) },
+      { label: 'dnf as number', rows: base.map((r, i) => (i === 0 ? { ...r, dnf: 0 } : r)) },
+      { label: 'bestLap NaN', rows: base.map((r, i) => (i === 0 ? { ...r, bestLap: Number.NaN } : r)) },
+      { label: 'bestLap negative', rows: base.map((r, i) => (i === 0 ? { ...r, bestLap: -1 } : r)) },
+      { label: 'bestLap as string', rows: base.map((r, i) => (i === 0 ? { ...r, bestLap: '30' } : r)) },
+      { label: 'bestLap undefined', rows: base.map((r, i) => (i === 0 ? { ...r, bestLap: undefined } : r)) },
+    ];
+    for (const v of variants) {
+      const res = applyRoundResult(champA, 0, v.rows as never);
+      check(`applyRoundResult rejects ${v.label}`, !res.applied && res.state === champA);
+    }
+  }
+
+  const missingLevels = createChampionship(
+    { name: 'Tester', color: '#e3402e', body: 'studio-gt', levels: undefined as unknown as number[] }, 3);
+  check('createChampionship defaults missing player levels to 0',
+    missingLevels.roster.find((e) => e.id === PLAYER_ENTRANT_ID)?.levels.join(',') === '0,0,0,0');
+
   // Sanitising: a valid persisted state round-trips (points recomputed); junk -> null.
   const roundTripped = sanitizeChampionship(JSON.parse(JSON.stringify(champ1)));
   check('sanitizeChampionship round-trips a valid state',
@@ -822,6 +855,8 @@ for (const t of [...officialTracks(), ...templateTracks()]) {
   stored = JSON.stringify({ championship: { roster: [{ id: 'player' }], roundResults: 'nope' }, credits: 555 });
   const loadedBad = loadSave();
   check('loadSave: corrupt championship -> null, other fields intact', loadedBad.championship === null && loadedBad.credits === 555);
+  stored = JSON.stringify({ name: 'ABCDEFGHIJKLMNOPQRSTUV', credits: 1 });
+  check('loadSave truncates driver name to 16 chars', loadSave().name === 'ABCDEFGHIJKLMNOP');
 }
 
 console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`);

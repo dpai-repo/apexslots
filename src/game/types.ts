@@ -10,6 +10,7 @@ export interface RacerSetup {
   stats: CarStats;
   isAI: boolean;
   body: string;
+  entrantId?: string; // GP championship roster id ('player' | 'ai-N'); local races may omit
 }
 
 export interface StandingRow {
@@ -57,6 +58,7 @@ export interface RaceResultRow {
   name: string;
   color: string;
   isPlayer: boolean;
+  entrantId?: string; // GP championship roster id carried from RacerSetup (local races)
   finishTime: number | null;
   bestLap: number | null;
   deslots: number;

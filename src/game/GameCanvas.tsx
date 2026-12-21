@@ -363,8 +363,9 @@ export default function GameCanvas(props: Props) {
         });
         return;
       }
+      const entrantByCarId = new Map(cars.map((c, i) => [c.id, p.racers[i].entrantId]));
       const rows = sim.standings().map((c, i) => ({
-        name: c.name, color: c.color, isPlayer: c === playerCar && !p.spectator,
+        name: c.name, color: c.color, isPlayer: c === playerCar && !p.spectator, entrantId: entrantByCarId.get(c.id),
         finishTime: c.finishTime, bestLap: c.bestLapTime,
         deslots: c.deslotCount, collisions: c.collisionCount, penalty: Math.round(c.penaltyTime * 10) / 10,
         position: i + 1, finished: c.finished, dnf: c.dnf,

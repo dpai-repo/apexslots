@@ -14,6 +14,7 @@ import { RaceSim, CarInput, IDLE_INPUT, statsForLoadout } from '../shared/sim.js
 import { isKnownBody } from '../shared/bodies.js';
 import { AiDriver } from '../shared/ai.js';
 import { isKnownKind, officialTracks, TrackDefinition } from '../shared/trackModel.js';
+import { MAX_DRIVER_NAME } from '../src/store/save.js';
 
 const PORT = Number(process.env.PORT ?? 3001);
 const HOST = process.env.HOST; // bind override, e.g. HOST=127.0.0.1 behind a reverse proxy (scripts/deploy.sh)
@@ -68,7 +69,7 @@ function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 function cleanName(v: unknown, fallback: string): string {
-  return typeof v === 'string' && v.length > 0 ? v.slice(0, 16) : fallback;
+  return typeof v === 'string' && v.length > 0 ? v.slice(0, MAX_DRIVER_NAME) : fallback;
 }
 /** Four upgrade levels, each a finite number clamped to 0..10; null if malformed. */
 function validLevels(v: unknown): [number, number, number, number] | null {

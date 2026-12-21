@@ -1,4 +1,4 @@
-import { SaveData, UPGRADE_COST, MAX_LEVEL } from '../store/save.js';
+import { SaveData, UPGRADE_COST, MAX_LEVEL, MAX_DRIVER_NAME } from '../store/save.js';
 import { BODIES, bodyById } from '../game/bodies.js';
 import { statsForLevels } from '../../shared/sim.js';
 import CarPreview from './CarPreview.js';
@@ -78,7 +78,7 @@ export default function Garage(props: Props) {
             ))}
           </div>
           <label className="field-label" style={{ marginTop: 14 }}>Driver name
-            <input value={save.name} maxLength={16} onChange={(e) => onChange({ ...save, name: e.target.value })} placeholder="Your racing name" />
+            <input value={save.name} maxLength={MAX_DRIVER_NAME} onChange={(e) => onChange({ ...save, name: e.target.value })} placeholder="Your racing name" />
           </label>
           <p className="fine-print">Career: {save.races} races · {save.wins} wins</p>
         </section>

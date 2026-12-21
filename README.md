@@ -89,15 +89,17 @@ races are winnable with clean driving and upgrades pull ahead over time
 (grip now outgrows the v² demand of the top-speed gains, so upgraded cars
 genuinely carry more corner speed). In pit-rule
 races the AI brakes *before* the zone to the limit (compliant, no penalty);
-speeding through the pit zone banks a +5 s penalty assessed at each lap
-crossing — including the final lap.
+one compliant pass through the pit zone satisfies the rule for the whole
+race, and failing every pass (or never slowing) costs a single +5 s penalty
+assessed once at the finish.
 
 ## Race modes
 
 - **Quick Race** — 2–5 laps vs AI (2–6 racers) on official or your tracks.
 - **Grand Prix** — longer race, weather grip multipliers (Wet ×0.78,
-  Storm ×0.62) and, on tracks with a pit lane, the **pit rule**: cross the
-  blue pit zone below the speed limit every lap or take +5 s.
+  Storm ×0.62) and, on tracks with a pit lane, the **pit rule**: complete one
+  compliant pass through the blue pit zone at or below the speed limit at any
+  point in the race; failing every pass costs a single +5 s penalty at the finish.
 - **Time Trial** — solo against the clock (end the session any time from the
   pause menu); your best lap is stored as a translucent **ghost** you chase
   on the next run.
@@ -222,8 +224,10 @@ bodies) and owns each car's stats and the official results, so a modified
 client can't claim pace or a finish it didn't earn (spec §3.2). Inputs are
 leased: pausing or dropping stops refreshing them and the car decays to
 neutral. A dropped player is taken over by AI; an idle car is DNF-retired
-after 30s without progress. Cars don't collide with each other (same-lane
-overtaking ghosts through) — a deliberate simplification.
+after 30s without progress. Cars do collide with each other — contact slows
+the closing car and counts as a hit (forfeiting the Clean Racing Bonus) —
+except that an imminent high-speed hit briefly phases the trailing car
+through as anti-grief protection instead of counting.
 
 Deliberate simplifications vs. the spec's aspirational stack (documented,
 not hidden): Three.js instead of Babylon (spec allows either); the shared

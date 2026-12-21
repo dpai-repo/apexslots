@@ -27,6 +27,8 @@ export interface SaveData {
 
 const KEY = 'apexslots-save-v1';
 
+export const MAX_DRIVER_NAME = 16; // single driver-name limit: save load, Garage input, server cleanName
+
 export function defaultSave(): SaveData {
   return {
     ownerId: '',
@@ -97,7 +99,7 @@ export function loadSave(): SaveData {
     const races = finiteNum(parsed.races, 0);
     const merged: SaveData = {
       ownerId: typeof parsed.ownerId === 'string' && /^[A-Za-z0-9-]{8,128}$/.test(parsed.ownerId) ? parsed.ownerId : '',
-      name: typeof parsed.name === 'string' && parsed.name.trim() ? parsed.name.slice(0, 32) : d.name,
+      name: typeof parsed.name === 'string' && parsed.name.trim() ? parsed.name.slice(0, MAX_DRIVER_NAME) : d.name,
       credits: finiteNum(parsed.credits, d.credits),
       upgrades: {
         top: levelNum(upgrades.top), acc: levelNum(upgrades.acc),

@@ -163,8 +163,8 @@ export default function App() {
     // Fixed roster every round: the player drives their current save loadout,
     // AI entrants drive exactly the cars frozen at championship creation.
     const racers: RacerSetup[] = champ.roster.map((e) => (e.id === 'player'
-      ? { name: save.name || 'Rookie', color: save.color, stats: playerStats(save), isAI: false, body: save.selectedBody }
-      : { name: e.name, color: e.color, stats: statsForLoadout(e.levels, e.body), isAI: true, body: e.body }));
+      ? { name: save.name || 'Rookie', color: save.color, stats: playerStats(save), isAI: false, body: save.selectedBody, entrantId: e.id }
+      : { name: e.name, color: e.color, stats: statsForLoadout(e.levels, e.body), isAI: true, body: e.body, entrantId: e.id }));
     setScreen({
       name: 'race',
       setup: {
@@ -200,14 +200,21 @@ export default function App() {
       if (gpPlayerRow && gpPlayerRow.finished && !gpPlayerRow.dnf && gpPlayerRow.collisions === 0) bonus += 5;
       if (results.playerBestLap) bonus += 40;
       if (isRecord) bonus += 100;
-      const mapped = results.rows.map((r) => ({
-        entrantId: r.isPlayer ? 'player' : (champNow.roster.find((e) => e.id !== 'player' && e.name === r.name)?.id ?? ''),
-        position: r.position, finished: !!r.finished, dnf: !!r.dnf, bestLap: r.bestLap,
-      }));
-      if (mapped.some((m) => !m.entrantId)) return 0;
+      const mapped = results.rows.map((r) => {
+        // Stable id carried from the roster setup wins; fall back to the
+        // player flag / roster name for rows built without one (additive).
+        const byId = r.entrantId && champNow.roster.some((e) => e.id === r.entrantId) ? r.entrantId : undefined;
+        const entrantId = byId ?? (r.isPlayer ? 'player' : (champNow.roster.find((e) => e.id !== 'player' && e.name === r.name)?.id ?? ''));
+        return { entrantId, position: r.position, finished: !!r.finished, dnf: !!r.dnf, bestLap: r.bestLap };
+      });
+      const won = results.playerPosition === 1 && results.rows.length > 1;
+      if (mapped.some((m) => !m.entrantId)) {
+        console.warn(`[gp] round ${roundIndex}: result rows did not map to championship entrants; awarding per-race bonus only`, results.rows.filter((_, i) => !mapped[i].entrantId).map((r) => r.name));
+        applySave((prev) => ({ ...prev, credits: prev.credits + bonus, races: prev.races + 1, wins: prev.wins + (won ? 1 : 0) }));
+        return bonus;
+      }
       const preview = applyRoundResult(champNow, roundIndex, mapped);
       if (!preview.applied) return 0;
-      const won = results.playerPosition === 1 && results.rows.length > 1;
       applySave((prev) => {
         if (!prev.championship) return { ...prev, credits: prev.credits + bonus, races: prev.races + 1, wins: prev.wins + (won ? 1 : 0) };
         const res = applyRoundResult(prev.championship, roundIndex, mapped);

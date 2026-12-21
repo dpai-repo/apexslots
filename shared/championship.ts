@@ -129,7 +129,7 @@ export function createChampionship(player: ChampionshipPlayerInput, seed: number
       name: playerName,
       color: playerColor,
       body: isKnownBody(player.body) ? player.body : 'studio-gt',
-      levels: [0, 1, 2, 3].map((i) => clampLevel(player.levels[i])) as GpEntrant['levels'],
+      levels: [0, 1, 2, 3].map((i) => clampLevel(player.levels?.[i])) as GpEntrant['levels'],
     },
     ...entrants,
   ]);
@@ -178,7 +178,7 @@ export function championshipStandings(state: ChampionshipState): ChampionshipSta
     for (const s of result.standings) {
       const row = byId.get(s.entrantId);
       if (!row) continue;
-      if (s.position === 1) row.wins++;
+      if (s.position === 1 && s.finished && !s.dnf) row.wins++;
       if (s.finished && !s.dnf && s.bestLap !== null && s.bestLap < fastestLap) {
         fastestLap = s.bestLap;
         fastestId = s.entrantId;
@@ -231,6 +231,8 @@ export function applyRoundResult(state: ChampionshipState, roundIndex: number, r
   for (const r of rows) {
     if (!entrantById.has(r.entrantId) || seen.has(r.entrantId)) return unchanged;
     if (!Number.isInteger(r.position) || r.position < 1 || r.position > state.roster.length || positions.has(r.position)) return unchanged;
+    if (typeof r.finished !== 'boolean' || typeof r.dnf !== 'boolean') return unchanged;
+    if (!(r.bestLap === null || (typeof r.bestLap === 'number' && Number.isFinite(r.bestLap) && r.bestLap > 0))) return unchanged;
     seen.add(r.entrantId);
     positions.add(r.position);
   }
