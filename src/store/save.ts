@@ -121,8 +121,14 @@ export function loadSave(): SaveData {
       muted: typeof parsed.muted === 'boolean' ? parsed.muted : d.muted,
     };
     if (!merged.ownerId) {
-      merged.ownerId = `owner-${Date.now().toString(36)}-${Math.floor(Math.random() * 1e9).toString(36)}`;
-      try { localStorage.setItem(KEY, JSON.stringify(merged)); } catch { /* storage unavailable */ }
+      // Mint a candidate and keep it ONLY if it actually persists: a
+      // token that never reached storage would differ on every load,
+      // orphaning tracks published under it. crypto.randomUUID() fits
+      // the ownerId regex above; old tokens stay valid server-side.
+      const candidateId = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `owner-${Date.now().toString(36)}-${Math.floor(Math.random() * 1e9).toString(36)}`;
+      if (persistSave({ ...merged, ownerId: candidateId })) merged.ownerId = candidateId;
     }
     return merged;
   } catch {
@@ -130,8 +136,36 @@ export function loadSave(): SaveData {
   }
 }
 
-export function persistSave(save: SaveData) {
-  try { localStorage.setItem(KEY, JSON.stringify(save)); } catch { /* storage full/blocked */ }
+/**
+ * Persist the save; returns false when storage is full/blocked so callers
+ * can surface it (toast) instead of silently losing purchases/rewards.
+ * On quota failure, retries with a pruned COPY — oldest ghost laps first
+ * (regenerable), then oldest custom tracks (publishTrack prepends newest)
+ * — never mutating the caller's save.
+ */
+export function persistSave(save: SaveData): boolean {
+  let candidate = save;
+  for (;;) {
+    try {
+      localStorage.setItem(KEY, JSON.stringify(candidate));
+      return true;
+    } catch {
+      const ghostIds = Object.keys(candidate.bestLaps);
+      if (ghostIds.length > 0) {
+        const drop = Math.max(1, Math.floor(ghostIds.length / 4));
+        const bestLaps = { ...candidate.bestLaps };
+        for (const id of ghostIds.slice(0, drop)) delete bestLaps[id];
+        candidate = { ...candidate, bestLaps };
+        continue;
+      }
+      if (candidate.customTracks.length > 0) {
+        const drop = Math.max(1, Math.floor(candidate.customTracks.length / 4));
+        candidate = { ...candidate, customTracks: candidate.customTracks.slice(0, candidate.customTracks.length - drop) };
+        continue;
+      }
+      return false;
+    }
+  }
 }
 
 export const UPGRADE_COST = (level: number) => 120 + level * 110;

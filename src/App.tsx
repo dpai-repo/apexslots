@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Socket } from 'socket.io-client';
 import { TrackDefinition, officialTracks } from '../shared/trackModel.js';
 import { statsForLevels, statsForLoadout, CarStats } from '../shared/sim.js';
@@ -13,6 +13,7 @@ import TrackHub from './screens/TrackHub.js';
 import Lobby, { OnlineSession } from './screens/Lobby.js';
 import GrandPrix from './screens/GrandPrix.js';
 import RaceScreen from './screens/RaceScreen.js';
+import ScreenBoundary from './screens/ScreenBoundary.js';
 
 interface RaceSetup {
   track: TrackDefinition;
@@ -61,20 +62,32 @@ export default function App() {
 
   const allPlayable = useMemo(() => [...officialTracks(), ...save.customTracks], [save.customTracks]);
 
-  const updateSave = (next: SaveData) => {
+  // Latest-save mirror so back-to-back updates in one frame (ghost-lap vs
+  // race-end handlers) derive from the newest value, never a stale render
+  // closure — and so persistSave's result is known synchronously for the
+  // failure toast (a setState updater would not be).
+  const saveRef = useRef(save);
+  saveRef.current = save;
+  const [saveToast, setSaveToast] = useState(false);
+  useEffect(() => {
+    if (!saveToast) return;
+    const t = setTimeout(() => setSaveToast(false), 6000);
+    return () => clearTimeout(t);
+  }, [saveToast]);
+
+  const persistWithToast = (next: SaveData) => {
+    saveRef.current = next;
     setSave(next);
-    persistSave(next);
+    setSaveToast(!persistSave(next));
   };
 
-  // Functional save updates: derive from the LATEST state, never a stale
-  // render closure (ghost-lap vs race-end handlers firing in one frame
-  // previously clobbered each other via {...save}).
+  const updateSave = (next: SaveData) => persistWithToast(next);
+
+  // Functional save updates: derive from the LATEST save (saveRef above),
+  // never a stale render closure.
   const applySave = (fn: (prev: SaveData) => SaveData) => {
-    setSave((prev) => {
-      const next = fn(prev);
-      if (next !== prev) persistSave(next);
-      return next;
-    });
+    const next = fn(saveRef.current);
+    if (next !== saveRef.current) persistWithToast(next);
   };
   // Best laps as they were when the current race started — the "new record"
   // bonus must compare against the pre-race record, not a ghost lap the
@@ -282,10 +295,22 @@ export default function App() {
     });
   };
 
+  const saveToastEl = saveToast ? (
+    <div className="toast">⚠ Couldn't save — browser storage is full or blocked. Progress since the last successful save may be lost on reload.</div>
+  ) : null;
+
   // ── Screens ──
   if (screen.name === 'race') {
     const s = screen.setup;
+    const exitCrashedRace = () => (s.championshipRound !== undefined ? setScreen({ name: 'grandprix' }) : exitRace(s.socket, s.mode === 'online'));
     return (
+      <>
+      <ScreenBoundary
+        title="⚠ The race hit a problem"
+        message="Something went wrong loading the race — a bad track or a graphics failure is the usual culprit. Your saved progress is untouched."
+        onRecover={exitCrashedRace}
+        recoverLabel={s.championshipRound !== undefined ? 'Back to championship' : s.mode === 'online' ? 'Back to lobby' : 'Back to menu'}
+      >
       <RaceScreen
         track={s.track}
         mode={s.mode}
@@ -306,6 +331,9 @@ export default function App() {
         onGhostLap={handleGhostLap}
         onEditTrack={() => setScreen({ name: 'editor', track: s.track })}
       />
+      </ScreenBoundary>
+      {saveToastEl}
+      </>
     );
   }
 
@@ -319,12 +347,25 @@ export default function App() {
           onAbandonChampionship={abandonChampionship}
           onStartRound={startChampionshipRound}
         />
+        {saveToastEl}
       </div>
     );
   }
 
   if (screen.name === 'garage') {
-    return <div className="app-bg"><Garage save={save} onChange={updateSave} onExit={() => setScreen({ name: 'menu' })} /></div>;
+    return (
+      <div className="app-bg">
+        <ScreenBoundary
+          title="⚠ The garage hit a problem"
+          message="Something went wrong loading the garage — a car preview failing to create its graphics context is the usual culprit. Your saved progress is untouched."
+          onRecover={() => setScreen({ name: 'menu' })}
+          recoverLabel="Back to menu"
+        >
+          <Garage save={save} onChange={updateSave} onExit={() => setScreen({ name: 'menu' })} />
+        </ScreenBoundary>
+        {saveToastEl}
+      </div>
+    );
   }
   if (screen.name === 'editor') {
     return (
@@ -337,6 +378,7 @@ export default function App() {
           onPlay={(track) => startLocalRace(track, 'custom', 3, 'dry', false, 4)}
           onPublish={publishTrack}
         />
+        {saveToastEl}
       </div>
     );
   }
@@ -350,6 +392,7 @@ export default function App() {
           onPlay={(track) => startLocalRace(track, 'custom', 3, 'dry', false, 6)}
           onEdit={(track) => setScreen({ name: 'editor', track })}
         />
+        {saveToastEl}
       </div>
     );
   }
@@ -364,6 +407,7 @@ export default function App() {
           onStartOnline={startOnline}
           onStartOffline={(track, laps, weather) => startLocalRace(track, 'quick', laps, weather, false, 6)}
         />
+        {saveToastEl}
       </div>
     );
   }
@@ -461,6 +505,7 @@ export default function App() {
           <p className="fine-print">Online play needs the game server: run <code>npm run server</code> alongside <code>npm run dev</code>. Without it, the lobby offers offline AI racing.</p>
         </div>
       </div>
+      {saveToastEl}
     </div>
   );
 }

@@ -4,7 +4,7 @@ import { officialTracks, starterTrack, templateTracks, makeTrack, piece, planFin
 import { TrackSpline, fullValidation } from '../shared/spline.js';
 import { RaceSim, STOCK_STATS, statsForLevels, statsForLoadout, PIT_SPEED_LIMIT, PIT_PENALTY_TIME } from '../shared/sim.js';
 import { GP_ROUNDS, GP_PURSE, createChampionship, applyRoundResult, championshipStandings, sanitizeChampionship, pointsForPosition, purseForPosition, playerChampionshipPosition, PLAYER_ENTRANT_ID } from '../shared/championship.js';
-import { loadSave } from '../src/store/save.js';
+import { loadSave, persistSave, defaultSave } from '../src/store/save.js';
 import { AiDriver } from '../shared/ai.js';
 
 let failures = 0;
@@ -857,6 +857,65 @@ for (const t of [...officialTracks(), ...templateTracks()]) {
   check('loadSave: corrupt championship -> null, other fields intact', loadedBad.championship === null && loadedBad.credits === 555);
   stored = JSON.stringify({ name: 'ABCDEFGHIJKLMNOPQRSTUV', credits: 1 });
   check('loadSave truncates driver name to 16 chars', loadSave().name === 'ABCDEFGHIJKLMNOP');
+}
+
+// Session 2 save resilience: persistSave reports failure to callers and
+// prunes oldest ghosts/custom tracks over quota (storage copy only);
+// loadSave mints ownerId only when that mint actually persists.
+{
+  const ghost = (id: string, pad: number) => ({
+    trackId: id, lapTime: 10,
+    samples: Array.from({ length: pad }, (_, i) => ({ t: i, s: i, lateral: 0 })),
+  });
+  let stored2: string | null = null;
+  let quota = Number.POSITIVE_INFINITY;
+  let blocked = false;
+  (globalThis as { localStorage?: unknown }).localStorage = {
+    getItem: () => stored2,
+    setItem: (_k: string, v: string) => {
+      if (blocked || v.length > quota) throw new Error('QuotaExceededError');
+      stored2 = v;
+    },
+  };
+
+  check('persistSave returns true on success', persistSave(defaultSave()) === true && typeof stored2 === 'string');
+
+  const save = { ...defaultSave(), bestLaps: { old1: ghost('old1', 2000), old2: ghost('old2', 2000), new1: ghost('new1', 10) } };
+  const before = JSON.stringify(save);
+  quota = Math.floor(before.length * 0.4);
+  check('persistSave prunes oldest ghosts over quota and succeeds', persistSave(save) === true);
+  const prunedGhosts = JSON.parse(stored2 ?? '{}').bestLaps as Record<string, unknown>;
+  check('persistSave pruning dropped oldest ghosts, kept newest, caller unmutated',
+    !('old1' in prunedGhosts) && !('old2' in prunedGhosts) && 'new1' in prunedGhosts && JSON.stringify(save) === before,
+    `stored=${Object.keys(prunedGhosts).join(',')}`);
+
+  const ct = (id: string) => ({ ...starterTrack(), id });
+  const save2 = { ...defaultSave(), bestLaps: { g1: ghost('g1', 500) }, customTracks: [ct('ct1'), ct('ct2'), ct('ct3'), ct('ct4')] };
+  quota = JSON.stringify({ ...save2, bestLaps: {}, customTracks: save2.customTracks.slice(0, 2) }).length;
+  check('persistSave prunes oldest custom tracks once ghosts are gone', persistSave(save2) === true);
+  const prunedTracks = JSON.parse(stored2 ?? '{}').customTracks as Array<{ id: string }>;
+  check('persistSave kept newest custom tracks in storage copy',
+    prunedTracks.map((t) => t.id).join(',') === 'ct1,ct2' && save2.customTracks.length === 4,
+    `stored=${prunedTracks.map((t) => t.id).join(',')}`);
+
+  blocked = true;
+  check('persistSave returns false when storage blocked (after pruning)', persistSave(save2) === false);
+  blocked = false;
+  quota = Number.POSITIVE_INFINITY;
+
+  stored2 = JSON.stringify({ ...defaultSave(), ownerId: '', credits: 42 });
+  const minted = loadSave();
+  check('loadSave mints ownerId only via a successful persist (randomUUID)',
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(minted.ownerId)
+    && (JSON.parse(stored2).ownerId === minted.ownerId),
+    `ownerId=${minted.ownerId}`);
+  stored2 = JSON.stringify({ ...defaultSave(), ownerId: 'owner-legacy123' });
+  check('loadSave keeps a legacy ownerId untouched', loadSave().ownerId === 'owner-legacy123');
+  blocked = true;
+  stored2 = JSON.stringify({ ...defaultSave(), ownerId: '', credits: 43 });
+  const unminted = loadSave();
+  check('loadSave does not mint ownerId when persist fails', unminted.ownerId === '' && unminted.credits === 43);
+  blocked = false;
 }
 
 console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`);

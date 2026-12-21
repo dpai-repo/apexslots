@@ -66,7 +66,20 @@ export default function GameCanvas(props: Props) {
     audio.ensure();
 
     // ── World ──
-    const spline = new TrackSpline(p.track);
+    // Guarded like RaceScreen's mini-map spline: a malformed track must
+    // degrade to a message here, never throw out of the effect and
+    // white-screen the app.
+    let spline: TrackSpline;
+    try {
+      spline = new TrackSpline(p.track);
+    } catch (err) {
+      console.error('[game] track failed to load', err);
+      const note = document.createElement('div');
+      note.style.cssText = 'position:absolute;inset:0;display:grid;place-items:center;color:#f5e9d5;font:16px system-ui,sans-serif;text-align:center;padding:24px;';
+      note.textContent = '⚠ This track could not be loaded. Quit to the menu and pick another circuit.';
+      mount.appendChild(note);
+      return () => { note.remove(); };
+    }
     // Track centroid (XZ centre of the centreline samples) — the table cam
     // sits on the outside of the track relative to this point.
     const trackCentroid = { x: 0, z: 0 };
