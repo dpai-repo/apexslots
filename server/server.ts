@@ -16,7 +16,15 @@ import { AiDriver } from '../shared/ai.js';
 import { isKnownKind, officialTracks, TrackDefinition } from '../shared/trackModel.js';
 import { MAX_DRIVER_NAME } from '../src/store/save.js';
 
-const PORT = Number(process.env.PORT ?? 3001);
+const PORT = (() => {
+  const raw = process.env.PORT ?? '3001';
+  const parsed = /^\d+$/.test(raw.trim()) ? Number(raw.trim()) : Number.NaN;
+  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
+    console.error(`[apexslots] invalid PORT "${raw}": expected an integer in 1-65535`);
+    process.exit(1);
+  }
+  return parsed;
+})();
 const HOST = process.env.HOST; // bind override, e.g. HOST=127.0.0.1 behind a reverse proxy (scripts/deploy.sh)
 const MAX_PLAYERS = 6; // spec §3.1 — six lanes, six racers
 const INPUT_LEASE_MS = 150; // no fresh input within this window → neutral (pause/network loss must not latch throttle)
@@ -73,6 +81,14 @@ function isRecord(v: unknown): v is Record<string, unknown> {
 function cleanName(v: unknown, fallback: string): string {
   return typeof v === 'string' && v.length > 0 ? v.slice(0, MAX_DRIVER_NAME) : fallback;
 }
+/** Room code: exactly six alphanumerics after trim/upper (the makeCode charset); else null. */
+function validRoomCode(v: unknown): string | null {
+  if (typeof v !== 'string') return null;
+  const code = v.trim().toUpperCase();
+  return /^[A-Z0-9]{6}$/.test(code) ? code : null;
+}
+/** Generic bad-code error: never echo raw caller input back to them. */
+const INVALID_CODE_MSG = 'No room with that code.';
 /** Four upgrade levels, each a finite number clamped to 0..10; null if malformed. */
 function validLevels(v: unknown): [number, number, number, number] | null {
   if (!Array.isArray(v) || v.length !== 4) return null;
@@ -219,7 +235,7 @@ function saveRegistry() {
 }
 loadRegistry();
 
-function publishedListFor(ownerHash: string | null, isAdmin = false) {
+function computePublishedListFor(ownerHash: string | null, isAdmin = false) {
   // Personalised visibility: everyone sees approved tracks; owners also see
   // their own pending/rejected/hidden submissions; admins see everything.
   // Token/hash/ratings are never included — only the `mine`/`isAdmin` flags.
@@ -233,11 +249,62 @@ function publishedListFor(ownerHash: string | null, isAdmin = false) {
       isAdmin,
     }));
 }
-function broadcastTracks() {
+type PublishedList = ReturnType<typeof computePublishedListFor>;
+// Per-(ownerHash,isAdmin) cache: one broadcast to many sockets computes each
+// distinct personalisation once instead of rebuilding the full registry per
+// socket. Every registry-mutation path invalidates it (the immediate
+// broadcast below, and scheduleBroadcastTracks for trivial changes), and
+// mutations are always followed synchronously by one of those calls, so a
+// cached list never outlives the change that should have replaced it.
+const publishedListCache = new Map<string, PublishedList>();
+function publishedListFor(ownerHash: string | null, isAdmin = false): PublishedList {
+  const key = `${ownerHash ?? ''}\0${isAdmin ? '1' : '0'}`;
+  const hit = publishedListCache.get(key);
+  if (hit) return hit;
+  const list = computePublishedListFor(ownerHash, isAdmin);
+  publishedListCache.set(key, list);
+  return list;
+}
+function invalidatePublishedListCache() {
+  publishedListCache.clear();
+}
+// Trivial registry changes (race-start plays, ratings, reports) coalesce
+// into one broadcast: dirty-flag + short trailing debounce, capped so a
+// sustained burst still lands within ~1s of the first change. Publish /
+// moderate / delete stay immediate via broadcastTracks(), which cancels any
+// pending coalesced flush (the immediate emit carries those changes too).
+const TRACKS_BROADCAST_DEBOUNCE_MS = 250;
+const TRACKS_BROADCAST_MAX_WAIT_MS = 1000;
+let tracksBroadcastTimer: NodeJS.Timeout | null = null;
+let tracksBroadcastSince = 0;
+function emitTracksNow() {
+  invalidatePublishedListCache();
   for (const sock of io.sockets.sockets.values()) {
     sock.emit('published-tracks', publishedListFor(
       (sock.data.ownerHash as string | null) ?? null, sock.data.isAdmin === true));
   }
+}
+function broadcastTracks() {
+  if (tracksBroadcastTimer) {
+    clearTimeout(tracksBroadcastTimer);
+    tracksBroadcastTimer = null;
+    tracksBroadcastSince = 0;
+  }
+  emitTracksNow();
+}
+function scheduleBroadcastTracks() {
+  invalidatePublishedListCache();
+  const now = Date.now();
+  if (tracksBroadcastTimer) clearTimeout(tracksBroadcastTimer);
+  else tracksBroadcastSince = now;
+  const waitMs = Math.max(0, Math.min(
+    TRACKS_BROADCAST_DEBOUNCE_MS,
+    TRACKS_BROADCAST_MAX_WAIT_MS - (now - tracksBroadcastSince)));
+  tracksBroadcastTimer = setTimeout(() => {
+    tracksBroadcastTimer = null;
+    tracksBroadcastSince = 0;
+    emitTracksNow();
+  }, waitMs);
 }
 function sanitizeTrack(raw: unknown): TrackDefinition | null {
   if (!isRecord(raw)) return null;
@@ -475,7 +542,7 @@ function fillBots(room: Room, target: number) {
 
 function startRace(room: Room) {
   const reg = registry.get(room.track.id);
-  if (reg) { reg.plays++; saveRegistry(); broadcastTracks(); }
+  if (reg) { reg.plays++; saveRegistry(); scheduleBroadcastTracks(); }
   let spline: TrackSpline;
   try {
     spline = new TrackSpline(room.track);
@@ -626,6 +693,7 @@ io.on('connection', (socket) => {
   });
   const publishTimes: number[] = [];
   const reportTimes: number[] = [];
+  const rateTimes: number[] = [];
 
   safe('create-room', (raw: unknown) => {
     if (!isRecord(raw)) { socket.emit('error-msg', 'Invalid room data.'); return; }
@@ -660,9 +728,10 @@ io.on('connection', (socket) => {
     const payload = isRecord(raw) ? raw : {};
     const levels = payload.levels === undefined ? [0, 0, 0, 0] as [number, number, number, number] : validLevels(payload.levels);
     if (!levels) { socket.emit('error-msg', 'Invalid upgrade levels.'); return; }
-    const code = (typeof payload.code === 'string' ? payload.code : '').toUpperCase().trim();
+    const code = validRoomCode(payload.code);
+    if (!code) { socket.emit('error-msg', INVALID_CODE_MSG); return; }
     const room = rooms.get(code);
-    if (!room) { socket.emit('error-msg', `No room with code ${code}.`); return; }
+    if (!room) { socket.emit('error-msg', INVALID_CODE_MSG); return; }
     // Seat-bound resume first (Session 4): a returning client whose
     // handshake ownerId owns a disconnected seat in this room reclaims
     // THAT seat (same slot/car) instead of spectating or taking a new one.
@@ -720,9 +789,10 @@ io.on('connection', (socket) => {
   // room channel the same way by flagging `spectator: true`.
   safe('rejoin-room', (raw: unknown) => {
     const payload = isRecord(raw) ? raw : {};
-    const code = (typeof payload.code === 'string' ? payload.code : '').toUpperCase().trim();
+    const code = validRoomCode(payload.code);
+    if (!code) { socket.emit('error-msg', INVALID_CODE_MSG); return; }
     const room = rooms.get(code);
-    if (!room) { socket.emit('error-msg', `No room with code ${code}.`); return; }
+    if (!room) { socket.emit('error-msg', INVALID_CODE_MSG); return; }
     const ownerHash = (socket.data.ownerHash as string | null) ?? null;
     const seat = findResumableSeat(room, ownerHash, true);
     if (seat) {
@@ -799,9 +869,10 @@ io.on('connection', (socket) => {
   });
 
   safe('set-ready', (ready: unknown) => {
-    if (!myRoom) return;
+    // Boolean only: truthy strings/numbers ('false', 1) must not flip the seat.
+    if (!myRoom || typeof ready !== 'boolean') return;
     const seat = myRoom.seats.find((s) => s.socketId === socket.id);
-    if (seat) { seat.ready = !!ready; emitLobby(myRoom); }
+    if (seat) { seat.ready = ready; emitLobby(myRoom); }
   });
 
   safe('add-bots', (count: unknown) => {
@@ -871,6 +942,11 @@ io.on('connection', (socket) => {
   safe('rate-track', (raw: unknown) => {
     const payload = isRecord(raw) ? raw : {};
     const fail = (error: string) => socket.emit('rate-result', { ok: false, error });
+    // Rate-limited like publish/report (10/min per socket).
+    const now = Date.now();
+    while (rateTimes.length && now - rateTimes[0] > 60_000) rateTimes.shift();
+    if (rateTimes.length >= 10) { fail('Rating too fast — try again shortly.'); return; }
+    rateTimes.push(now);
     const ownerHash = (socket.data.ownerHash as string | null) ?? null;
     if (!ownerHash) { fail('Connect with a client identity to rate tracks.'); return; }
     const entry = typeof payload.id === 'string' ? registry.get(payload.id) : undefined;
@@ -891,7 +967,7 @@ io.on('connection', (socket) => {
     }
     saveRegistry();
     socket.emit('rate-result', { ok: true, id: entry.def.id, stars, ratingSum: entry.ratingSum, ratingCount: entry.ratingCount });
-    broadcastTracks();
+    scheduleBroadcastTracks();
   });
 
   // Moderation (admin only — see ADMIN_HASH): approve/reject/hide/unhide.
@@ -927,7 +1003,7 @@ io.on('connection', (socket) => {
     entry.reports++;
     saveRegistry();
     socket.emit('report-result', { ok: true, id: entry.def.id, reports: entry.reports });
-    broadcastTracks();
+    scheduleBroadcastTracks();
   });
 
   safe('start-race', () => {

@@ -70,6 +70,71 @@ a.emit('quick-match', { name: 'A', levels: [0, 0, 0, 0], weather: 'godmode' });
 const qerr = await once(a, 'error-msg');
 check('quick-match rejects godmode weather', typeof qerr === 'string');
 
+// Session 5: set-ready boolean guard + exact-6 join codes. Non-boolean
+// ready values must not flip the seat (the old !!ready coerced 'false'/1
+// to ready); malformed codes get one generic error that never echoes the
+// raw input back.
+{
+  const srHost = await connect();
+  const srGuest = await connect();
+  srHost.emit('create-room', { name: 'ReadyHost', levels: [0, 0, 0, 0] });
+  const srCreated = await once(srHost, 'room-created') as { code: string } | null;
+  check('set-ready test room created', !!srCreated?.code);
+  const srJoinP = once(srGuest, 'room-joined', 4000);
+  // Lowercase is normalised server-side and must still join.
+  srGuest.emit('join-room', { code: srCreated!.code.toLowerCase(), name: 'ReadyGuest', levels: [0, 0, 0, 0] });
+  check('join-room accepts lowercase 6-char code (normalised)', (await srJoinP) !== null);
+  type ReadyLobbySeat = { ready: boolean; you: boolean };
+  const lobbyFor = async (s: Socket): Promise<ReadyLobbySeat[] | null> => {
+    const p = once(s, 'lobby', 4000) as Promise<{ seats: ReadyLobbySeat[] } | null>;
+    s.emit('request-lobby');
+    return (await p)?.seats ?? null;
+  };
+  for (const bad of ['yes', 'false', 1, 0, null, {}, []]) srGuest.emit('set-ready', bad);
+  await wait(500);
+  const readyAfterBad = (await lobbyFor(srGuest))?.find((s) => s.you);
+  check('set-ready ignores non-boolean values (seat stays unready)', readyAfterBad?.ready === false, JSON.stringify(readyAfterBad));
+  const readyP = once(srGuest, 'lobby', 4000) as Promise<{ seats: ReadyLobbySeat[] } | null>;
+  srGuest.emit('set-ready', true);
+  const readyTrue = (await readyP)?.seats.find((s) => s.you);
+  check('set-ready boolean true marks the seat ready', readyTrue?.ready === true, JSON.stringify(readyTrue));
+  srGuest.emit('set-ready', 'false');
+  await wait(500);
+  const readyAfterString = (await lobbyFor(srGuest))?.find((s) => s.you);
+  check("set-ready string 'false' does not clear a ready seat", readyAfterString?.ready === true, JSON.stringify(readyAfterString));
+  const unreadyP = once(srGuest, 'lobby', 4000) as Promise<{ seats: ReadyLobbySeat[] } | null>;
+  srGuest.emit('set-ready', false);
+  const readyFalse = (await unreadyP)?.seats.find((s) => s.you);
+  check('set-ready boolean false clears the seat', readyFalse?.ready === false, JSON.stringify(readyFalse));
+  srGuest.disconnect();
+  srHost.disconnect();
+  await wait(300);
+
+  const probe = await connect();
+  const badCodes: Array<[string, unknown]> = [
+    ['too short', 'ABC12'],
+    ['too long', 'ABC1234'],
+    ['symbol marker', 'XYZZY!'],
+    ['whitespace only', '   '],
+    ['numeric code', 123456],
+    ['missing code', undefined],
+    ['well-formed but unknown', 'QQQQQQ'],
+    ['padded unknown', '  qqqqqq  '],
+  ];
+  for (const [label, badCode] of badCodes) {
+    const errP = once(probe, 'error-msg', 4000);
+    probe.emit('join-room', { code: badCode, name: 'Probe', levels: [0, 0, 0, 0] });
+    const err = await errP as string | null;
+    check(`join-room rejects ${label} with the generic error (raw input never echoed)`,
+      err === 'No room with that code.', JSON.stringify(err));
+  }
+  const rejErrP = once(probe, 'error-msg', 4000);
+  probe.emit('rejoin-room', { code: 'BAD!XY' });
+  const rejErr = await rejErrP as string | null;
+  check('rejoin-room rejects malformed code with the generic error (no echo)', rejErr === 'No room with that code.', JSON.stringify(rejErr));
+  probe.disconnect();
+}
+
 // Race flow: start a race, then hammer input with garbage.
 const b = await connect();
 b.emit('create-room', { name: 'Host', levels: [0, 0, 0, 0] });
@@ -332,6 +397,36 @@ check('throttle lease-decays to neutral after inputs stop', lastThrottle < 0.1, 
       const r4 = await emitResult(ownerA, 'rate-track', { id: trackId, stars: 0 }, 'rate-result');
       check('second voter, 0★ clamped to 1 (sum=6,count=2)', r4?.ok === true && r4?.ratingSum === 6 && r4?.ratingCount === 2, JSON.stringify(r4));
 
+      // Session 5: rate-track is rate-limited like publish/report (10/min
+      // per socket), and a rapid burst of ratings coalesces into about one
+      // published-tracks broadcast that still lands within ~1s.
+      let ratingCountAfterBurst = -1;
+      {
+        const burst = await connectHub('hub-rate-burst');
+        sockets.push(burst);
+        let burstBroadcasts = 0;
+        ownerA.on('published-tracks', () => { burstBroadcasts++; });
+        // Let the r4 rating's coalesced flush land first, so the baseline
+        // ratingCount below is not a stale pre-r1 snapshot.
+        await waitFor(() => listA.find((e) => e.def.id === trackId)?.ratingCount === 2, 3000);
+        const countBefore = listA.find((e) => e.def.id === trackId)?.ratingCount ?? -1;
+        burstBroadcasts = 0; // count only broadcasts caused by the burst itself
+        let lastBurst: Record<string, unknown> | null = null;
+        for (let i = 0; i < 10; i++) lastBurst = await emitResult(burst, 'rate-track', { id: trackId, stars: 5 }, 'rate-result');
+        check('10 ratings from one socket accepted', lastBurst?.ok === true, JSON.stringify(lastBurst));
+        const overRate = await emitResult(burst, 'rate-track', { id: trackId, stars: 5 }, 'rate-result');
+        check('11th rating within a minute rate-limited', overRate?.ok === false && /too fast/.test(String(overRate?.error ?? '')), JSON.stringify(overRate));
+        const burstEnd = Date.now();
+        const landed = await waitFor(() => (listA.find((e) => e.def.id === trackId)?.ratingCount ?? -1) === countBefore + 1, 3000);
+        ratingCountAfterBurst = countBefore + 1;
+        const landedMs = Date.now() - burstEnd;
+        await wait(600); // let any trailing flush land before counting broadcasts
+        check('rating burst coalesced to ~1 broadcast, landing within ~1s',
+          landed && landedMs <= 1500 && burstBroadcasts <= 2,
+          `broadcasts=${burstBroadcasts} landedMs=${landedMs} countBefore=${countBefore}`);
+        burst.disconnect();
+      }
+
       // Reports: increments, rate-limited at 10/min like publishes.
       let lastReport: Record<string, unknown> | null = null;
       for (let i = 0; i < 10; i++) lastReport = await emitResult(otherB, 'report-track', { id: trackId }, 'report-result');
@@ -373,8 +468,22 @@ check('throttle lease-decays to neutral after inputs stop', lastThrottle < 0.1, 
         repub?.ok === true && repub?.status === 'pending' && repub?.version === 2, JSON.stringify(repub));
       check('re-published pending hidden from others, ratings preserved for owner',
         await waitFor(() => listA.find((e) => e.def.id === trackId)?.version === 2)
-        && listA.find((e) => e.def.id === trackId)?.ratingCount === 2
+        && listA.find((e) => e.def.id === trackId)?.ratingCount === ratingCountAfterBurst
         && !listB.some((e) => e.def.id === trackId));
+
+      // Session 5: race-start plays++ is a trivial change — its broadcast
+      // is coalesced like ratings/reports, yet still lands within ~1s.
+      {
+        const playsBefore = listB.find((e) => e.def.id === adminTrackId)?.plays ?? 0;
+        const playsT0 = Date.now();
+        ownerA.emit('create-room', { name: 'PlaysRace', levels: [0, 0, 0, 0], trackId: adminTrackId });
+        await once(ownerA, 'room-created', 4000);
+        ownerA.emit('start-race');
+        const playsLanded = await waitFor(() => (listB.find((e) => e.def.id === adminTrackId)?.plays ?? 0) > playsBefore, 3000);
+        const playsMs = Date.now() - playsT0;
+        check('race-start plays increment reaches other clients (coalesced) within ~1s',
+          playsLanded && playsMs <= 2000, `playsBefore=${playsBefore} landedMs=${playsMs}`);
+      }
 
       // Cleanup on the isolated server.
       ownerA.emit('delete-track', { id: trackId });

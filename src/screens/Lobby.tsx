@@ -162,11 +162,17 @@ export default function Lobby(props: Props) {
     return { trackId: key };
   };
 
+  // Exact-6 join code: checked here so the Enter-key path (which calls
+  // join() directly, bypassing the disabled button) is guarded too.
+  const normalizedJoinCode = joinCode.trim().toUpperCase();
+  const joinCodeValid = /^[A-Z0-9]{6}$/.test(normalizedJoinCode);
+
   const create = () => {
     socketRef.current?.emit('create-room', { name: props.save.name, levels: levels(), bodyId: props.save.selectedBody, ...resolveTrackPayload(trackKey), laps, weather });
   };
   const join = () => {
-    socketRef.current?.emit('join-room', { code: joinCode.toUpperCase().trim(), name: props.save.name, levels: levels(), bodyId: props.save.selectedBody });
+    if (!joinCodeValid) { setMsg('Enter the exact 6-character room code.'); return; }
+    socketRef.current?.emit('join-room', { code: normalizedJoinCode, name: props.save.name, levels: levels(), bodyId: props.save.selectedBody });
   };
   const isHost = !!lobby && lobby.hostId === mySocketId.current && lobby.seats.some((s) => s.you);
   const mySeat = lobby?.seats.find((s) => s.you);
@@ -238,7 +244,7 @@ export default function Lobby(props: Props) {
             <input className="code-input" placeholder="6-DIGIT CODE" maxLength={6} value={joinCode}
               onChange={(e) => setJoinCode(e.target.value.toUpperCase())}
               onKeyDown={(e) => { if (e.key === 'Enter') join(); }} />
-            <button className="btn" disabled={status !== 'online' || !!lobby || joinCode.length < 4} onClick={join}>Join room</button>
+            <button className="btn" disabled={status !== 'online' || !!lobby || !joinCodeValid} onClick={join}>Join room</button>
           </div>
           {!lobby && <p className="fine-print">Tip: create a room, share the code, and friends join from their Lobby screen.</p>}
         </section>
