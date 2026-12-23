@@ -1,6 +1,7 @@
 // Headless checks: official tracks validate, AI can complete laps,
 // full-throttle driving deslots, lane zones gate lane changes.
-import { officialTracks, starterTrack, templateTracks, makeTrack, piece, planFinish, validateTrack, validateTrackShape, walkSequence, withPitLane, reverseTrack, findCrossings, catalogByKey, isKnownKind, solve3, CATALOG, LEGACY_CATALOG, LEVEL_HEIGHT, type ControlPoint } from '../shared/trackModel.js';
+import { officialTracks, starterTrack, templateTracks, makeTrack, piece, planFinish, validateTrack, validateTrackShape, walkSequence, withPitLane, reverseTrack, findCrossings, catalogByKey, isKnownKind, solve3, CATALOG, LEGACY_CATALOG, LEVEL_HEIGHT, type ControlPoint, type TrackDefinition } from '../shared/trackModel.js';
+import { decodeShare, encodeShare, glyphGeom } from '../src/screens/Editor.js';
 import * as trackModelModule from '../shared/trackModel.js';
 import { TrackSpline, fullValidation, laneCurvatureFor } from '../shared/spline.js';
 import { RaceSim, STOCK_STATS, statsForLevels, statsForLoadout, PIT_SPEED_LIMIT, PIT_PENALTY_TIME } from '../shared/sim.js';
@@ -1172,6 +1173,116 @@ for (const t of [...officialTracks(), ...templateTracks()]) {
       singular === null && sol !== null && residual < 1e-9,
       `singular=${singular} residual=${residual}`);
   }
+}
+
+// Session 5 — editor share codec (TextEncoder/TextDecoder chunked
+// base64url, byte-compatible with the legacy escape/unescape links) and
+// glyphGeom invariants.
+{
+  const fixtureDef: TrackDefinition = {
+    id: 'custom-fixture1',
+    name: 'Café 🏁 GP',
+    author: 'Zoë 🏎️',
+    version: 2,
+    pieces: [
+      { id: 'p0', kind: 'starting-straight', dir: 'R' },
+      { id: 'p1', kind: 'straight', dir: 'R' },
+      { id: 'p2', kind: 'curve-r2-45', dir: 'R' },
+    ],
+    createdAt: 1700000000000,
+  };
+  // Frozen old-format link, minted with the legacy
+  // btoa(unescape(encodeURIComponent(JSON))) base64url codec for exactly
+  // the definition above (emoji + non-ASCII in name and author).
+  const OLD_LINK = 'eyJpZCI6ImN1c3RvbS1maXh0dXJlMSIsIm5hbWUiOiJDYWbDqSDwn4-BIEdQIiwiYXV0aG9yIjoiWm_DqyDwn4-O77iPIiwidmVyc2lvbiI6MiwicGllY2VzIjpbeyJpZCI6InAwIiwia2luZCI6InN0YXJ0aW5nLXN0cmFpZ2h0IiwiZGlyIjoiUiJ9LHsiaWQiOiJwMSIsImtpbmQiOiJzdHJhaWdodCIsImRpciI6IlIifSx7ImlkIjoicDIiLCJraW5kIjoiY3VydmUtcjItNDUiLCJkaXIiOiJSIn1dLCJjcmVhdGVkQXQiOjE3MDAwMDAwMDAwMDB9';
+  const normalized = validateTrackShape(fixtureDef)!;
+  const fromOld = decodeShare(OLD_LINK);
+  check('old-format share link decodes byte-identically (emoji/non-ASCII fixture)',
+    JSON.stringify(fromOld) === JSON.stringify(normalized)
+    && fromOld?.name === 'Café 🏁 GP' && fromOld?.author === 'Zoë 🏎️',
+    `name=${fromOld?.name} author=${fromOld?.author}`);
+  check('new encoder mints the identical link for the same definition (byte-compatible)',
+    encodeShare(fixtureDef) === OLD_LINK,
+    `new=${encodeShare(fixtureDef).slice(0, 48)}…`);
+  check('new share link round-trips emoji/non-ASCII name+author',
+    JSON.stringify(decodeShare(encodeShare(fixtureDef))) === JSON.stringify(normalized));
+  const paddedOld = OLD_LINK + '='.repeat((4 - (OLD_LINK.length % 4)) % 4);
+  check('padded variant of the old link decodes the same',
+    JSON.stringify(decodeShare(paddedOld)) === JSON.stringify(normalized));
+
+  // >8KiB of JSON (200 pieces + long blurb) exercises the encoder's chunk
+  // loop; multibyte characters ride along in name/blurb.
+  const bigDef: TrackDefinition = {
+    ...fixtureDef,
+    name: 'Big Café 🏁',
+    blurb: 'é🏁'.repeat(120),
+    pieces: Array.from({ length: 200 }, (_, i) => ({ id: `piece-${i}-${'x'.repeat(40)}`, kind: 'straight', dir: 'R' as const })),
+  };
+  check('large track share link round-trips across encoder chunks (>8KiB JSON)',
+    JSON.stringify(bigDef).length > 8192
+    && JSON.stringify(decodeShare(encodeShare(bigDef))) === JSON.stringify(validateTrackShape(bigDef)),
+    `jsonBytes=${JSON.stringify(bigDef).length}`);
+  check('decodeShare rejects garbage / empty input',
+    decodeShare('!!!not-base64!!!') === null && decodeShare('') === null);
+
+  // glyphGeom invariants over every catalog entry (incl. legacy pieces the
+  // palette can be handed via catalogByKey) in both directions.
+  const entries = new Map<string, (typeof CATALOG)[number]>();
+  for (const e of [...CATALOG, ...LEGACY_CATALOG]) if (!entries.has(e.key)) entries.set(e.key, e);
+  // Coordinate pairs from a glyph path; arc radii (A r,r …) are not coords.
+  const pairsOf = (d: string): Array<readonly [number, number]> => {
+    const cleaned = d.replace(/A-?[\d.]+,-?[\d.]+/g, 'A');
+    return [...cleaned.matchAll(/(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)/g)].map((m) => [Number(m[1]), Number(m[2])] as const);
+  };
+  let glyphOk = true;
+  let glyphDetail = '';
+  for (const e of entries.values()) {
+    for (const dir of ['L', 'R'] as const) {
+      const g = glyphGeom(e, dir);
+      const pairs = pairsOf(g.d);
+      const finite = g.d.startsWith('M')
+        && [...g.d.matchAll(/-?\d+(?:\.\d+)?(?:e[+-]?\d+)?/gi)].every((m) => Number.isFinite(Number(m[0])))
+        && g.hatches.every((h) => [h.x1, h.y1, h.x2, h.y2].every(Number.isFinite));
+      const inBox = pairs.length >= 2 && pairs.every(([x, y]) => x >= 0 && x <= 44 && y >= 0 && y <= 30)
+        && g.hatches.every((h) => h.x1 >= 0 && h.x1 <= 44 && h.x2 >= 0 && h.x2 <= 44 && h.y1 >= 0 && h.y1 <= 30 && h.y2 >= 0 && h.y2 <= 30);
+      const hatchCount = g.hatches.length === (e.zone === 'banked' ? 3 : 0);
+      let extentOk = true;
+      if (e.kind === 'curve' && pairs.length >= 2) {
+        const xs = pairs.map((p) => p[0]), ys = pairs.map((p) => p[1]);
+        extentOk = Math.max(...xs) - Math.min(...xs) <= 32.01 && Math.max(...ys) - Math.min(...ys) <= 20.01;
+      }
+      if (!(finite && inBox && hatchCount && extentOk)) {
+        glyphOk = false;
+        glyphDetail = `${e.key}:${dir} finite=${finite} inBox=${inBox} hatches=${g.hatches.length} extentOk=${extentOk} d=${g.d}`;
+        break;
+      }
+    }
+    if (!glyphOk) break;
+    // L is the vertical mirror (about y=15) of R, hatches included.
+    const gr = glyphGeom(e, 'R'), gl = glyphGeom(e, 'L');
+    const pr = pairsOf(gr.d), pl = pairsOf(gl.d);
+    const mirrored = pr.length === pl.length
+      && pr.every(([x, y], i) => Math.abs(pl[i][0] - x) < 0.01 && Math.abs(pl[i][1] - (30 - y)) < 0.01)
+      && gr.hatches.length === gl.hatches.length
+      && gr.hatches.every((h, i) => Math.abs(gl.hatches[i].x1 - h.x1) < 1e-9
+        && Math.abs(gl.hatches[i].y1 - (30 - h.y1)) < 1e-9
+        && Math.abs(gl.hatches[i].x2 - h.x2) < 1e-9
+        && Math.abs(gl.hatches[i].y2 - (30 - h.y2)) < 1e-9);
+    if (!mirrored) { glyphOk = false; glyphDetail = `${e.key}: L/R not mirrored`; break; }
+  }
+  check(`glyphGeom invariants for all ${entries.size} catalog entries x L/R (finite, in 44x30 box, banked hatches, curve extent <=32x20, L/R mirror)`,
+    glyphOk, glyphDetail);
+
+  const straightWidth = (key: string): number => {
+    const pairs = pairsOf(glyphGeom(catalogByKey(key), 'R').d);
+    const xs = pairs.map((p) => p[0]);
+    return Math.max(...xs) - Math.min(...xs);
+  };
+  check('glyphGeom straight widths ordered by length (full 38 > half 19 > quarter 13.3)',
+    Math.abs(straightWidth('straight') - 38) < 0.01
+    && Math.abs(straightWidth('straight-half') - 19) < 0.01
+    && Math.abs(straightWidth('straight-quarter') - 13.3) < 0.01,
+    `full=${straightWidth('straight')} half=${straightWidth('straight-half')} quarter=${straightWidth('straight-quarter')}`);
 }
 
 console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`);

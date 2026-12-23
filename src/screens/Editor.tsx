@@ -20,7 +20,7 @@ interface Props {
 // ── Piece glyphs (shared by palette & sequence chips) ─────────────────────
 interface GlyphGeom { d: string; hatches: Array<{ x1: number; y1: number; x2: number; y2: number }> }
 
-function glyphGeom(entry: CatalogEntry, dir: TurnDir): GlyphGeom {
+export function glyphGeom(entry: CatalogEntry, dir: TurnDir): GlyphGeom {
   const y = 15;
   if (entry.kind === 'straight') {
     const frac = Math.max(0.35, Math.min(1, (entry.length ?? 16) / 16));
@@ -130,13 +130,26 @@ function PieceGlyph({ entry, dir = 'R', ghost = false }: { entry: CatalogEntry; 
 }
 
 // ── Share-link codec ───────────────────────────────────────────────────────
-function encodeShare(def: TrackDefinition): string {
-  return btoa(unescape(encodeURIComponent(JSON.stringify(def)))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+// UTF-8 bytes (TextEncoder) -> chunked binary string -> base64url without
+// padding. This is byte-identical to the legacy escape/unescape codec (same
+// UTF-8 bytes, same base64url alphabet/padding stripping), so old links
+// decode unchanged and links minted here still decode in older builds.
+export function encodeShare(def: TrackDefinition): string {
+  const bytes = new TextEncoder().encode(JSON.stringify(def));
+  let bin = '';
+  const CHUNK = 8192; // chunked: String.fromCharCode spread over a whole track could overflow the arg stack
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
+  }
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 export function decodeShare(code: string): TrackDefinition | null {
   try {
     const b64 = code.replace(/-/g, '+').replace(/_/g, '/');
-    const parsed: unknown = JSON.parse(decodeURIComponent(escape(atob(b64))));
+    const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4); // old links are unpadded; atob wants full quads
+    const bin = atob(padded);
+    const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+    const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes));
     return validateTrackShape(parsed);
   } catch { return null; }
 }
@@ -246,9 +259,23 @@ function EditorInner(props: Props) {
   }, [toast]);
 
   // Autosave the working draft so a reload doesn't lose a half-built circuit.
+  // Debounced (not per-keystroke), but flushed synchronously on pagehide and
+  // on unmount so a draft edited within the debounce window still survives
+  // tab-close / leaving the editor.
   useEffect(() => {
-    try { localStorage.setItem(DRAFT_KEY, JSON.stringify(def)); } catch { /* storage unavailable */ }
+    const t = setTimeout(() => {
+      try { localStorage.setItem(DRAFT_KEY, JSON.stringify(def)); } catch { /* storage unavailable */ }
+    }, 300);
+    return () => clearTimeout(t);
   }, [def]);
+
+  useEffect(() => {
+    const flush = () => {
+      try { localStorage.setItem(DRAFT_KEY, JSON.stringify(defRef.current)); } catch { /* storage unavailable */ }
+    };
+    window.addEventListener('pagehide', flush);
+    return () => { window.removeEventListener('pagehide', flush); flush(); };
+  }, []);
 
   useEffect(() => {
     if (restoredDraftRef.current) setToast('Restored your last editor draft.');
@@ -423,6 +450,9 @@ function EditorInner(props: Props) {
   const publish = () => {
     if (!validation.ok) { setToast('Fix the validation issues before publishing.'); return; }
     const d = ensureCustomId();
+    // Normalising id/name/author on publish is undoable — but only push a
+    // history entry when one of those fields actually changed.
+    if (d.id !== def.id || d.name !== def.name || d.author !== def.author) pushHistory();
     setDef(d);
     props.onPublish(d); // always saved to the local garage/Track Hub
     // Also publish to the community hub via the game server (the button's
@@ -458,8 +488,11 @@ function EditorInner(props: Props) {
       const parsed: unknown = JSON.parse(text);
       const valid = validateTrackShape(parsed);
       if (!valid) {
-        const v = (parsed as { version?: unknown } | null)?.version;
-        throw new Error(v !== 2 ? 'old' : 'bad');
+        // Only a JSON *object* without version 2 reads as legacy format;
+        // non-objects (strings, numbers, arrays, null) are just malformed.
+        const isObj = typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed);
+        const v = isObj ? (parsed as { version?: unknown }).version : undefined;
+        throw new Error(isObj && v !== 2 ? 'old' : 'bad');
       }
       valid.id = `custom-${Date.now().toString(36)}`;
       pushHistory();
