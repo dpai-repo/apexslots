@@ -1,7 +1,8 @@
 // Headless checks: official tracks validate, AI can complete laps,
 // full-throttle driving deslots, lane zones gate lane changes.
-import { officialTracks, starterTrack, templateTracks, makeTrack, piece, planFinish, validateTrack, validateTrackShape, walkSequence, withPitLane, CATALOG, LEVEL_HEIGHT } from '../shared/trackModel.js';
-import { TrackSpline, fullValidation } from '../shared/spline.js';
+import { officialTracks, starterTrack, templateTracks, makeTrack, piece, planFinish, validateTrack, validateTrackShape, walkSequence, withPitLane, reverseTrack, findCrossings, catalogByKey, isKnownKind, solve3, CATALOG, LEGACY_CATALOG, LEVEL_HEIGHT, type ControlPoint } from '../shared/trackModel.js';
+import * as trackModelModule from '../shared/trackModel.js';
+import { TrackSpline, fullValidation, laneCurvatureFor } from '../shared/spline.js';
 import { RaceSim, STOCK_STATS, statsForLevels, statsForLoadout, PIT_SPEED_LIMIT, PIT_PENALTY_TIME } from '../shared/sim.js';
 import { GP_ROUNDS, GP_PURSE, createChampionship, applyRoundResult, championshipStandings, sanitizeChampionship, pointsForPosition, purseForPosition, playerChampionshipPosition, PLAYER_ENTRANT_ID } from '../shared/championship.js';
 import { loadSave, persistSave, defaultSave } from '../src/store/save.js';
@@ -916,6 +917,261 @@ for (const t of [...officialTracks(), ...templateTracks()]) {
   const unminted = loadSave();
   check('loadSave does not mint ownerId when persist fails', unminted.ownerId === '' && unminted.credits === 43);
   blocked = false;
+}
+
+// Session 3 — shared-core fidelity: snapshot scalars, crawl-speed lap
+// crossing, finite curvature cap, TrackSpline kind assert, step-1 crossings
+// with vertex dedupe, reverseTrack properties, dead-code removal.
+{
+  // ── Snapshot round-trip of the restored scalars ──
+  {
+    const spline = new TrackSpline(officialTracks()[0]);
+    const sim = new RaceSim(spline, { laps: 3, weather: 'dry', pitRule: true });
+    const car = sim.addCar('Snap', '#f00', STOCK_STATS, false, 0);
+    car.lane = 1; car.fromLane = 0; car.laneT = 0.4; car.lateral = -0.3;
+    car.deslothed = true; car.deslotTimer = 1.7;
+    car.pitZoneIn = true; car.pitZoneLength = 8; car.pitIllegalTime = 0.33;
+    car.pitPassTime = 0.42; car.pitPenalized = true; car.pitDone = false;
+    car.contactCooldowns = { other: 0.8 };
+    const snap = sim.snapshot().find((c) => c.id === car.id)!;
+    const carried = (k: string) => (snap as unknown as Record<string, unknown>)[k];
+    check('snapshot carries restored scalars (fromLane/deslotTimer/pit pass state)',
+      snap.fromLane === 0 && snap.deslotTimer === 1.7 && snap.pitZoneIn === true
+      && snap.pitZoneLength === 8 && snap.pitIllegalTime === 0.33 && snap.pitPassTime === 0.42 && snap.pitPenalized === true,
+      `fromLane=${snap.fromLane} deslotTimer=${snap.deslotTimer} pitIn=${snap.pitZoneIn} pitLen=${snap.pitZoneLength} illegal=${snap.pitIllegalTime} pass=${snap.pitPassTime} penalized=${snap.pitPenalized}`);
+    check('snapshot does not serialise stats/isAI/contactCooldowns/wrongWay',
+      !('stats' in snap) && !('isAI' in snap) && !('contactCooldowns' in snap) && !('wrongWay' in snap));
+    check('CarState wrongWay removed (dead field)', !('wrongWay' in car));
+
+    const copySim = new RaceSim(spline, { laps: 3, weather: 'dry', pitRule: true });
+    const copy = copySim.addCar('Copy', '#0f0', STOCK_STATS, false, 1);
+    copy.lane = 1; copy.fromLane = 1; copy.laneT = 1; copy.deslotTimer = 0;
+    copy.pitZoneIn = false; copy.pitZoneLength = 99; copy.pitIllegalTime = 9;
+    copy.pitPassTime = 9; copy.pitPenalized = false;
+    copy.contactCooldowns = { someone: 0.9 };
+    copySim.applySnapshotCar(copy.id, { ...snap, id: copy.id });
+    const restored = copy as unknown as Record<string, unknown>;
+    check('applySnapshotCar restores scalars and clears contactCooldowns',
+      restored['fromLane'] === 0 && restored['deslotTimer'] === 1.7 && restored['pitZoneIn'] === true
+      && restored['pitZoneLength'] === 8 && restored['pitIllegalTime'] === 0.33 && restored['pitPassTime'] === 0.42
+      && restored['pitPenalized'] === true && Object.keys(restored['contactCooldowns'] as object).length === 0,
+      `fromLane=${copy.fromLane} timer=${copy.deslotTimer} cooldowns=${JSON.stringify(copy.contactCooldowns)}`);
+
+    // Legacy snapshot shape (new fields absent) must apply with sane defaults.
+    const legacy = { ...snap } as unknown as Record<string, unknown>;
+    for (const k of ['fromLane', 'deslotTimer', 'pitZoneIn', 'pitZoneLength', 'pitIllegalTime', 'pitPassTime', 'pitPenalized']) delete legacy[k];
+    copy.pitPenalized = true; copy.deslotTimer = 2.5; copy.contactCooldowns = { x: 1 };
+    copySim.applySnapshotCar(copy.id, legacy as never);
+    const legacyOut = copy as unknown as Record<string, unknown>;
+    check('applySnapshotCar tolerates legacy snapshot (defaults + cooldowns cleared)',
+      legacyOut['pitPenalized'] === false && legacyOut['deslotTimer'] === 0 && legacyOut['pitZoneIn'] === false
+      && Object.keys(legacyOut['contactCooldowns'] as object).length === 0,
+      `penalized=${copy.pitPenalized} timer=${copy.deslotTimer}`);
+    void carried;
+  }
+
+  // ── Lap crossing at crawl speed (no speed gate, unwrapped-s floor) ──
+  {
+    const spline = new TrackSpline(officialTracks()[0]);
+    const L = spline.length;
+    const crawl = (lap: number) => {
+      const sim = new RaceSim(spline, { laps: 3, weather: 'dry', pitRule: false });
+      const car = sim.addCar('Crawl', '#f00', STOCK_STATS, false, 0);
+      car.s = L - 0.002; car.lap = lap; car.lapStart = 0; car.speed = 0.4;
+      sim.start();
+      sim.step(1 / 60, new Map([[car.id, { throttle: 0, brake: 0, laneChange: false }]]));
+      return car;
+    };
+    const first = crawl(-1);
+    check('lap crossing at crawl speed: first crossing -1 -> 0', first.lap === 0, `lap=${first.lap} s=${first.s.toFixed(3)}`);
+    const done = crawl(0);
+    check('lap crossing at crawl speed: completed lap counts + lap time stamped',
+      done.lap === 1 && done.lastLapTime !== null && done.lastLapTime > 0,
+      `lap=${done.lap} lastLap=${done.lastLapTime}`);
+  }
+
+  // ── Curvature: finite sign-preserving cap; synthetic k=0.5 ──
+  {
+    const spline = new TrackSpline(officialTracks()[0]);
+    spline.samples[0].signedCurvature = 0.5;
+    const inside = spline.laneCurvatureAt(0, 1.9);
+    spline.samples[0].signedCurvature = -0.5;
+    const insideNeg = spline.laneCurvatureAt(0, -1.9);
+    const outside = (spline.samples[0].signedCurvature = 0.5, spline.laneCurvatureAt(0, -1.9));
+    check('synthetic k=0.5: inside lane capped finite at k/0.1 = 5 (not Infinity, not 0.35-floor)',
+      Number.isFinite(inside) && Math.abs(inside - 5) < 1e-9, `inside=${inside}`);
+    check('synthetic k=-0.5: cap is sign-preserving (-5)',
+      Number.isFinite(insideNeg) && Math.abs(insideNeg + 5) < 1e-9, `insideNeg=${insideNeg}`);
+    check('synthetic k=0.5: outside lane uncapped k/(1+0.95)',
+      Math.abs(outside - 0.5 / 1.95) < 1e-9, `outside=${outside}`);
+    check('laneCurvatureFor shared helper: finite sign-preserving cap (k=±0.5 -> ±5, zero, moderate uncapped)',
+      Math.abs(laneCurvatureFor(0.5, 1.9) - 5) < 1e-9 && Number.isFinite(laneCurvatureFor(0.5, 1.9))
+      && Math.abs(laneCurvatureFor(-0.5, -1.9) + 5) < 1e-9
+      && laneCurvatureFor(0, 1.9) === 0
+      && Math.abs(laneCurvatureFor(0.16, 1.9) - 0.16 / (1 - 0.16 * 1.9)) < 1e-12,
+      `cap+=${laneCurvatureFor(0.5, 1.9)} cap-=${laneCurvatureFor(-0.5, -1.9)}`);
+
+    // The sim must use the same capped value: a synthetic 0.5 bend at crawl
+    // speed produces gripRatio from kappa=5, not the old 0.35-floor 1.43.
+    const spline2 = new TrackSpline(officialTracks()[0]);
+    let idx = -1;
+    for (let i = 5; i < spline2.samples.length - 5; i++) {
+      if (spline2.samples[i].curvature < 0.005) { idx = i; break; }
+    }
+    for (let i = idx - 3; i <= idx + 3; i++) spline2.samples[i].signedCurvature = 0.5;
+    const sim = new RaceSim(spline2, { laps: 3, weather: 'dry', pitRule: false });
+    const car = sim.addCar('Synth', '#f00', statsForLevels(0, 0, 0, 0), false, 0);
+    car.s = idx * spline2.spacing - 6 / 60; car.lap = 0; car.speed = 6; car.lane = 1; car.fromLane = 1; car.lateral = 1.9;
+    sim.start();
+    sim.step(1 / 60, new Map([[car.id, { throttle: 0, brake: 0, laneChange: false }]]));
+    check('sim grip uses shared finite cap (synthetic bend gripRatio > 6, not ~2.3)',
+      car.gripRatio > 6 && Number.isFinite(car.gripRatio), `gripRatio=${car.gripRatio.toFixed(2)}`);
+
+    // Shipped tracks: the cap must never bind (denominator floor 0.1 needs
+    // |k·d| > 0.9; shipped max is ~0.30), so lane curvature == uncapped there.
+    let maxKd = 0, maxDev = 0;
+    for (const t of [...officialTracks(), ...templateTracks(), starterTrack()]) {
+      const sp = new TrackSpline(t);
+      sp.samples.forEach((smp, i) => {
+        for (const d of [1.9, -1.9]) {
+          maxKd = Math.max(maxKd, Math.abs(smp.signedCurvature * d));
+          const uncapped = smp.signedCurvature / (1 - smp.signedCurvature * d);
+          maxDev = Math.max(maxDev, Math.abs(sp.laneCurvatureAt(i * sp.spacing, d) - uncapped));
+        }
+      });
+    }
+    check('curvature cap never binds on shipped tracks (|k·d| <= 0.9, lane == uncapped)',
+      maxKd <= 0.9 && maxDev < 1e-12, `maxKd=${maxKd.toFixed(3)} maxDev=${maxDev.toExponential(1)}`);
+  }
+
+  // ── TrackSpline asserts known kinds; catalogByKey stays tolerant ──
+  {
+    const base = starterTrack();
+    const bad = { ...base, pieces: [...base.pieces.slice(0, 3), { id: 'bad', kind: 'nope-kind', dir: 'R' as const }, ...base.pieces.slice(3)] };
+    let msg = '';
+    try { new TrackSpline(bad); } catch (e) { msg = String(e); }
+    check('TrackSpline constructor throws on unknown piece kind', /nope-kind/.test(msg), msg);
+    check('catalogByKey stays tolerant for display (unknown -> Straight, no global throw)',
+      catalogByKey('nope-kind').key === 'straight');
+    check('legacy kinds remain known (assert does not reject shipped legacy pieces)',
+      isKnownKind('skid-chicane') && isKnownKind('lane-straight') && catalogByKey('skid-chicane').bulge === true);
+  }
+
+  // ── findCrossings: vertex crossings deduped; step=1 finds what step=2 skips ──
+  {
+    const pt = (x: number, z: number): ControlPoint => ({ x, y: 0, z, lane: false, pit: false, banked: false, flex: 0, pieceId: '' });
+    const near = (xs: Array<{ x: number; z: number }>, x: number, z: number, tol = 1e-6) =>
+      xs.filter((c) => Math.hypot(c.x - x, c.z - z) <= tol).length;
+
+    const vertexPts = [pt(0, 0), pt(10, 0), pt(20, -10), pt(20, -20), pt(10, -20), pt(10, 0), pt(10, 10), pt(0, 10)];
+    const atVertex = findCrossings(vertexPts, 1);
+    check('findCrossings(step=1): vertex crossing found exactly once (deduped)',
+      near(atVertex, 10, 0) === 1 && atVertex.length === 1,
+      `count=${atVertex.length} at=${JSON.stringify(atVertex.map((c) => [c.x, c.z]))}`);
+    const defaultStep = findCrossings(vertexPts);
+    check('findCrossings default stays step=2 for editor display',
+      near(defaultStep, 10, -5, 1e-6) >= 1 && near(defaultStep, 10, 0) === 0,
+      `at=${JSON.stringify(defaultStep.map((c) => [c.x.toFixed(1), c.z.toFixed(1)]))}`);
+
+    const stepPts = [pt(0, -10), pt(0, 0), pt(10, 0), pt(20, -10), pt(5, -10), pt(5, 10), pt(15, 10), pt(0, 10)];
+    const step1 = findCrossings(stepPts, 1);
+    const step2 = findCrossings(stepPts, 2);
+    check('findCrossings(step=1) finds crossing at (5,0) that step=2 chords skip',
+      near(step1, 5, 0, 1e-6) >= 1 && near(step2, 5, 0, 1e-6) === 0,
+      `step1=${step1.length} step2=${step2.length} step1at=${JSON.stringify(step1.filter((c) => Math.hypot(c.x - 5, c.z) < 2).map((c) => [c.x, c.z]))}`);
+  }
+
+  // ── reverseTrack: per-kind dir flip + ramp swap; double-reverse identity;
+  //    reversed walk retraces the same polyline (bulge/sway/ramps) ──
+  {
+    const byKey = new Map<string, (typeof CATALOG)[number]>();
+    for (const e of [...CATALOG, ...LEGACY_CATALOG]) if (!byKey.has(e.key)) byKey.set(e.key, e);
+    let flipOk = true; let flipDetail = ''; let kindsTested = 0;
+    for (const e of byKey.values()) {
+      kindsTested++;
+      const expectFlip = e.kind === 'curve' || !!e.sway || !!e.bulge;
+      const expectKind = e.key === 'ramp-up' ? 'ramp-down' : e.key === 'ramp-down' ? 'ramp-up' : e.key;
+      for (const dir of ['L', 'R'] as const) {
+        const rev = reverseTrack(makeTrack('One', 'test', [piece(e.key, dir)]));
+        const got = rev.pieces[0];
+        const expectDir = expectFlip ? (dir === 'L' ? 'R' : 'L') : dir;
+        if (got.kind !== expectKind || got.dir !== expectDir) {
+          flipOk = false; flipDetail = `${e.key}:${dir} -> ${got.kind}:${got.dir} (want ${expectKind}:${expectDir})`;
+        }
+      }
+    }
+    check(`reverseTrack flips dir iff curve||sway||bulge, swaps ramps (all ${kindsTested} catalog kinds)`, flipOk, flipDetail);
+
+    const mixed = {
+      ...makeTrack('Mixed', 'test', [
+        piece('skid-chicane', 'R'), piece('side-swipe', 'L'), piece('curve-r2-45', 'L'),
+        piece('ramp-up'), piece('straight'), piece('banked', 'R'), piece('chicane-curved', 'L'),
+      ]),
+      startHeadingDeg: 45,
+    };
+    const twice = reverseTrack(reverseTrack(mixed));
+    check('reverseTrack double-reverse is identity (pieces + heading)',
+      JSON.stringify(twice.pieces) === JSON.stringify(mixed.pieces) && twice.startHeadingDeg === 45,
+      `heading=${twice.startHeadingDeg}`);
+    const starter1 = starterTrack();
+    const twiceStarter = reverseTrack(reverseTrack(starter1));
+    check('reverseTrack double-reverse identity on starter track',
+      JSON.stringify(twiceStarter.pieces) === JSON.stringify(starter1.pieces));
+
+    // Closed rounded rectangle carrying a bulge chicane and a ramp up/down
+    // pair (length-preserving swaps) — the reversed walk must retrace the
+    // same centreline points (within joint sampling). Straight sway pieces
+    // are excluded here: the prescribed flip condition mirrors their
+    // (antisymmetric) S-envelope instead of retracing it — pre-existing
+    // behaviour retained per plan, flagged in the Session-3 report.
+    const rect = makeTrack('Rect', 'test', [
+      piece('starting-straight'), piece('skid-chicane', 'R'), piece('straight'), piece('straight'),
+      piece('curve-r2-45', 'R'), piece('curve-r2-45', 'R'),
+      piece('straight'), piece('straight'),
+      piece('curve-r2-45', 'R'), piece('curve-r2-45', 'R'),
+      piece('straight'), piece('straight'), piece('straight'), piece('straight'),
+      piece('curve-r2-45', 'R'), piece('curve-r2-45', 'R'),
+      piece('ramp-up'), piece('ramp-down'),
+      piece('curve-r2-45', 'R'), piece('curve-r2-45', 'R'),
+    ]);
+    const fwd = walkSequence(rect).points;
+    const rev = walkSequence(reverseTrack(rect)).points;
+    const segDist = (p: ControlPoint, a: ControlPoint, b: ControlPoint) => {
+      const abx = b.x - a.x, aby = b.y - a.y, abz = b.z - a.z;
+      const len2 = abx * abx + aby * aby + abz * abz || 1e-12;
+      const t = Math.max(0, Math.min(1, ((p.x - a.x) * abx + (p.y - a.y) * aby + (p.z - a.z) * abz) / len2));
+      return Math.hypot(p.x - (a.x + abx * t), p.y - (a.y + aby * t), p.z - (a.z + abz * t));
+    };
+    const maxToPolyline = (pts: ControlPoint[], line: ControlPoint[]) => {
+      let m = 0;
+      for (const p of pts) {
+        let best = Infinity;
+        for (let i = 0; i < line.length; i++) best = Math.min(best, segDist(p, line[i], line[(i + 1) % line.length]));
+        m = Math.max(m, best);
+      }
+      return m;
+    };
+    const dRevToFwd = maxToPolyline(rev, fwd);
+    const dFwdToRev = maxToPolyline(fwd, rev);
+    check('reverseTrack walk retraces forward walk (bulge/ramps mirror correctly)',
+      Math.max(dRevToFwd, dFwdToRev) < 0.5, `rev->fwd=${dRevToFwd.toFixed(3)} fwd->rev=${dFwdToRev.toFixed(3)}`);
+  }
+
+  // ── Dead code: unused SequenceWalk.totalLength + detectSelfIntersection ──
+  {
+    const w = walkSequence(starterTrack());
+    check('SequenceWalk.totalLength removed (unused, differed from polylineLength)',
+      !('totalLength' in w));
+    check('detectSelfIntersection deleted (dead; validation uses findCrossings)',
+      typeof (trackModelModule as unknown as Record<string, unknown>)['detectSelfIntersection'] !== 'function');
+    const singular = solve3([[1, 1, 1], [2, 2, 2], [3, 3, 3]], [1, 2, 3]);
+    const A = [[2, 1, 0], [1, 3, 1], [0, 1, 2]];
+    const sol = solve3(A, [1, 2, 3]);
+    const residual = sol ? Math.max(...A.map((row, i) => Math.abs(row.reduce((s, v, j) => s + v * sol[j], 0) - [1, 2, 3][i]))) : Infinity;
+    check('solve3 returns null on singular matrix; solves a regular system',
+      singular === null && sol !== null && residual < 1e-9,
+      `singular=${singular} residual=${residual}`);
+  }
 }
 
 console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`);

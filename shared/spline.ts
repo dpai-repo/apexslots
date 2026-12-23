@@ -5,11 +5,23 @@
 // physics, exactly as the spec prescribes. Curvature κ(s) drives deslotting.
 
 import {
-  TrackDefinition, walkSequence, rotateToStartingStraight, validateTrack, ValidationResult, MIN_LAP_LENGTH,
+  TrackDefinition, walkSequence, rotateToStartingStraight, validateTrack, ValidationResult, MIN_LAP_LENGTH, isKnownKind,
 } from './trackModel.js';
 import { bankGripFactor } from './sim.js';
 
 export const BANK_PIVOT = 4.25; // banking pivots on the inside curb edge (matches trackMesh CURB_HALF)
+
+/**
+ * The one per-lane curvature formula, shared by the sim, AI and physics
+ * validation: κ_lane = κ / max(0.1, 1 − κ·d). The denominator floor is
+ * finite and sign-preserving (never zero/negative, never Infinity — an
+ * inside lane tighter than κ·d ≥ 1 is physically impossible, but grip/HUD
+ * consumers must stay finite). On shipped tracks |κ·d| ≤ ~0.30, so the
+ * floor never binds and this equals the uncapped formula there.
+ */
+export function laneCurvatureFor(k: number, lateral: number): number {
+  return k / Math.max(0.1, 1 - k * lateral);
+}
 
 export interface Sample {
   x: number; y: number; z: number;
@@ -36,6 +48,14 @@ export class TrackSpline {
   readonly def: TrackDefinition;
 
   constructor(def: TrackDefinition, step = 0.75) {
+    // Assert known piece kinds at the physics boundary: an unknown kind must
+    // never silently become a straight here (catalogByKey's tolerant fallback
+    // stays for render/editor display paths only).
+    for (const p of def?.pieces ?? []) {
+      if (!p || typeof p.kind !== 'string' || !isKnownKind(p.kind)) {
+        throw new Error(`Cannot build spline: unknown piece kind “${String(p?.kind)}”.`);
+      }
+    }
     this.def = def;
     // The start/finish line sits at the Starting Straight when one is placed.
     const cps = walkSequence(rotateToStartingStraight(def)).points;
@@ -226,8 +246,7 @@ export class TrackSpline {
    * the outside lane smaller — as on a real slot track.
    */
   laneCurvatureAt(s: number, lateral: number): number {
-    const k = this.sampleAt(s).signedCurvature;
-    return k / Math.max(0.35, 1 - k * lateral);
+    return laneCurvatureFor(this.sampleAt(s).signedCurvature, lateral);
   }
 
   /** World position for a car at distance s with lateral lane offset. */

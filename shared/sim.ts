@@ -4,7 +4,7 @@
 // reconciles against server snapshots. Clients only ever send inputs
 // (throttle 0..1, brake, lane-change request) — anti-cheat by construction.
 
-import { TrackSpline, LANE_OFFSET } from './spline.js';
+import { TrackSpline, LANE_OFFSET, laneCurvatureFor } from './spline.js';
 import { bodyById } from './bodies.js';
 
 export interface CarStats {
@@ -135,7 +135,6 @@ export interface CarState {
   pitZoneLength: number;  // length of the pit zone the current pass is in
   pitDone: boolean;       // completed one compliant pass — obligation satisfied
   pitPenalized: boolean;  // the single end-of-race pit penalty has been assessed
-  wrongWay: boolean;
 }
 
 export interface RaceConfig {
@@ -207,7 +206,7 @@ export class RaceSim {
       finished: false, dnf: false, finishTime: null, finishPosition: null,
       deslotCount: 0, collisionCount: 0, phaseTimer: 0, contactCooldowns: {},
       penaltyTime: 0, pitIllegalTime: 0, pitPassTime: 0, pitZoneIn: false, pitZoneLength: 0,
-      pitDone: false, pitPenalized: false, wrongWay: false,
+      pitDone: false, pitPenalized: false,
     };
     this.cars.push(car);
     return car;
@@ -427,16 +426,18 @@ export class RaceSim {
       }
 
       // ── Advance along spline + lap bookkeeping ──
-      const prevS = ((car.s % L) + L) % L;
+      // Unwrapped s: a start-line crossing is floor(s/L) increasing this
+      // step. No speed gate — even a crawl over the line counts (a car can
+      // be nudged across at walking pace after a deslot/reset nearby).
+      const prevLapBand = Math.floor(car.s / L);
       car.s += car.speed * dt;
-      const newS = ((car.s % L) + L) % L;
-      if (car.speed > 0.5) car.wrongWay = false;
+      const crossedLine = Math.floor(car.s / L) > prevLapBand;
 
       // ── Cornering grip / friction circle / slip / deslot energy ──
       const smp = this.spline.sampleAt(car.s);
       // Per-lane curvature at the car's actual lateral offset (inside lane
       // sees larger |κ| than outside, as on a real track).
-      const kappaLaneSigned = smp.signedCurvature / Math.max(0.35, 1 - smp.signedCurvature * car.lateral);
+      const kappaLaneSigned = laneCurvatureFor(smp.signedCurvature, car.lateral);
       const aLat = car.speed * car.speed * Math.abs(kappaLaneSigned);
       const bankFactor = bankGripFactor(smp.banked, smp.flex);
       const limitBase = st.grip * gripWeather * (inPit ? 0.9 : 1) * bankFactor;
@@ -498,7 +499,7 @@ export class RaceSim {
       }
 
       // ── Start-line crossing ──
-      if (prevS > L * 0.75 && newS < L * 0.25 && car.speed > 0.5) {
+      if (crossedLine) {
         if (car.lap < 0) {
           car.lap = 0; car.lapStart = this.time;
         } else {
@@ -634,6 +635,9 @@ export class RaceSim {
       collisionCount: c.collisionCount, phaseTimer: c.phaseTimer, pitDone: c.pitDone,
       gripRatio: c.gripRatio, throttle: c.throttle,
       slipAngle: c.slipAngle, drift: c.drift, deslotEnergy: c.deslotEnergy,
+      fromLane: c.fromLane, deslotTimer: c.deslotTimer,
+      pitZoneIn: c.pitZoneIn, pitZoneLength: c.pitZoneLength,
+      pitIllegalTime: c.pitIllegalTime, pitPassTime: c.pitPassTime, pitPenalized: c.pitPenalized,
     }));
   }
 
@@ -654,5 +658,19 @@ export class RaceSim {
     car.slipAngle = snap.slipAngle ?? 0;
     car.drift = snap.drift ?? Math.min(1, Math.abs(car.slipAngle) / MAX_SLIP);
     car.deslotEnergy = snap.deslotEnergy ?? 0;
+    // Session-3 snapshot fidelity: restore the scalar state a remote car
+    // needs to interpolate/step identically (mid-lane-change origin, deslot
+    // countdown, in-flight pit pass). stats/isAI are local/immutable and
+    // contactCooldowns are deliberately not serialised — clearing them
+    // avoids a stale local cooldown suppressing the first authoritative
+    // touch after reconciliation.
+    car.fromLane = snap.fromLane ?? car.lane;
+    car.deslotTimer = snap.deslotTimer ?? 0;
+    car.pitZoneIn = snap.pitZoneIn ?? false;
+    car.pitZoneLength = snap.pitZoneLength ?? 0;
+    car.pitIllegalTime = snap.pitIllegalTime ?? 0;
+    car.pitPassTime = snap.pitPassTime ?? 0;
+    car.pitPenalized = snap.pitPenalized ?? false;
+    car.contactCooldowns = {};
   }
 }

@@ -172,12 +172,13 @@ function simulatePose(def: TrackDefinition, adj: number[]): Pose {
   return { x, y, heading, length };
 }
 
-function solve3(A: number[][], b: number[]): number[] {
+/** Solve a 3×3 linear system by Gauss-Jordan; null when singular (pivot ~0). */
+export function solve3(A: number[][], b: number[]): number[] | null {
   const M = A.map((r, i) => [...r, b[i]]);
   for (let col = 0; col < 3; col++) {
     let piv = col;
     for (let r = col + 1; r < 3; r++) if (Math.abs(M[r][col]) > Math.abs(M[piv][col])) piv = r;
-    if (Math.abs(M[piv][col]) < 1e-12) return [0, 0, 0];
+    if (Math.abs(M[piv][col]) < 1e-12) return null;
     [M[col], M[piv]] = [M[piv], M[col]];
     const d0 = M[col][col];
     for (let j = col; j < 4; j++) M[col][j] /= d0;
@@ -234,6 +235,7 @@ export function solveElasticFlex(def: TrackDefinition): { adj: number[]; applied
       A[a][a] += Math.abs(A[a][a]) * 1e-6 + 1e-9;
     }
     const lam = solve3(A, target);
+    if (!lam) break; // singular Jacobian — stop flexing, end-pose check below decides
     curves.forEach((c, k) => {
       let step = (1 / profiles[k].weight) * (J[k][0] * lam[0] + J[k][1] * lam[1] + J[k][2] * lam[2]);
       step = Math.max(-5 * DEG, Math.min(5 * DEG, step));
@@ -259,7 +261,6 @@ export interface SequenceWalk {
   endHeadingDeg: number;               // should be ≡ 0 (mod 360)
   closureError: number;                // distance from start point
   headingErrorDeg: number;             // smallest angle back to start heading
-  totalLength: number;
   minLevel: number;
   maxLevel: number;
   startLevel: number;                  // 0 by construction
@@ -417,7 +418,6 @@ export function walkSequence(def: TrackDefinition): SequenceWalk {
     endHeadingDeg: (heading / DEG),
     closureError: Math.hypot(px, py),
     headingErrorDeg,
-    totalLength: dist,
     minLevel, maxLevel,
     startLevel: 0,
     jointBlendFrom,
@@ -542,13 +542,6 @@ export function polylineLength(points: ControlPoint[]): number {
   return L;
 }
 
-function segmentsCross(a: ControlPoint, b: ControlPoint, c: ControlPoint, d: ControlPoint): boolean {
-  const orient = (p: ControlPoint, q: ControlPoint, r: ControlPoint) =>
-    (q.x - p.x) * (r.z - p.z) - (q.z - p.z) * (r.x - p.x);
-  const d1 = orient(c, d, a), d2 = orient(c, d, b), d3 = orient(a, b, c), d4 = orient(a, b, d);
-  return ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0));
-}
-
 export interface Crossing {
   x: number; z: number;
   levelA: number; levelB: number;   // elevation levels of the two strands at the crossing
@@ -558,11 +551,17 @@ export interface Crossing {
   indexB: number;
 }
 
-/** All centreline crossings with the elevation of each strand — bridges allowed, clashes flagged. */
-export function findCrossings(points: ControlPoint[]): Crossing[] {
+/**
+ * All centreline crossings with the elevation of each strand — bridges
+ * allowed, clashes flagged. `step` subsamples the polyline: validation
+ * passes 1 (every segment); the editor display keeps the default 2 for
+ * latency. Crossings exactly at a shared vertex (t/u = 0 or 1) count and
+ * are deduped by location, so a vertex crossing reported by up to four
+ * segment pairs appears once.
+ */
+export function findCrossings(points: ControlPoint[], step = 2): Crossing[] {
   const out: Crossing[] = [];
   if (points.length < 8) return out;
-  const step = 2;
   const idxs: number[] = [];
   for (let i = 0; i < points.length; i += step) idxs.push(i);
   const n = idxs.length;
@@ -573,9 +572,9 @@ export function findCrossings(points: ControlPoint[]): Crossing[] {
     if (Math.abs(denom) < 1e-9) return null;
     const t = ((c.x - a.x) * sZ - (c.z - a.z) * sX) / denom;
     const u = ((c.x - a.x) * rZ - (c.z - a.z) * rX) / denom;
-    if (t <= 0.02 || t >= 0.98 || u <= 0.02 || u >= 0.98) return null;
+    if (t < 0 || t > 1 || u < 0 || u > 1) return null;
     return {
-      x: a.x + rX * t, z: a.z + rZ * t,
+      x: a.x + rX * t, z: a.z + rZ * t, t, u,
       levelA: (a.y + (b.y - a.y) * t) / LEVEL_HEIGHT,
       levelB: (c.y + (d.y - c.y) * u) / LEVEL_HEIGHT,
     };
@@ -588,29 +587,24 @@ export function findCrossings(points: ControlPoint[]): Crossing[] {
       const ja = idxs[j], jb = idxs[(j + 1) % n];
       const hit = intersect(a, b, points[ja], points[jb]);
       if (hit) {
+        // Both-endpoint touch at cyclically adjacent sampled vertices is the
+        // loop meeting itself at the closing point, not a crossing.
+        const endA = hit.t <= 1e-9 ? i : hit.t >= 1 - 1e-9 ? (i + 1) % n : -1;
+        const endB = hit.u <= 1e-9 ? j : hit.u >= 1 - 1e-9 ? (j + 1) % n : -1;
+        if (endA >= 0 && endB >= 0) {
+          const dd = Math.abs(endA - endB);
+          if (Math.min(dd, n - dd) <= 1) continue;
+        }
+        if (out.some((c) => Math.hypot(c.x - hit.x, c.z - hit.z) <= 1e-6)) continue; // vertex dedupe
         const clearance = Math.abs(hit.levelA - hit.levelB);
-        out.push({ ...hit, clearance, bridged: clearance >= 0.5, indexA: ia, indexB: ja });
+        out.push({
+          x: hit.x, z: hit.z, levelA: hit.levelA, levelB: hit.levelB,
+          clearance, bridged: clearance >= 0.5, indexA: ia, indexB: ja,
+        });
       }
     }
   }
   return out;
-}
-
-/** Self-intersection of the centreline (excluding neighbouring segments). */
-export function detectSelfIntersection(points: ControlPoint[]): boolean {
-  const step = 2;
-  const idxs: number[] = [];
-  for (let i = 0; i < points.length; i += step) idxs.push(i);
-  const n = idxs.length;
-  for (let i = 0; i < n; i++) {
-    const a = points[idxs[i]], b = points[idxs[(i + 1) % n]];
-    for (let j = i + 2; j < n; j++) {
-      if (i === 0 && j === n - 1) continue; // closing segment neighbours the first
-      const c = points[idxs[j]], d = points[idxs[(j + 1) % n]];
-      if (segmentsCross(a, b, c, d)) return true;
-    }
-  }
-  return false;
 }
 
 // ── Validation (spec §4.2, adapted to the piece-sequence model) ────────────
@@ -697,7 +691,7 @@ export function validateTrack(def: TrackDefinition): ValidationResult {
   const lapLength = polylineLength(walk.points);
   const curveCount = def.pieces.filter((p) => isCurve(p)).length;
   const laneChangerCount = def.pieces.filter((p) => catalogByKey(p.kind).zone === 'lane').length;
-  const crossings = findCrossings(walk.points);
+  const crossings = findCrossings(walk.points, 1); // validation gate: every segment, no subsampling
   const clashes = crossings.filter((c) => !c.bridged);
   const bridged = crossings.filter((c) => c.bridged);
   const selfIntersects = clashes.length > 0;
@@ -796,7 +790,7 @@ export function reverseTrack(def: TrackDefinition): TrackDefinition {
     let kind = p.kind;
     if (kind === 'ramp-up') kind = 'ramp-down';
     else if (kind === 'ramp-down') kind = 'ramp-up';
-    const dir: TurnDir = (isCurve(p) || entry.sway)
+    const dir: TurnDir = (isCurve(p) || entry.sway || entry.bulge)
       ? (p.dir === 'L' ? 'R' : 'L')
       : p.dir;
     return { ...p, kind, dir };
