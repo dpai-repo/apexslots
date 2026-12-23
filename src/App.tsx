@@ -322,6 +322,7 @@ export default function App() {
         ghost={s.mode === 'timetrial' ? (save.bestLaps[s.track.id] ?? null) : null}
         socket={s.socket}
         serverCarIds={s.serverCarIds}
+        roomCode={s.code}
         spectator={s.spectator}
         muted={save.muted}
         onToggleMute={toggleMute}

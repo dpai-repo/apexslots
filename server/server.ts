@@ -8,7 +8,7 @@ import { createServer } from 'node:http';
 import { existsSync, mkdirSync, readFileSync, writeFile, rename } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { dirname, join } from 'node:path';
-import { Server } from 'socket.io';
+import { Server, type Socket } from 'socket.io';
 import { TrackSpline, fullValidation } from '../shared/spline.js';
 import { RaceSim, CarInput, IDLE_INPUT, statsForLoadout } from '../shared/sim.js';
 import { isKnownBody } from '../shared/bodies.js';
@@ -23,7 +23,8 @@ const INPUT_LEASE_MS = 150; // no fresh input within this window → neutral (pa
 const DNF_AFTER_MS = 30_000; // no progress (s/lap) for this long → DNF, so an idle car can't block the race forever
 
 interface Seat {
-  socketId: string | null; // null = AI filler
+  socketId: string | null; // null = AI filler (or a dropped human awaiting resume)
+  ownerHash: string | null; // handshake ownerId hash; binds a seat for resume, NEVER broadcast
   name: string;
   color: string;
   levels: [number, number, number, number];
@@ -37,7 +38,8 @@ type RoomState = 'lobby' | 'racing' | 'finished' | 'closed';
 
 interface Room {
   code: string;
-  hostId: string;
+  hostId: string; // current host SOCKET id (changes on reconnect/migration)
+  hostOwnerHash: string | null; // ownerHash of the seat currently entitled to host rights
   state: RoomState;
   public: boolean; // quick-match may only drop players into public rooms
   results: ReturnType<RaceSim['snapshot']> | null; // retained after finish for spectators/rematch
@@ -354,14 +356,109 @@ function emitLobby(room: Room) {
   }
 }
 
-function addHumanSeat(room: Room, socketId: string, name: unknown, levels: [number, number, number, number], bodyId: string): boolean {
+/** race-start payload for one recipient (seat slot, or -1 for a spectator). */
+function raceStartPayload(room: Room, mySlot: number) {
+  return {
+    code: room.code,
+    track: room.track,
+    laps: room.laps,
+    weather: room.weather,
+    pitRule: room.pitRule,
+    carIds: room.seats.map((s) => s.carId),
+    grid: room.seats.map((s) => ({ name: s.name, color: s.color, isAI: s.isAI || !s.socketId, body: s.bodyId, stats: seatStats(s) })),
+    mySlot,
+    myCarId: mySlot >= 0 ? (room.seats[mySlot]?.carId ?? null) : null,
+  };
+}
+
+/** Immediate full snapshot for a (re)joining socket — late-join path. */
+function snapshotPayload(room: Room) {
+  return room.sim ? { tick: room.sim.time, cars: room.sim.snapshot(), standings: room.sim.standings().map((c) => c.id) } : null;
+}
+
+/**
+ * Seat-bound resume (Session 4): a human seat belongs to the handshake
+ * ownerId (stored only as a server-side hash), not to one socket id, so a
+ * dropped client can reclaim the SAME seat on a fresh socket. Preference:
+ * a cleanly disconnected seat, then a zombie seat (stale socket id no
+ * longer connected), then — only for an explicit rejoin-room — a live seat
+ * whose old socket is taken over (kicked). join-room never steals a live
+ * seat, so a second window of the same install can still join normally.
+ */
+function findResumableSeat(room: Room, ownerHash: string | null, allowLiveTakeover: boolean): Seat | undefined {
+  if (!ownerHash) return undefined;
+  const mine = room.seats.filter((s) => s.ownerHash === ownerHash);
+  return mine.find((s) => !s.socketId)
+    ?? mine.find((s) => !!s.socketId && !io.sockets.sockets.has(s.socketId))
+    ?? (allowLiveTakeover ? mine.find((s) => !!s.socketId) : undefined);
+}
+
+/**
+ * Bind a seat to a (new) socket: join the room channel, drop the AI driver
+ * and stale leased input for that car, restore host rights if this seat
+ * still owns them and no host transfer happened while it was away, and
+ * kick any superseded old socket. Assignment happens BEFORE the kick so
+ * the old socket's disconnect handler finds no seat pointing at it.
+ */
+function bindSeatToSocket(room: Room, socket: Socket, seat: Seat) {
+  const wasHostSeat = !!seat.ownerHash && room.hostOwnerHash === seat.ownerHash;
+  const hostSocketAlive = room.seats.some((s) => s !== seat && s.socketId === room.hostId);
+  const oldSocketId = seat.socketId;
+  seat.socketId = socket.id;
+  seat.isAI = false;
+  seat.ready = room.state === 'lobby' ? false : true;
+  if (seat.carId) {
+    room.drivers.delete(seat.carId);
+    room.inputs.delete(seat.carId);
+    room.inputAt.delete(seat.carId);
+    room.laneEdges.delete(seat.carId);
+  }
+  if (wasHostSeat && !hostSocketAlive) room.hostId = socket.id;
+  socket.join(room.code);
+  if (oldSocketId && oldSocketId !== socket.id) io.sockets.sockets.get(oldSocketId)?.disconnect(true);
+}
+
+/**
+ * Resume payloads for a rebound seat. Always includes the race-start /
+ * room-joined handshake (same shape as startRace) so a Lobby-context
+ * reconnect — e.g. the drop spanned the race-start broadcast — can still
+ * transition into the race; an in-place GameCanvas rejoin has no
+ * race-start listener (Lobby offs its handlers on unmount) and simply
+ * consumes the snapshot stream / results replay.
+ */
+function emitResumePayloads(room: Room, socket: Socket, seat: Seat) {
+  const slot = room.seats.indexOf(seat);
+  socket.emit('room-rejoined', {
+    code: room.code, playerId: socket.id, mySlot: slot, myCarId: seat.carId, spectating: false,
+  });
+  if (room.state === 'finished') {
+    socket.emit('room-joined', { code: room.code, playerId: socket.id });
+    socket.emit('race-start', raceStartPayload(room, slot));
+    const replay = retainedResultsPayload(room);
+    if (replay) socket.emit('race-finished', replay);
+    return;
+  }
+  if (room.sim) {
+    socket.emit('race-start', raceStartPayload(room, slot));
+    const snap = snapshotPayload(room);
+    if (snap) socket.emit('snapshot', snap);
+    return;
+  }
+  socket.emit('room-joined', { code: room.code, playerId: socket.id });
+  emitLobby(room);
+}
+
+function addHumanSeat(room: Room, socketId: string, name: unknown, levels: [number, number, number, number], bodyId: string, ownerHash: string | null = null): boolean {
   if (room.seats.filter((s) => s.socketId).length >= MAX_PLAYERS) return false;
+  const slot = room.seats.findIndex((s) => !s.socketId && s.isAI);
+  // A dropped human seat is preserved for resume, never reused here — and
+  // with all six slots taken there is nowhere to put a seventh car.
+  if (slot < 0 && room.seats.length >= MAX_PLAYERS) return false;
   const seat: Seat = {
-    socketId, name: cleanName(name, `Player ${room.seats.length + 1}`),
+    socketId, ownerHash, name: cleanName(name, `Player ${room.seats.length + 1}`),
     color: COLORS[room.seats.length % COLORS.length],
     levels, bodyId, ready: false, carId: null, isAI: false,
   };
-  const slot = room.seats.findIndex((s) => !s.socketId && s.isAI);
   if (slot >= 0) room.seats[slot] = seat; else room.seats.push(seat);
   return true;
 }
@@ -370,7 +467,7 @@ function fillBots(room: Room, target: number) {
   while (room.seats.length < Math.min(MAX_PLAYERS, target)) {
     const i = room.seats.length;
     room.seats.push({
-      socketId: null, name: BOT_NAMES[i % BOT_NAMES.length], color: COLORS[i % COLORS.length],
+      socketId: null, ownerHash: null, name: BOT_NAMES[i % BOT_NAMES.length], color: COLORS[i % COLORS.length],
       levels: [2, 2, 2, 2], bodyId: 'studio-gt', ready: true, carId: null, isAI: true,
     });
   }
@@ -540,9 +637,10 @@ io.on('connection', (socket) => {
     const track = resolveTrack(raw, (socket.data.ownerHash as string | null) ?? null, socket.data.isAdmin === true);
     if (!track) { socket.emit('error-msg', 'That custom track failed validation on the server.'); return; }
     const room: Room = {
-      code: makeCode(), hostId: socket.id,
+      code: makeCode(), hostId: socket.id, hostOwnerHash: (socket.data.ownerHash as string | null) ?? null,
       seats: [{
-        socketId: socket.id, name: cleanName(raw.name, 'Player 1'),
+        socketId: socket.id, ownerHash: (socket.data.ownerHash as string | null) ?? null,
+        name: cleanName(raw.name, 'Player 1'),
         color: COLORS[0], levels, bodyId: validBodyId(raw.bodyId),
         ready: false, carId: null, isAI: false,
       }],
@@ -565,22 +663,25 @@ io.on('connection', (socket) => {
     const code = (typeof payload.code === 'string' ? payload.code : '').toUpperCase().trim();
     const room = rooms.get(code);
     if (!room) { socket.emit('error-msg', `No room with code ${code}.`); return; }
+    // Seat-bound resume first (Session 4): a returning client whose
+    // handshake ownerId owns a disconnected seat in this room reclaims
+    // THAT seat (same slot/car) instead of spectating or taking a new one.
+    const resumable = findResumableSeat(room, (socket.data.ownerHash as string | null) ?? null, false);
+    if (resumable) {
+      if (myRoom && myRoom !== room) socket.leave(myRoom.code);
+      myRoom = room;
+      bindSeatToSocket(room, socket, resumable);
+      emitResumePayloads(room, socket, resumable);
+      if (room.sim || room.state === 'finished') emitLobby(room);
+      return;
+    }
     // Finished room: replay the retained authoritative results immediately
     // instead of trapping the spectator on a dead race screen.
     if (room.state === 'finished') {
       socket.join(room.code);
       myRoom = room;
       socket.emit('room-joined', { code: room.code, playerId: socket.id, spectating: true });
-      socket.emit('race-start', {
-        code: room.code,
-        track: room.track,
-        laps: room.laps,
-        weather: room.weather,
-        carIds: room.seats.map((s) => s.carId),
-        grid: room.seats.map((s) => ({ name: s.name, color: s.color, isAI: s.isAI || !s.socketId, body: s.bodyId, stats: seatStats(s) })),
-        mySlot: -1,
-        myCarId: null,
-      });
+      socket.emit('race-start', raceStartPayload(room, -1));
       const replay = retainedResultsPayload(room);
       if (replay) socket.emit('race-finished', replay);
       return;
@@ -591,23 +692,17 @@ io.on('connection', (socket) => {
       socket.join(room.code);
       myRoom = room;
       socket.emit('room-joined', { code: room.code, playerId: socket.id, spectating: true });
-      socket.emit('race-start', {
-        code: room.code,
-        track: room.track,
-        laps: room.laps,
-        weather: room.weather,
-        carIds: room.seats.map((s) => s.carId),
-        grid: room.seats.map((s) => ({ name: s.name, color: s.color, isAI: s.isAI || !s.socketId, body: s.bodyId, stats: seatStats(s) })),
-        mySlot: -1,
-        myCarId: null,
-      });
-      socket.emit('snapshot', { tick: room.sim.time, cars: room.sim.snapshot(), standings: room.sim.standings().map((c) => c.id) });
+      socket.emit('race-start', raceStartPayload(room, -1));
+      const snap = snapshotPayload(room);
+      if (snap) socket.emit('snapshot', snap);
       return;
     }
     if (room.seats.filter((s) => s.socketId).length >= MAX_PLAYERS) { socket.emit('error-msg', 'That room is full (6 racers max).'); return; }
     const slot = room.seats.findIndex((s) => !s.socketId && s.isAI);
+    if (slot < 0 && room.seats.length >= MAX_PLAYERS) { socket.emit('error-msg', 'That room is full (6 racers max).'); return; }
     const seat: Seat = {
-      socketId: socket.id, name: cleanName(payload.name, `Player ${room.seats.length + 1}`),
+      socketId: socket.id, ownerHash: (socket.data.ownerHash as string | null) ?? null,
+      name: cleanName(payload.name, `Player ${room.seats.length + 1}`),
       color: COLORS[room.seats.length % COLORS.length],
       levels, bodyId: validBodyId(payload.bodyId), ready: false, carId: null, isAI: false,
     };
@@ -616,6 +711,47 @@ io.on('connection', (socket) => {
     socket.join(room.code);
     socket.emit('room-joined', { code: room.code, playerId: socket.id });
     emitLobby(room);
+  });
+
+  // Seat-bound reconnect (Session 4): a client whose socket dropped
+  // mid-session reconnects on a NEW socket id; it reclaims its original
+  // seat here (matched by handshake ownerId hash) via the same late-join
+  // snapshot path spectators use. Spectators (no seat) may rejoin the
+  // room channel the same way by flagging `spectator: true`.
+  safe('rejoin-room', (raw: unknown) => {
+    const payload = isRecord(raw) ? raw : {};
+    const code = (typeof payload.code === 'string' ? payload.code : '').toUpperCase().trim();
+    const room = rooms.get(code);
+    if (!room) { socket.emit('error-msg', `No room with code ${code}.`); return; }
+    const ownerHash = (socket.data.ownerHash as string | null) ?? null;
+    const seat = findResumableSeat(room, ownerHash, true);
+    if (seat) {
+      if (myRoom && myRoom !== room) socket.leave(myRoom.code);
+      myRoom = room;
+      bindSeatToSocket(room, socket, seat);
+      emitResumePayloads(room, socket, seat);
+      if (room.sim || room.state === 'finished') emitLobby(room);
+      return;
+    }
+    if (payload.spectator === true) {
+      if (myRoom && myRoom !== room) socket.leave(myRoom.code);
+      myRoom = room;
+      socket.join(room.code);
+      socket.emit('room-rejoined', { code: room.code, playerId: socket.id, mySlot: -1, myCarId: null, spectating: true });
+      if (room.state === 'finished') {
+        const replay = retainedResultsPayload(room);
+        if (replay) socket.emit('race-finished', replay);
+      } else if (room.sim) {
+        const snap = snapshotPayload(room);
+        if (snap) socket.emit('snapshot', snap);
+      } else {
+        socket.emit('lobby', publicRoom(room, socket.id));
+      }
+      return;
+    }
+    socket.emit('error-msg', ownerHash
+      ? 'Rejoin failed: no disconnected seat for this client in that room.'
+      : 'Rejoin failed: reconnect needs a client identity — your seat cannot be resumed anonymously.');
   });
 
   // Public quick-match (spec §3.1): drop into the first open lobby, or open
@@ -631,13 +767,13 @@ io.on('connection', (socket) => {
     const open = [...rooms.values()].find((r) => r.state === 'lobby' && r.public && !r.sim && r.seats.length < MAX_PLAYERS);
     let room: Room;
     let created = false;
-    if (open && addHumanSeat(open, socket.id, name, levels, validBodyId(payload.bodyId))) {
+    if (open && addHumanSeat(open, socket.id, name, levels, validBodyId(payload.bodyId), (socket.data.ownerHash as string | null) ?? null)) {
       room = open;
     } else {
       const pool = [...officialTracks(), ...[...registry.values()].filter((e) => e.status === 'approved').map((e) => e.def)];
       room = {
-        code: makeCode(), hostId: socket.id,
-        seats: [{ socketId: socket.id, name, color: COLORS[0], levels, bodyId: validBodyId(payload.bodyId), ready: true, carId: null, isAI: false }],
+        code: makeCode(), hostId: socket.id, hostOwnerHash: (socket.data.ownerHash as string | null) ?? null,
+        seats: [{ socketId: socket.id, ownerHash: (socket.data.ownerHash as string | null) ?? null, name, color: COLORS[0], levels, bodyId: validBodyId(payload.bodyId), ready: true, carId: null, isAI: false }],
         track: pool[Math.floor(Math.random() * pool.length)],
         laps, weather, pitRule,
         state: 'lobby', public: true, results: null,
@@ -818,10 +954,19 @@ io.on('connection', (socket) => {
     if (car) myRoom.sim.resetCar(car);
   });
 
-  // Rematch: host resets a finished room back to lobby state (same seats);
-  // everyone gets a fresh lobby broadcast and the host can start again.
-  safe('rematch', () => {
-    if (!myRoom || myRoom.hostId !== socket.id || myRoom.state !== 'finished') return;
+  // Rematch (Session 4): host resets a finished room back to lobby state
+  // (same seats). Success is fanned out to EVERY room member (seats and
+  // spectators) as 'rematch-reset' so non-hosts auto-transition to the
+  // lobby instead of stranding on the results screen; guard failures are
+  // surfaced to the requester (error-msg, plus a socket ack if asked).
+  safe('rematch', (ack?: unknown) => {
+    const reply = (p: { ok: boolean; error?: string }) => {
+      if (typeof ack === 'function') (ack as (payload: unknown) => void)(p);
+    };
+    const fail = (error: string) => { socket.emit('error-msg', error); reply({ ok: false, error }); };
+    if (!myRoom) { fail('Rematch failed: you are not in a room.'); return; }
+    if (myRoom.hostId !== socket.id) { fail('Rematch failed: only the host can start a rematch.'); return; }
+    if (myRoom.state !== 'finished') { fail('Rematch failed: the race has not finished yet.'); return; }
     myRoom.sim = null;
     myRoom.results = null;
     myRoom.state = 'lobby';
@@ -835,6 +980,8 @@ io.on('connection', (socket) => {
       seat.ready = seat.isAI || !seat.socketId;
     }
     emitLobby(myRoom);
+    io.to(myRoom.code).emit('rematch-reset', { code: myRoom.code });
+    reply({ ok: true });
   });
 
   // A spectator who joined a finished room asks for the retained results
@@ -855,16 +1002,25 @@ io.on('connection', (socket) => {
   safe('disconnect', () => {
     if (!myRoom) return;
     const seat = myRoom.seats.find((s) => s.socketId === socket.id);
-    if (seat) { seat.socketId = null; seat.isAI = true; seat.ready = true; }
+    if (seat) {
+      seat.socketId = null;
+      // Keep isAI=false on a human seat: the seat stays resumable by its
+      // ownerHash (rejoin-room / join-room), the lobby shows "AI
+      // takeover", and the race timer drives the car with AI while
+      // socketless (genuinely absent seats stay AI-driven indefinitely).
+      seat.ready = true;
+    }
     // Empty lobby (whoever left last): retire the room, host or not.
     if (myRoom.state === 'lobby' && myRoom.seats.every((s) => !s.socketId)) {
       closeRoom(myRoom);
       return;
     }
-    // Host migration: next connected human inherits host rights.
+    // Host migration: next connected human inherits host rights (hostId
+    // and its owner entitlement move together; a seat that later rejoins
+    // only regains host rights if no transfer happened while it was away).
     if (myRoom.hostId === socket.id) {
       const next = myRoom.seats.find((s) => s.socketId);
-      if (next?.socketId) myRoom.hostId = next.socketId;
+      if (next?.socketId) { myRoom.hostId = next.socketId; myRoom.hostOwnerHash = next.ownerHash; }
       else if (myRoom.state === 'finished') { closeRoom(myRoom); return; }
       // Racing with nobody connected: AI takeover runs the race out and
       // the finish path closes the room.

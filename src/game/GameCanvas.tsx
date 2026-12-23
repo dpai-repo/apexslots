@@ -21,6 +21,7 @@ interface Props {
   ghost: GhostLap | null;
   socket: Socket | null;
   serverCarIds: string[] | null;
+  roomCode?: string | null; // online room code, for rejoin-room after a drop
   spectator?: boolean;
   externalInput: React.MutableRefObject<ExternalInput>;
   pausedRef: React.MutableRefObject<boolean>;
@@ -51,8 +52,8 @@ export default function GameCanvas(props: Props) {
 
   // Mount-immutable props: the []-deps mount effect below captures these
   // ONCE (via propsRef.current at mount) — track, mode, laps, weather,
-  // pitRule, racers, playerIndex, ghost, socket, serverCarIds, spectator,
-  // externalInput, muted, initial finishSignal. Changing any of them
+  // pitRule, racers, playerIndex, ghost, socket, serverCarIds, roomCode,
+  // spectator, externalInput, muted, initial finishSignal. Changing any of them
   // requires remounting this component (RaceScreen does so via raceKey on
   // restart); adding them here would recreate the renderer at HUD rate.
   // Read live through propsRef instead: pausedRef, cameraSignal (its own
@@ -262,6 +263,30 @@ export default function GameCanvas(props: Props) {
     let serverDeslotSince = 0;
     let serverStandings: string[] | null = null;
     let serverResults: { cars: Array<Record<string, unknown>>; hostId?: string } | null = null;
+    // ── Connection state (Session 4) ──
+    // A drop used to leave the client predicting alone forever while the
+    // server AI-drove the car. Now: disconnect/connect_error surface a HUD
+    // banner (via HudState.connectionState), local prediction FREEZES
+    // while dropped (no silent solo driving), latched input is cleared,
+    // and socket.io's auto-reconnect 'connect' triggers rejoin-room so
+    // the server rebinds this seat to the new socket id and resumes the
+    // snapshot stream (AI driver removed server-side). Local/offline
+    // races (no socket) always report 'connected'.
+    let connectionState: HudState['connectionState'] = !p.socket || p.socket.connected ? 'connected' : 'reconnecting';
+    let everConnected = !!p.socket?.connected;
+    const onConnect = () => {
+      everConnected = true;
+      connectionState = 'connected';
+      clearLatchedInput();
+      if (p.roomCode) p.socket?.emit('rejoin-room', { code: p.roomCode, spectator: !!p.spectator });
+    };
+    const onDisconnect = () => {
+      connectionState = everConnected ? 'reconnecting' : 'offline';
+      clearLatchedInput();
+    };
+    const onConnectError = () => {
+      connectionState = everConnected ? 'reconnecting' : 'offline';
+    };
     const onSnapshot = (payload: { cars: Array<Record<string, unknown>>; standings?: string[] }) => {
       if (!p.socket || !p.serverCarIds) return;
       if (Array.isArray(payload.standings)) serverStandings = payload.standings.map(String);
@@ -322,6 +347,9 @@ export default function GameCanvas(props: Props) {
       }
     };
     if (p.socket) {
+      p.socket.on('connect', onConnect);
+      p.socket.on('disconnect', onDisconnect);
+      p.socket.on('connect_error', onConnectError);
       p.socket.on('snapshot', onSnapshot);
       p.socket.on('race-finished', onRaceFinished);
       // If we joined (spectating) a room that already finished, the replay
@@ -423,6 +451,9 @@ export default function GameCanvas(props: Props) {
       let dt = Math.min(0.1, (now - lastT) / 1000);
       lastT = now;
       const paused = propsRef.current.pausedRef.current;
+      // Online drop: freeze local prediction (the server AI-drives the car
+      // meanwhile) instead of silently driving a divergent local race.
+      const frozenOffline = !!p.socket && connectionState !== 'connected';
 
       // Countdown
       if (!started) {
@@ -442,8 +473,8 @@ export default function GameCanvas(props: Props) {
       const inputNow = paused ? { throttle: 0, brake: 0, lane: false, reset: false } : readInput();
 
       // Manual reset (player)
-      if (inputNow.reset && playerCar.deslothed && !paused && !p.spectator) {
-        if (p.socket) p.socket.emit('reset-request');
+      if (inputNow.reset && playerCar.deslothed && !paused && !frozenOffline && !p.spectator) {
+        if (p.socket?.connected) p.socket.emit('reset-request');
         sim.resetCar(playerCar);
       }
 
@@ -451,10 +482,12 @@ export default function GameCanvas(props: Props) {
       // a lane/reset pressed before or during pause must not fire stale
       // on resume. Sends stay gated !paused as before (#7 refuted).
       if (paused) clearPendingQueues();
+      // While dropped, queued lane/reset edges must not fire stale on reconnect.
+      if (frozenOffline) clearPendingQueues();
 
       // On entering pause, tell the server once to go neutral (it also
       // lease-expires stale input after 150ms — this covers the clean case).
-      if (paused && !wasPaused && p.socket && !p.spectator) {
+      if (paused && !wasPaused && p.socket?.connected && !p.spectator) {
         p.socket.emit('input', { throttle: 0, brake: 0, laneChange: false });
       }
       wasPaused = paused;
@@ -462,7 +495,7 @@ export default function GameCanvas(props: Props) {
       // Online: stream inputs to the authoritative server. Lane edges go
       // out immediately (out-of-band from the 30Hz throttle stream) so a
       // tap can't be lost waiting for the periodic send.
-      if (p.socket && !paused && !p.spectator) {
+      if (p.socket?.connected && !paused && !p.spectator) {
         if (laneForNet) {
           laneForNet = false;
           sendTimer = 0;
@@ -479,7 +512,7 @@ export default function GameCanvas(props: Props) {
       const onlineUi = !!p.socket && !p.spectator;
 
       // Fixed-step simulation
-      if (started && !paused && !sim.finished) {
+      if (started && !paused && !frozenOffline && !sim.finished) {
         acc += dt;
         let guard = 0;
         let simLane = laneForSim; // consumed by the first step that actually runs
@@ -737,7 +770,7 @@ export default function GameCanvas(props: Props) {
       }
 
       // ── Audio ── (silent while paused: no motor, no joint clicks)
-      if (started && !finishedSent && !paused) {
+      if (started && !finishedSent && !paused && !frozenOffline) {
         const ratio = playerCar.speed / Math.max(1, playerCar.stats.topSpeed);
         audio.updateMotor(Math.min(1, ratio), playerCar.throttle, true);
         audio.updateSkid(playerCar.speed > 8 ? playerCar.drift : 0);
@@ -785,6 +818,7 @@ export default function GameCanvas(props: Props) {
           weather: p.weather,
           penaltyTime: playerCar.penaltyTime,
           cameraMode: camMode,
+          connectionState,
           gamepadConnected: typeof navigator !== 'undefined' && typeof navigator.getGamepads === 'function'
             && navigator.getGamepads().some((g) => g !== null),
           standings: standings.map((c) => ({
@@ -807,7 +841,13 @@ export default function GameCanvas(props: Props) {
       window.removeEventListener('keyup', upHandler);
       window.removeEventListener('blur', onBlur);
       document.removeEventListener('visibilitychange', onVisibilityChange);
-      if (p.socket) { p.socket.off('snapshot', onSnapshot); p.socket.off('race-finished', onRaceFinished); }
+      if (p.socket) {
+        p.socket.off('connect', onConnect);
+        p.socket.off('disconnect', onDisconnect);
+        p.socket.off('connect_error', onConnectError);
+        p.socket.off('snapshot', onSnapshot);
+        p.socket.off('race-finished', onRaceFinished);
+      }
       ro.disconnect();
       audio.stopEngine();
       // Material.dispose() does not dispose textures — collect maps

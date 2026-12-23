@@ -17,7 +17,8 @@ const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function healthy(): Promise<boolean> {
   try { const r = await fetch(new URL('/health', url)); return r.ok; } catch { return false; }
 }
-function connect(ownerId: string | null = 'sectest-owner-token'): Promise<Socket> {
+let connectSeq = 0;
+function connect(ownerId: string | null = `sectest-owner-${++connectSeq}`): Promise<Socket> {
   return new Promise((resolve, reject) => {
     const s = io(url, { transports: ['websocket'], timeout: 6000, auth: ownerId ? { ownerId } : undefined });
     s.on('connect', () => resolve(s));
@@ -391,6 +392,106 @@ check('throttle lease-decays to neutral after inputs stop', lastThrottle < 0.1, 
   }
 }
 
+// ── Session 4: mid-race disconnect, AI takeover, seat-bound rejoin ──
+// A dropped host seat is AI-driven while socketless; only the seat's
+// owner (handshake ownerId) can reclaim it — via rejoin-room on a fresh
+// socket, or via join-room after a page reload — resuming the same
+// slot/car with live input. Wrong-owner and anonymous attempts fail.
+{
+  const host = await connect('rejoin-host-token');
+  const guest = await connect('rejoin-guest-token');
+  host.emit('create-room', { name: 'RHost', levels: [2, 2, 2, 2], laps: 1 });
+  const rCreated = await once(host, 'room-created') as { code: string } | null;
+  check('rejoin-test room created', !!rCreated?.code);
+  guest.emit('join-room', { code: rCreated!.code, name: 'RGuest', levels: [2, 2, 2, 2] });
+  await once(guest, 'room-joined');
+  const hostStartP = once(host, 'race-start', 6000);
+  host.emit('start-race');
+  const hostStart = await hostStartP as { mySlot: number; myCarId: string } | null;
+  check('rejoin-test race starts, host in slot 0', hostStart?.mySlot === 0 && !!hostStart?.myCarId, JSON.stringify(hostStart));
+  const myCarId = hostStart!.myCarId;
+  const code = rCreated!.code;
+
+  type RCar = { id: string; speed: number; throttle: number };
+  const guestBox: { snap: RCar[] | null } = { snap: null };
+  guest.on('snapshot', (p: { cars: RCar[] }) => { guestBox.snap = p.cars; });
+
+  host.disconnect(); // network kill mid-race (during the shared countdown)
+  await wait(700);
+
+  // Wrong-owner rejoin must be rejected and must not bind the seat.
+  const intruder = await connect('rejoin-intruder-token');
+  const intrEvents: Array<{ e: string; v: unknown }> = [];
+  for (const n of ['error-msg', 'room-rejoined']) intruder.on(n, (v: unknown) => intrEvents.push({ e: n, v }));
+  intruder.emit('rejoin-room', { code });
+  await wait(900);
+  check('wrong-owner rejoin-room rejected with error-msg, no binding',
+    intrEvents.some((x) => x.e === 'error-msg' && /Rejoin failed/.test(String(x.v)))
+    && !intrEvents.some((x) => x.e === 'room-rejoined'), JSON.stringify(intrEvents));
+
+  // Anonymous (no handshake identity) cannot reclaim a seat either.
+  const anon = await connect(null);
+  const anonErrP = once(anon, 'error-msg', 3000);
+  anon.emit('rejoin-room', { code });
+  const anonErr = await anonErrP;
+  check('anonymous rejoin-room rejected', typeof anonErr === 'string' && /Rejoin failed/.test(anonErr), String(anonErr));
+
+  // While socketless, the AI driver takes the car over (guest sees it move).
+  const t0 = Date.now();
+  let aiSpeed = 0;
+  while (Date.now() - t0 < 15_000) {
+    aiSpeed = Math.max(aiSpeed, guestBox.snap?.find((c) => c.id === myCarId)?.speed ?? 0);
+    if (aiSpeed > 2) break;
+    await wait(250);
+  }
+  check('AI takeover drives the disconnected seat', aiSpeed > 2, `maxSpeed=${aiSpeed.toFixed(1)}`);
+
+  // Legit rejoin: same owner token, fresh socket (post-reconnect id).
+  const host2 = await connect('rejoin-host-token');
+  const h2Box: { snap: RCar[] | null; count: number } = { snap: null, count: 0 };
+  host2.on('snapshot', (p: { cars: RCar[] }) => { h2Box.snap = p.cars; h2Box.count++; });
+  const rejP = once(host2, 'room-rejoined', 5000);
+  const rejStartP = once(host2, 'race-start', 5000);
+  host2.emit('rejoin-room', { code });
+  const rej = await rejP as { mySlot: number; myCarId: string; spectating: boolean } | null;
+  check('rejoin-room resumes same seat (slot 0, same car)',
+    rej?.mySlot === 0 && rej?.myCarId === myCarId && rej?.spectating === false, JSON.stringify(rej));
+  const rejStart = await rejStartP as { mySlot: number; myCarId: string } | null;
+  check('rejoin-room also re-sends race-start for the same seat (Lobby-context reconnect)',
+    rejStart?.mySlot === 0 && rejStart?.myCarId === myCarId, JSON.stringify(rejStart));
+  await wait(800);
+  check('rejoined socket receives the snapshot stream', h2Box.count > 2, `snapshots=${h2Box.count}`);
+
+  // Input from the rebound socket drives the car: brake to a stop…
+  const brakeTimer = setInterval(() => host2.emit('input', { throttle: 0, brake: 1, laneChange: false }), 80);
+  await wait(2400);
+  clearInterval(brakeTimer);
+  const stoppedSpeed = h2Box.snap?.find((c) => c.id === myCarId)?.speed ?? 99;
+  check('rejoined seat accepts input (brake stops the car)', stoppedSpeed < 2, `speed=${stoppedSpeed.toFixed(1)}`);
+  // …then throttle away again (AI driver was removed on rebind).
+  const gasTimer = setInterval(() => host2.emit('input', { throttle: 1, brake: 0, laneChange: false }), 80);
+  await wait(2400);
+  clearInterval(gasTimer);
+  const goSpeed = h2Box.snap?.find((c) => c.id === myCarId)?.speed ?? 0;
+  check('rejoined seat accepts input (throttle moves the car)', goSpeed > 3, `speed=${goSpeed.toFixed(1)}`);
+
+  // Page-reload path: join-room with the owner token also resumes the
+  // disconnected seat instead of spectating.
+  host2.disconnect();
+  await wait(700);
+  const host3 = await connect('rejoin-host-token');
+  const jStartP = once(host3, 'race-start', 5000);
+  host3.emit('join-room', { code, name: 'RHost', levels: [2, 2, 2, 2] });
+  const jStart = await jStartP as { mySlot: number; myCarId: string } | null;
+  check('join-room after reload resumes same seat (not spectating)',
+    jStart?.mySlot === 0 && jStart?.myCarId === myCarId, JSON.stringify(jStart));
+
+  host3.disconnect();
+  guest.disconnect();
+  intruder.disconnect();
+  anon.disconnect();
+}
+
 // Finished-room lifecycle: idle racers DNF at 30s, race-finished is the
 // authoritative payload, a late spectator gets the retained results, and
 // only the host can rematch (resetting the room to lobby).
@@ -418,13 +519,28 @@ h.emit('request-results');
 const hReplay = await once(h, 'race-finished', 4000) as { cars: unknown[] } | null;
 check('late spectator receives retained results', !!hReplay && hReplay.cars.length === 2);
 
-g.emit('rematch');
-const gLobby = await once(g, 'lobby', 1500);
-check('non-host rematch rejected', gLobby === null);
+// Non-host rematch: guard failure is surfaced (error-msg + ack), no reset.
+const gErrP = once(g, 'error-msg', 3000);
+const gLobbyP = once(g, 'lobby', 1500);
+const gResetP = once(g, 'rematch-reset', 1500);
+const gAckP = new Promise<unknown>((res) => g.emit('rematch', res));
+const [gErr, gLobby, gReset, gAck] = await Promise.all([gErrP, gLobbyP, gResetP, gAckP]) as [unknown, unknown, unknown, { ok: boolean; error?: string } | null];
+check('non-host rematch rejected with surfaced error (error-msg + ack), no lobby/reset',
+  typeof gErr === 'string' && /Rematch failed/.test(gErr) && gAck?.ok === false && /Rematch failed/.test(gAck?.error ?? '')
+  && gLobby === null && gReset === null, JSON.stringify([gErr, gAck]));
 
+// Host rematch: EVERY room member (host, guest, spectator) gets the
+// rematch-reset broadcast and auto-transitions; seats get the lobby.
 const fLobbyP = once(f, 'lobby', 4000);
-f.emit('rematch');
-const fLobby = await fLobbyP as { code: string; seats: unknown[] } | null;
+const fResetP = once(f, 'rematch-reset', 4000);
+const gReset2P = once(g, 'rematch-reset', 4000);
+const hResetP = once(h, 'rematch-reset', 4000);
+const fAckP = new Promise<unknown>((res) => f.emit('rematch', res));
+const [fLobby, fReset, gReset2, hReset, fAck] = await Promise.all([fLobbyP, fResetP, gReset2P, hResetP, fAckP]) as [
+  { code: string; seats: unknown[] } | null, { code: string } | null, { code: string } | null, { code: string } | null, { ok: boolean } | null];
+check('host rematch fan-out: rematch-reset reaches host, guest and spectator',
+  fReset?.code === finCreated!.code && gReset2?.code === finCreated!.code && hReset?.code === finCreated!.code && fAck?.ok === true,
+  JSON.stringify([fReset, gReset2, hReset, fAck]));
 check('host rematch resets room to lobby', !!fLobby && fLobby.code === finCreated!.code && fLobby.seats.length === 2);
 
 a.disconnect();

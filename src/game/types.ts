@@ -52,6 +52,7 @@ export interface HudState {
   penaltyTime: number;
   cameraMode: CameraMode;
   gamepadConnected: boolean; // a gamepad is present (polled for the HUD chip)
+  connectionState: 'connected' | 'reconnecting' | 'offline'; // online only: drives the HUD connection banner
 }
 
 export interface RaceResultRow {

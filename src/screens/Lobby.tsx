@@ -54,6 +54,7 @@ export default function Lobby(props: Props) {
   const [msg, setMsg] = useState<string | null>(null);
   const [myReady, setMyReady] = useState(false);
   const mySocketId = useRef<string>('');
+  const codeRef = useRef<string>(''); // room code mirror for reconnect rejoin (handlers close over refs, not state)
 
   useEffect(() => {
     const socket = props.existingSocket ?? io(SOCKET_URL, { transports: ['websocket', 'polling'], timeout: 6000, auth: { ownerId: props.save.ownerId } });
@@ -61,19 +62,37 @@ export default function Lobby(props: Props) {
     if (props.existingSocket) {
       setStatus(socket.connected ? 'online' : 'connecting');
       mySocketId.current = socket.id ?? '';
-      if (props.initialCode) setCode(props.initialCode);
+      if (props.initialCode) { setCode(props.initialCode); codeRef.current = props.initialCode; }
     }
-    socket.on('connect', () => { setStatus('online'); mySocketId.current = socket.id ?? ''; setMsg(null); });
-    socket.on('connect_error', () => setStatus('offline'));
-    socket.on('disconnect', () => { if (!startedRef.current) setStatus('offline'); });
-    socket.on('room-created', ({ code: c, playerId }) => { setCode(c); mySocketId.current = playerId; });
-    socket.on('room-joined', ({ code: c, playerId }) => { setCode(c); mySocketId.current = playerId; });
-    socket.on('published-tracks', (list: Array<{ def: TrackDefinition; mine: boolean; plays: number }>) => {
+    // Named handlers so cleanup can off() them: this socket is REUSED by
+    // RaceScreen after race-start, and stale Lobby handlers left attached
+    // would refire (e.g. a second race-start on rejoin) with stale closures.
+    const onConnect = () => {
+      setStatus('online');
+      mySocketId.current = socket.id ?? '';
+      setMsg(null);
+      // Reconnect after a drop: reclaim our seat in the room we were in
+      // (server matches the handshake ownerId) instead of orphaning it.
+      // Skipped once a race has started — GameCanvas owns rejoin from there.
+      if (codeRef.current && !startedRef.current) socket.emit('rejoin-room', { code: codeRef.current });
+    };
+    const onConnectError = () => setStatus('offline');
+    const onDisconnect = () => { if (!startedRef.current) setStatus('offline'); };
+    const onRoomCreated = ({ code: c, playerId }: { code: string; playerId: string }) => { setCode(c); codeRef.current = c; mySocketId.current = playerId; };
+    const onRoomJoined = ({ code: c, playerId }: { code: string; playerId: string }) => { setCode(c); codeRef.current = c; mySocketId.current = playerId; };
+    const onPublishedTracks = (list: Array<{ def: TrackDefinition; mine: boolean; plays: number }>) => {
       setServerTracks(Array.isArray(list) ? list : []);
-    });
-    socket.on('lobby', (data: LobbyData) => {
+    };
+    socket.on('connect', onConnect);
+    socket.on('connect_error', onConnectError);
+    socket.on('disconnect', onDisconnect);
+    socket.on('room-created', onRoomCreated);
+    socket.on('room-joined', onRoomJoined);
+    socket.on('published-tracks', onPublishedTracks);
+    const onLobby = (data: LobbyData) => {
       setLobby(data);
       setCode(data.code);
+      codeRef.current = data.code;
       setTrackKey((prev) => {
         if (OFFICIAL.some((t) => t.id === data.trackId)) return data.trackId;
         return prev;
@@ -82,9 +101,11 @@ export default function Lobby(props: Props) {
       setWeather(data.weather);
       const me = data.seats.find((s) => s.you);
       if (me) setMyReady(me.ready);
-    });
-    socket.on('error-msg', (m: string) => setMsg(m));
-    socket.on('race-start', (payload: {
+    };
+    socket.on('lobby', onLobby);
+    const onErrorMsg = (m: string) => setMsg(m);
+    socket.on('error-msg', onErrorMsg);
+    const onRaceStart = (payload: {
       code?: string;
       track: TrackDefinition; laps: number; weather: Weather; pitRule?: boolean;
       carIds: string[]; mySlot: number;
@@ -110,10 +131,20 @@ export default function Lobby(props: Props) {
         socket, code: payload.code || code || '', track: payload.track, laps: payload.laps, weather: payload.weather, pitRule: payload.pitRule === true,
         racers, playerIndex: Math.max(0, payload.mySlot), serverCarIds: payload.carIds, spectator,
       });
-    });
+    };
+    socket.on('race-start', onRaceStart);
     // Returning on a live socket (rematch/back-to-lobby): re-fetch room state.
     if (props.existingSocket) socket.emit('request-lobby');
     return () => {
+      socket.off('connect', onConnect);
+      socket.off('connect_error', onConnectError);
+      socket.off('disconnect', onDisconnect);
+      socket.off('room-created', onRoomCreated);
+      socket.off('room-joined', onRoomJoined);
+      socket.off('published-tracks', onPublishedTracks);
+      socket.off('lobby', onLobby);
+      socket.off('error-msg', onErrorMsg);
+      socket.off('race-start', onRaceStart);
       if (!startedRef.current && !props.existingSocket) socket.disconnect();
       socketRef.current = null;
     };

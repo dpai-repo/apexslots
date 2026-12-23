@@ -18,6 +18,7 @@ interface Props {
   ghost: GhostLap | null;
   socket: Socket | null;
   serverCarIds: string[] | null;
+  roomCode?: string | null; // online room code (GameCanvas rejoin-room after a drop)
   spectator?: boolean;
   muted: boolean;
   onToggleMute: () => void;
@@ -42,6 +43,7 @@ export default function RaceScreen(props: Props) {
   const [results, setResults] = useState<RaceResults | null>(null);
   const [creditsEarned, setCreditsEarned] = useState(0);
   const [paused, setPaused] = useState(false);
+  const [rematchError, setRematchError] = useState<string | null>(null);
   const [raceKey, setRaceKey] = useState(0);
   const [cameraSignal, setCameraSignal] = useState(0);
   const [finishSignal, setFinishSignal] = useState(0);
@@ -51,6 +53,29 @@ export default function RaceScreen(props: Props) {
   const heldRef = useRef({ throttle: false, brake: false });
 
   useEffect(() => { pausedRef.current = paused; }, [paused]);
+
+  // Latest back-to-lobby callback for the persistent rematch listener
+  // (the prop is an inline arrow in App, recreated per render — subscribing
+  // to it directly would churn the socket listeners).
+  const backToLobbyRef = useRef(props.onBackToLobby);
+  useEffect(() => { backToLobbyRef.current = props.onBackToLobby; });
+
+  // Rematch fan-out (Session 4): a persistent listener for EVERY online
+  // client (host, racers, spectators). When the host rematches, the server
+  // broadcasts 'rematch-reset' to the room and everyone auto-transitions
+  // to the lobby; guard failures come back as 'error-msg' and are shown
+  // on the results screen instead of failing silently.
+  useEffect(() => {
+    const s = props.socket;
+    if (!s || props.mode !== 'online') return;
+    const onRematchReset = () => backToLobbyRef.current?.();
+    const onError = (m: unknown) => {
+      if (typeof m === 'string' && /rematch/i.test(m)) setRematchError(m);
+    };
+    s.on('rematch-reset', onRematchReset);
+    s.on('error-msg', onError);
+    return () => { s.off('rematch-reset', onRematchReset); s.off('error-msg', onError); };
+  }, [props.socket, props.mode]);
 
   // Analog trigger ramp for touch/mouse hold buttons
   useEffect(() => {
@@ -91,22 +116,24 @@ export default function RaceScreen(props: Props) {
   }, [spline]);
 
   const handleFinish = (r: RaceResults) => {
+    setRematchError(null);
     setResults(r);
     const earned = props.onRaceEnd(r);
     setCreditsEarned(earned);
   };
 
   const isHost = !!results?.hostId && props.socket?.id === results.hostId;
+  // Host asks; the server either broadcasts rematch-reset (the persistent
+  // listener above moves EVERYONE, host included, to the lobby) or replies
+  // error-msg, surfaced below. No once+timeout guessing any more.
   const rematch = () => {
     if (!props.socket) return;
-    const s = props.socket;
-    const handler = () => props.onBackToLobby?.();
-    s.once('lobby', handler);
-    setTimeout(() => s.off('lobby', handler), 5000);
-    s.emit('rematch');
+    setRematchError(null);
+    props.socket.emit('rematch');
   };
 
   const restart = () => {
+    setRematchError(null);
     setResults(null);
     setHud(null);
     setPaused(false);
@@ -135,6 +162,7 @@ export default function RaceScreen(props: Props) {
         ghost={props.ghost}
         socket={props.socket}
         serverCarIds={props.serverCarIds}
+        roomCode={props.roomCode}
         spectator={props.spectator}
         externalInput={inputRef}
         pausedRef={pausedRef}
@@ -174,6 +202,17 @@ export default function RaceScreen(props: Props) {
         <div className="hud-weather">{WEATHER_LABEL[props.weather]}{props.pitRule && spline && spline.pitZones.length > 0 ? ` · Pit rule: one pass ≤ ${PIT_SPEED_LIMIT} in the blue zone` : ''}</div>
         {hud && hud.penaltyTime > 0 && <div className="hud-penalty">Penalty +{hud.penaltyTime.toFixed(0)}s</div>}
       </div>
+
+      {/* connection banner (Session 4): a drop is visible, never silent */}
+      {hud && hud.connectionState !== 'connected' && (
+        <div className={`conn-banner ${hud.connectionState}`} role="alert">
+          {hud.connectionState === 'offline'
+            ? '⚠ Connection lost — offline. Trying to reconnect…'
+            : '⚠ Connection lost — reconnecting…'}
+          {!props.spectator && ' Your car is being driven by AI until you rejoin.'}
+          {props.spectator && ' Spectating resumes when you reconnect.'}
+        </div>
+      )}
 
       {/* top-right buttons */}
       <div className="hud-buttons">
@@ -305,6 +344,7 @@ export default function RaceScreen(props: Props) {
                 ))}
               </tbody>
             </table>
+            {rematchError && <div className="inline-alert">⚠ {rematchError}</div>}
             <div className="modal-actions">
               {props.mode !== 'online' && props.mode !== 'gp' && <button className="btn btn-primary" onClick={restart}>Race again</button>}
               {props.mode === 'online' && isHost && <button className="btn btn-primary" onClick={rematch}>Rematch</button>}
