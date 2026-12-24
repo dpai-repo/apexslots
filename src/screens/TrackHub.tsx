@@ -222,6 +222,7 @@ export default function TrackHub(props: Props) {
                   {status !== 'rejected' && <button className="btn btn-danger" onClick={() => moderateTrack('reject')}>Reject</button>}
                   {status === 'approved' && <button className="btn" onClick={() => moderateTrack('hide')}>Hide</button>}
                   {status === 'hidden' && <button className="btn btn-primary" onClick={() => moderateTrack('unhide')}>Unhide</button>}
+                  <button className="btn btn-danger" onClick={() => { if (window.confirm(`Purge “${track.name}” permanently (any owner's track)?`)) moderateTrack('purge'); }} title="Admin: permanently remove this track, freeing registry space">Purge</button>
                 </div>
               )}
             </article>

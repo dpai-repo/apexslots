@@ -5,9 +5,11 @@
 // Players who drop out are taken over by AI drivers so races never stall.
 
 import { createServer } from 'node:http';
-import { existsSync, mkdirSync, readFileSync, writeFile, rename } from 'node:fs';
+import { closeSync, copyFileSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { promises as fsp } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Server, type Socket } from 'socket.io';
 import { TrackSpline, fullValidation } from '../shared/spline.js';
 import { RaceSim, CarInput, IDLE_INPUT, statsForLoadout } from '../shared/sim.js';
@@ -26,6 +28,26 @@ const PORT = (() => {
   return parsed;
 })();
 const HOST = process.env.HOST; // bind override, e.g. HOST=127.0.0.1 behind a reverse proxy (scripts/deploy.sh)
+
+/** Positive-integer env cap (APEX_MAX_*): invalid values fail loudly at boot. */
+function envCap(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (raw === undefined) return fallback;
+  const parsed = /^\d+$/.test(raw.trim()) ? Number(raw.trim()) : Number.NaN;
+  if (!Number.isInteger(parsed) || parsed < 1) {
+    console.error(`[apexslots] invalid ${name} "${raw}": expected a positive integer`);
+    process.exit(1);
+  }
+  return parsed;
+}
+// Admission caps (Session 6): identities are self-minted, so the only abuse
+// bounds that survive reconnects are global and per-IP, never per-socket.
+const MAX_ROOMS = envCap('APEX_MAX_ROOMS', 200);
+const MAX_SOCKETS = envCap('APEX_MAX_SOCKETS', 1000);
+const MAX_SOCKETS_PER_IP = envCap('APEX_MAX_SOCKETS_PER_IP', 24);
+// X-Forwarded-For is spoofable unless a trusted proxy terminates in front of
+// us; deploy.sh sets this only when the game server binds loopback.
+const TRUST_PROXY = process.env.APEX_TRUST_PROXY === '1' || process.env.APEX_TRUST_PROXY === 'true';
 const MAX_PLAYERS = 6; // spec §3.1 — six lanes, six racers
 const INPUT_LEASE_MS = 150; // no fresh input within this window → neutral (pause/network loss must not latch throttle)
 const DNF_AFTER_MS = 30_000; // no progress (s/lap) for this long → DNF, so an idle car can't block the race forever
@@ -68,6 +90,56 @@ interface Room {
 
 const rooms = new Map<string, Room>();
 const COLORS = ['#e3402e', '#2e7fe3', '#f2b705', '#37b24d', '#9b59d0', '#ff7a1a'];
+
+// ── Per-IP admission (Session 6) ────────────────────────────────────────────
+// Per-socket buckets reset on every reconnect and ownerIds are self-minted,
+// so publish/report/rate abuse controls must key on the client IP instead
+// (the per-socket buckets stay as a second, stricter layer).
+function normalizeIp(ip: string): string {
+  return ip.startsWith('::ffff:') ? ip.slice('::ffff:'.length) : ip;
+}
+function clientIpOf(socket: Socket): string {
+  if (TRUST_PROXY) {
+    const xff = socket.handshake.headers['x-forwarded-for'];
+    const first = (Array.isArray(xff) ? xff[0] : xff)?.split(',')[0]?.trim();
+    if (first) return normalizeIp(first);
+  }
+  return normalizeIp(socket.handshake.address || 'unknown');
+}
+const socketsByIp = new Map<string, number>();
+interface IpBuckets { publish: number[]; report: number[]; rate: number[]; room: number[] }
+const bucketsByIp = new Map<string, IpBuckets>();
+const IP_LIMITS: Record<keyof IpBuckets, number> = {
+  publish: envCap('APEX_IP_PUBLISH_PER_MIN', 30),
+  report: envCap('APEX_IP_REPORT_PER_MIN', 30),
+  rate: envCap('APEX_IP_RATE_PER_MIN', 30),
+  room: envCap('APEX_IP_ROOM_PER_MIN', 30),
+};
+let lastBucketSweep = 0;
+function sweepIpBuckets(now: number) {
+  if (now - lastBucketSweep < 60_000) return;
+  lastBucketSweep = now;
+  for (const [ip, b] of bucketsByIp) {
+    let empty = true;
+    for (const kind of Object.keys(b) as Array<keyof IpBuckets>) {
+      while (b[kind].length && now - b[kind][0] > 60_000) b[kind].shift();
+      if (b[kind].length) empty = false;
+    }
+    if (empty) bucketsByIp.delete(ip);
+  }
+}
+/** Consume one per-IP token for `kind` in the trailing minute; false = limited. */
+function ipBucketAllow(ip: string, kind: keyof IpBuckets): boolean {
+  const now = Date.now();
+  sweepIpBuckets(now);
+  let b = bucketsByIp.get(ip);
+  if (!b) { b = { publish: [], report: [], rate: [], room: [] }; bucketsByIp.set(ip, b); }
+  const arr = b[kind];
+  while (arr.length && now - arr[0] > 60_000) arr.shift();
+  if (arr.length >= IP_LIMITS[kind]) return false;
+  arr.push(now);
+  return true;
+}
 
 // ── Payload validation (never trust socket payloads) ───────────────────────
 // Every handler validates types before use; the safe() wrapper below turns
@@ -153,8 +225,31 @@ interface PublishedTrack {
   reports: number;
 }
 const registry = new Map<string, PublishedTrack>();
-const MAX_TRACKS = 500;
-const DATA_FILE = join(process.cwd(), 'server-data', 'published-tracks.json');
+// Registry admission accounting (Session 6): MAX_TRACKS caps APPROVED tracks
+// (the visible library) and is enforced at approval time; pending/rejected
+// junk never consumes it, so junk can no longer deadlock publishing — an
+// admin purge (moderate-track {action:'purge'} or admin delete-track) frees
+// space. TOTAL bounds storage, PER_OWNER bounds one self-minted identity.
+// Re-publishing an existing track consumes no new slot in any cap, and
+// admins bypass the per-owner/approved caps (never the total one).
+const MAX_TRACKS = envCap('APEX_MAX_TRACKS', 500); // approved cap
+const MAX_TRACKS_TOTAL = envCap('APEX_MAX_TRACKS_TOTAL', 2000);
+const MAX_TRACKS_PER_OWNER = envCap('APEX_MAX_TRACKS_PER_OWNER', 25);
+function approvedTrackCount(): number {
+  let n = 0;
+  for (const e of registry.values()) if (e.status === 'approved') n++;
+  return n;
+}
+// Fixed data dir anchored at this file (server/../server-data), NOT cwd: a
+// service started from another directory must not silently come up with an
+// empty registry next to a healthy one. APEX_DATA_DIR overrides (tests and
+// the systemd unit pin it explicitly).
+const DATA_DIR = process.env.APEX_DATA_DIR
+  ? resolve(process.env.APEX_DATA_DIR)
+  : join(dirname(fileURLToPath(import.meta.url)), '..', 'server-data');
+const DATA_FILE = join(DATA_DIR, 'published-tracks.json');
+const BAK_FILE = `${DATA_FILE}.bak`;
+let saveBlocked = false; // set only when a corrupt file could not be quarantined: saves then refuse to overwrite it
 
 function tokenHash(v: unknown): string | null {
   if (typeof v !== 'string' || v.length < 8 || v.length > 128) return null;
@@ -166,6 +261,7 @@ const ADMIN_HASH = tokenHash(process.env.ADMIN_TOKEN);
 function isAdminHash(ownerHash: string | null): boolean {
   return !!ownerHash && !!ADMIN_HASH && ownerHash === ADMIN_HASH;
 }
+if (!ADMIN_HASH) console.error('[apexslots] ADMIN_TOKEN unset/short — admin moderation and purge are disabled');
 function cleanEpoch(v: unknown, fallback: number): number {
   return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
 }
@@ -182,56 +278,170 @@ function sanitizeRatings(v: unknown): Record<string, number> {
   return out;
 }
 
+/** Parse + validate one registry file. Throws on unreadable/non-array JSON. */
+function parseRegistryFile(path: string): PublishedTrack[] {
+  const arr = JSON.parse(readFileSync(path, 'utf8')) as unknown;
+  if (!Array.isArray(arr)) throw new Error('registry file is not a JSON array');
+  const out: PublishedTrack[] = [];
+  let skipped = 0;
+  for (const e of arr) {
+    if (!isRecord(e)) { skipped++; continue; }
+    // Validate defs on load with the same structural gate as publish:
+    // malformed pieces/kinds never resurrect into the live registry.
+    const def = sanitizeTrack(e.def);
+    if (!def || !def.id) { skipped++; continue; }
+    // Legacy entries (pre-moderation) migrate to 'approved' with
+    // version 1 and no ratings/reports — they stay visible as before.
+    const publishedAt = cleanEpoch(e.publishedAt, Date.now());
+    const submittedAt = cleanEpoch(e.submittedAt, publishedAt);
+    const ratings = sanitizeRatings(e.ratings);
+    const hasRatings = isRecord(e.ratings);
+    out.push({
+      def,
+      ownerHash: typeof e.ownerHash === 'string' ? e.ownerHash : null,
+      plays: cleanCount(e.plays),
+      publishedAt,
+      status: typeof e.status === 'string' && TRACK_STATUSES.has(e.status) ? (e.status as TrackStatus) : 'approved',
+      submittedAt,
+      updatedAt: cleanEpoch(e.updatedAt, submittedAt),
+      version: typeof e.version === 'number' && Number.isFinite(e.version) ? Math.max(1, Math.trunc(e.version)) : 1,
+      // When a ratings record is stored it is authoritative for sum/count.
+      ratingSum: hasRatings ? Object.values(ratings).reduce((s, n) => s + n, 0) : cleanCount(e.ratingSum),
+      ratingCount: hasRatings ? Object.keys(ratings).length : cleanCount(e.ratingCount),
+      ratings,
+      reports: cleanCount(e.reports),
+    });
+  }
+  if (skipped) console.error(`[apexslots] registry ${path}: skipped ${skipped} invalid entr${skipped === 1 ? 'y' : 'ies'} on load`);
+  return out;
+}
+/** Move a corrupt file aside, preserved for the operator. Never deletes. */
+function quarantineFile(path: string): boolean {
+  const q = `${path}.corrupt-${Date.now()}`;
+  try {
+    renameSync(path, q);
+    console.error(`[apexslots] CORRUPT registry file quarantined (preserved, not overwritten): ${path} -> ${q}`);
+    return true;
+  } catch (err) {
+    console.error(`[apexslots] CORRUPT registry file ${path} could NOT be quarantined (${String(err)}); saves are BLOCKED rather than overwriting it — fix directory ownership/permissions`, err);
+    saveBlocked = true;
+    return false;
+  }
+}
 function loadRegistry() {
   try {
-    if (existsSync(DATA_FILE)) {
-      const arr = JSON.parse(readFileSync(DATA_FILE, 'utf8')) as Array<Record<string, unknown>>;
-      if (Array.isArray(arr)) {
-        for (const e of arr) {
-          const def = (e?.def ?? null) as TrackDefinition | null;
-          if (!def?.id || typeof def.id !== 'string') continue;
-          // Legacy entries (pre-moderation) migrate to 'approved' with
-          // version 1 and no ratings/reports — they stay visible as before.
-          const publishedAt = cleanEpoch(e.publishedAt, Date.now());
-          const submittedAt = cleanEpoch(e.submittedAt, publishedAt);
-          const ratings = sanitizeRatings(e.ratings);
-          const hasRatings = isRecord(e.ratings);
-          registry.set(def.id, {
-            def,
-            ownerHash: typeof e.ownerHash === 'string' ? e.ownerHash : null,
-            plays: cleanCount(e.plays),
-            publishedAt,
-            status: typeof e.status === 'string' && TRACK_STATUSES.has(e.status) ? (e.status as TrackStatus) : 'approved',
-            submittedAt,
-            updatedAt: cleanEpoch(e.updatedAt, submittedAt),
-            version: typeof e.version === 'number' && Number.isFinite(e.version) ? Math.max(1, Math.trunc(e.version)) : 1,
-            // When a ratings record is stored it is authoritative for sum/count.
-            ratingSum: hasRatings ? Object.values(ratings).reduce((s, n) => s + n, 0) : cleanCount(e.ratingSum),
-            ratingCount: hasRatings ? Object.keys(ratings).length : cleanCount(e.ratingCount),
-            ratings,
-            reports: cleanCount(e.reports),
-          });
+    mkdirSync(DATA_DIR, { recursive: true });
+  } catch (err) {
+    console.error(`[apexslots] cannot create registry data dir ${DATA_DIR} — saves blocked`, err);
+    saveBlocked = true;
+  }
+  if (existsSync(DATA_FILE)) {
+    try {
+      const entries = parseRegistryFile(DATA_FILE);
+      for (const en of entries) registry.set(en.def.id, en);
+      console.log(`[apexslots] registry loaded: ${entries.length} tracks from ${DATA_FILE}`);
+      return;
+    } catch (err) {
+      console.error(`[apexslots] registry file ${DATA_FILE} is corrupt/unreadable: ${String(err)}`, err);
+      if (!quarantineFile(DATA_FILE)) return; // loud, and saves stay blocked
+      // Fall through to the last-good backup below.
+    }
+  }
+  if (existsSync(BAK_FILE)) {
+    try {
+      const entries = parseRegistryFile(BAK_FILE);
+      for (const en of entries) registry.set(en.def.id, en);
+      console.error(`[apexslots] registry recovered from last-good backup ${BAK_FILE}: ${entries.length} tracks`);
+      return;
+    } catch (err) {
+      console.error(`[apexslots] backup registry ${BAK_FILE} is also corrupt/unreadable: ${String(err)}`, err);
+      quarantineFile(BAK_FILE);
+    }
+  }
+  console.log('[apexslots] no usable registry file — starting empty (any corrupt file was quarantined above, never overwritten)');
+}
+// ── Serialized persistence ──────────────────────────────────────────────────
+// One chained async writer at a time; each write goes to a UNIQUE temp file,
+// is fsynced, the previous main file is preserved as last-good .bak (also
+// temp+rename+fsync), then rename over the main file and fsync the dir.
+// Save errors are logged loudly and retried, never swallowed. A synchronous
+// variant serves the SIGTERM/SIGINT flush. Debounce kept (≤ ~4 writes/s).
+let saveTimer: NodeJS.Timeout | null = null;
+let saveDirty = false;
+let saveChain: Promise<void> = Promise.resolve();
+let saveSeq = 0;
+let shuttingDown = false;
+function saveRegistry() {
+  if (saveBlocked) {
+    console.error(`[apexslots] registry save SKIPPED: a corrupt file in ${DATA_DIR} could not be quarantined — operator intervention required`);
+    return;
+  }
+  saveDirty = true;
+  if (saveTimer || shuttingDown) return;
+  saveTimer = setTimeout(() => { saveTimer = null; void flushSaveAsync(); }, 250);
+}
+function fsyncDirSync(dir: string) {
+  try { const fd = openSync(dir, 'r'); try { fsyncSync(fd); } finally { closeSync(fd); } }
+  catch (e) { console.error('[apexslots] could not fsync registry directory', dir, e); }
+}
+async function fsyncDirAsync(dir: string) {
+  try { const fh = await fsp.open(dir, 'r'); try { await fh.sync(); } finally { await fh.close(); } }
+  catch (e) { console.error('[apexslots] could not fsync registry directory', dir, e); }
+}
+async function fsyncFileAsync(path: string) {
+  const fh = await fsp.open(path, 'r+');
+  try { await fh.sync(); } finally { await fh.close(); }
+}
+function fsyncFileSync(path: string) {
+  const fd = openSync(path, 'r+');
+  try { fsyncSync(fd); } finally { closeSync(fd); }
+}
+/** Synchronous flush payload (shutdown path): same temp+fsync+.bak+rename dance. */
+function writeRegistrySync() {
+  mkdirSync(DATA_DIR, { recursive: true });
+  const tmp = `${DATA_FILE}.tmp-${process.pid}-${++saveSeq}`;
+  writeFileSync(tmp, JSON.stringify([...registry.values()], null, 1));
+  fsyncFileSync(tmp);
+  if (existsSync(DATA_FILE)) {
+    const bakTmp = `${BAK_FILE}.tmp-${process.pid}-${++saveSeq}`;
+    copyFileSync(DATA_FILE, bakTmp);
+    fsyncFileSync(bakTmp);
+    renameSync(bakTmp, BAK_FILE);
+  }
+  renameSync(tmp, DATA_FILE);
+  fsyncDirSync(DATA_DIR);
+}
+async function flushSaveAsync(): Promise<void> {
+  if (saveBlocked) return;
+  saveChain = saveChain.then(async () => {
+    while (saveDirty) {
+      saveDirty = false;
+      const payload = JSON.stringify([...registry.values()], null, 1);
+      const tmp = `${DATA_FILE}.tmp-${process.pid}-${++saveSeq}`;
+      try {
+        await fsp.mkdir(DATA_DIR, { recursive: true });
+        await fsp.writeFile(tmp, payload);
+        await fsyncFileAsync(tmp);
+        if (existsSync(DATA_FILE)) {
+          const bakTmp = `${BAK_FILE}.tmp-${process.pid}-${++saveSeq}`;
+          await fsp.copyFile(DATA_FILE, bakTmp);
+          await fsyncFileAsync(bakTmp);
+          await fsp.rename(bakTmp, BAK_FILE);
         }
+        await fsp.rename(tmp, DATA_FILE);
+        await fsyncDirAsync(DATA_DIR);
+      } catch (e) {
+        console.error(`[apexslots] FAILED to save track registry to ${DATA_FILE} — changes since the last good write are at risk; will retry`, e);
+        try { await fsp.rm(tmp, { force: true }); } catch { /* temp may not exist */ }
+        saveDirty = true;
+        if (!shuttingDown && !saveTimer) {
+          saveTimer = setTimeout(() => { saveTimer = null; void flushSaveAsync(); }, 2000);
+        }
+        break;
       }
     }
-  } catch { /* start with an empty registry */ }
-}
-let saveTimer: NodeJS.Timeout | null = null;
-function saveRegistry() {
-  if (saveTimer) return; // debounce: publish/race bursts write at most ~4x/s, async
-  saveTimer = setTimeout(() => {
-    saveTimer = null;
-    try {
-      mkdirSync(dirname(DATA_FILE), { recursive: true });
-      // Atomic-ish: write a temp file, then rename over the registry so a
-      // crash mid-write can't leave a truncated JSON behind.
-      const tmp = `${DATA_FILE}.tmp`;
-      writeFile(tmp, JSON.stringify([...registry.values()], null, 1), (err) => {
-        if (err) return; /* best-effort */
-        rename(tmp, DATA_FILE, () => { /* best-effort */ });
-      });
-    } catch { /* persistence is best-effort */ }
-  }, 250);
+  });
+  await saveChain;
 }
 loadRegistry();
 
@@ -385,6 +595,25 @@ const httpServer = createServer((req, res) => {
   res.writeHead(404); res.end();
 });
 const io = new Server(httpServer, { cors: { origin: '*' }, maxHttpBufferSize: 256_000 });
+
+// Admission middleware (Session 6): global socket cap + per-IP socket cap,
+// enforced before any room/state exists for the connection. Counts are
+// incremented on connection and released on disconnect (handler below).
+io.use((socket, next) => {
+  const ip = clientIpOf(socket);
+  socket.data.clientIp = ip;
+  if (io.sockets.sockets.size >= MAX_SOCKETS) {
+    console.error(`[apexslots] rejecting connection: global socket cap (${MAX_SOCKETS}) reached`);
+    next(new Error('Server is full — try again shortly.'));
+    return;
+  }
+  if ((socketsByIp.get(ip) ?? 0) >= MAX_SOCKETS_PER_IP) {
+    console.error(`[apexslots] rejecting connection: per-IP socket cap (${MAX_SOCKETS_PER_IP}) reached for ${ip}`);
+    next(new Error('Too many connections from this address.'));
+    return;
+  }
+  next();
+});
 
 // Last-resort backstop: per-handler safe() wrappers should catch everything
 // reachable from socket events; this keeps an unexpected throw in a timer
@@ -682,6 +911,21 @@ io.on('connection', (socket) => {
   let myRoom: Room | null = null;
   socket.data.ownerHash = tokenHash((socket.handshake.auth as { ownerId?: unknown } | undefined)?.ownerId);
   socket.data.isAdmin = isAdminHash(socket.data.ownerHash);
+  const myIp: string = typeof socket.data.clientIp === 'string' ? socket.data.clientIp : clientIpOf(socket);
+  socket.data.clientIp = myIp;
+  let ipCounted = false;
+  const countIpSocket = () => {
+    if (ipCounted) return;
+    ipCounted = true;
+    socketsByIp.set(myIp, (socketsByIp.get(myIp) ?? 0) + 1);
+  };
+  const releaseIpSocket = () => {
+    if (!ipCounted) return;
+    ipCounted = false;
+    const n = (socketsByIp.get(myIp) ?? 1) - 1;
+    if (n <= 0) socketsByIp.delete(myIp); else socketsByIp.set(myIp, n);
+  };
+  countIpSocket();
   socket.emit('published-tracks', publishedListFor(socket.data.ownerHash, socket.data.isAdmin === true));
 
   // Error boundary: a malformed payload must never crash the process.
@@ -695,6 +939,27 @@ io.on('connection', (socket) => {
   const reportTimes: number[] = [];
   const rateTimes: number[] = [];
 
+  // Switching rooms must release the old seat (Session 6): repeated
+  // create-room used to orphan the previous lobby forever — its seat kept
+  // pointing at this socket, host rights stayed stuck there, and the room
+  // was never retired. This mirrors the disconnect cleanup for the old
+  // room only; the new room then binds the socket fresh.
+  const detachFromCurrentRoom = () => {
+    if (!myRoom) return;
+    const room = myRoom;
+    myRoom = null;
+    socket.leave(room.code);
+    const seat = room.seats.find((s) => s.socketId === socket.id);
+    if (seat) { seat.socketId = null; seat.ready = true; }
+    if (room.state === 'lobby' && room.seats.every((s) => !s.socketId)) { closeRoom(room); return; }
+    if (room.hostId === socket.id) {
+      const nextSeat = room.seats.find((s) => s.socketId);
+      if (nextSeat?.socketId) { room.hostId = nextSeat.socketId; room.hostOwnerHash = nextSeat.ownerHash; }
+      else if (room.state === 'finished') { closeRoom(room); return; }
+    }
+    emitLobby(room);
+  };
+
   safe('create-room', (raw: unknown) => {
     if (!isRecord(raw)) { socket.emit('error-msg', 'Invalid room data.'); return; }
     const weather = validWeather(raw.weather);
@@ -704,6 +969,8 @@ io.on('connection', (socket) => {
     if (!weather || laps === null || !levels || pitRule === null) { socket.emit('error-msg', 'Invalid room options (weather/laps/upgrades).'); return; }
     const track = resolveTrack(raw, (socket.data.ownerHash as string | null) ?? null, socket.data.isAdmin === true);
     if (!track) { socket.emit('error-msg', 'That custom track failed validation on the server.'); return; }
+    if (rooms.size >= MAX_ROOMS) { socket.emit('error-msg', 'Server is full — try again shortly.'); return; }
+    if (!ipBucketAllow(myIp, 'room')) { socket.emit('error-msg', 'Creating rooms too fast — try again shortly.'); return; }
     const room: Room = {
       code: makeCode(), hostId: socket.id, hostOwnerHash: (socket.data.ownerHash as string | null) ?? null,
       seats: [{
@@ -717,6 +984,7 @@ io.on('connection', (socket) => {
       sim: null, drivers: new Map(), inputs: new Map(), inputAt: new Map(), progress: new Map(), laneEdges: new Set(),
       timer: null, startedAt: 0,
     };
+    detachFromCurrentRoom(); // a second create-room releases the first lobby instead of orphaning it
     rooms.set(room.code, room);
     myRoom = room;
     socket.join(room.code);
@@ -737,7 +1005,7 @@ io.on('connection', (socket) => {
     // THAT seat (same slot/car) instead of spectating or taking a new one.
     const resumable = findResumableSeat(room, (socket.data.ownerHash as string | null) ?? null, false);
     if (resumable) {
-      if (myRoom && myRoom !== room) socket.leave(myRoom.code);
+      if (myRoom && myRoom !== room) detachFromCurrentRoom();
       myRoom = room;
       bindSeatToSocket(room, socket, resumable);
       emitResumePayloads(room, socket, resumable);
@@ -747,6 +1015,7 @@ io.on('connection', (socket) => {
     // Finished room: replay the retained authoritative results immediately
     // instead of trapping the spectator on a dead race screen.
     if (room.state === 'finished') {
+      if (myRoom && myRoom !== room) detachFromCurrentRoom();
       socket.join(room.code);
       myRoom = room;
       socket.emit('room-joined', { code: room.code, playerId: socket.id, spectating: true });
@@ -758,6 +1027,7 @@ io.on('connection', (socket) => {
     // Spectator join: races in progress accept unlimited viewers (spec §3.1).
     // They receive the same snapshot stream; they just don't drive a car.
     if (room.sim) {
+      if (myRoom && myRoom !== room) detachFromCurrentRoom();
       socket.join(room.code);
       myRoom = room;
       socket.emit('room-joined', { code: room.code, playerId: socket.id, spectating: true });
@@ -776,6 +1046,7 @@ io.on('connection', (socket) => {
       levels, bodyId: validBodyId(payload.bodyId), ready: false, carId: null, isAI: false,
     };
     if (slot >= 0) room.seats[slot] = seat; else room.seats.push(seat);
+    if (myRoom && myRoom !== room) detachFromCurrentRoom();
     myRoom = room;
     socket.join(room.code);
     socket.emit('room-joined', { code: room.code, playerId: socket.id });
@@ -796,7 +1067,7 @@ io.on('connection', (socket) => {
     const ownerHash = (socket.data.ownerHash as string | null) ?? null;
     const seat = findResumableSeat(room, ownerHash, true);
     if (seat) {
-      if (myRoom && myRoom !== room) socket.leave(myRoom.code);
+      if (myRoom && myRoom !== room) detachFromCurrentRoom();
       myRoom = room;
       bindSeatToSocket(room, socket, seat);
       emitResumePayloads(room, socket, seat);
@@ -804,7 +1075,7 @@ io.on('connection', (socket) => {
       return;
     }
     if (payload.spectator === true) {
-      if (myRoom && myRoom !== room) socket.leave(myRoom.code);
+      if (myRoom && myRoom !== room) detachFromCurrentRoom();
       myRoom = room;
       socket.join(room.code);
       socket.emit('room-rejoined', { code: room.code, playerId: socket.id, mySlot: -1, myCarId: null, spectating: true });
@@ -840,6 +1111,8 @@ io.on('connection', (socket) => {
     if (open && addHumanSeat(open, socket.id, name, levels, validBodyId(payload.bodyId), (socket.data.ownerHash as string | null) ?? null)) {
       room = open;
     } else {
+      if (rooms.size >= MAX_ROOMS) { socket.emit('error-msg', 'Server is full — try again shortly.'); return; }
+      if (!ipBucketAllow(myIp, 'room')) { socket.emit('error-msg', 'Creating rooms too fast — try again shortly.'); return; }
       const pool = [...officialTracks(), ...[...registry.values()].filter((e) => e.status === 'approved').map((e) => e.def)];
       room = {
         code: makeCode(), hostId: socket.id, hostOwnerHash: (socket.data.ownerHash as string | null) ?? null,
@@ -853,6 +1126,7 @@ io.on('connection', (socket) => {
       rooms.set(room.code, room);
       created = true;
     }
+    if (myRoom && myRoom !== room) detachFromCurrentRoom();
     myRoom = room;
     socket.join(room.code);
     socket.emit(created ? 'room-created' : 'room-joined', { code: room.code, playerId: socket.id });
@@ -898,6 +1172,9 @@ io.on('connection', (socket) => {
     while (publishTimes.length && now - publishTimes[0] > 60_000) publishTimes.shift();
     if (publishTimes.length >= 10) { socket.emit('publish-result', { ok: false, error: 'Publishing too fast — try again shortly.' }); return; }
     publishTimes.push(now);
+    // Per-IP publish budget: a fresh socket+self-minted identity must not
+    // reset the allowance (Session 6 Sybil guard).
+    if (!ipBucketAllow(myIp, 'publish')) { socket.emit('publish-result', { ok: false, error: 'Publishing too fast — try again shortly.' }); return; }
     // Ownership comes only from the handshake token — payload owner fields
     // are ignored (they were broadcast publicly under the old scheme).
     const ownerHash = (socket.data.ownerHash as string | null) ?? null;
@@ -908,10 +1185,29 @@ io.on('connection', (socket) => {
     // official id, and either free or already owned by this caller. Anything
     // else gets a fresh server id — overwriting someone else's track is
     // impossible even if you know its id and def.
-    const existing = def.id ? registry.get(def.id) : undefined;
+    let existing = def.id ? registry.get(def.id) : undefined;
     const idOk = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(def.id) && !def.id.startsWith('official-');
     if (!idOk || (existing && existing.ownerHash !== ownerHash)) def.id = freshTrackId();
-    if (!existing && registry.size >= MAX_TRACKS) { socket.emit('publish-result', { ok: false, error: 'Track registry is full.' }); return; }
+    // Recompute after any fresh-id reassignment: the pre-check entry is NOT
+    // this publish (an attacker's overwrite attempt must consume a new slot,
+    // and must be able to be rejected when the registry is full).
+    existing = def.id ? registry.get(def.id) : undefined;
+    if (!existing) {
+      // Cap accounting (Session 6): pending submissions consume storage
+      // (TOTAL) and per-owner slots, never the approved library cap — that
+      // cap is enforced at approval time, so pending junk cannot deadlock
+      // publishing, and an admin purge always frees room again.
+      const isAdminCaller = isAdminHash(ownerHash);
+      if (!isAdminCaller) {
+        let ownerCount = 0;
+        for (const e of registry.values()) if (e.ownerHash === ownerHash) ownerCount++;
+        if (ownerCount >= MAX_TRACKS_PER_OWNER) {
+          socket.emit('publish-result', { ok: false, error: 'You have too many submitted tracks — delete one first.' });
+          return;
+        }
+      }
+      if (registry.size >= MAX_TRACKS_TOTAL) { socket.emit('publish-result', { ok: false, error: 'Track registry is full.' }); return; }
+    }
     const v = fullValidation(def);
     if (!v.ok) {
       socket.emit('publish-result', { ok: false, error: v.issues[0] ?? 'Track failed validation.' });
@@ -927,7 +1223,8 @@ io.on('connection', (socket) => {
     const entry = typeof payload.id === 'string' ? registry.get(payload.id) : undefined;
     if (!entry) return;
     const ownerHash = (socket.data.ownerHash as string | null) ?? null;
-    if (!ownerHash || entry.ownerHash !== ownerHash) {
+    // Owners delete their own; admins may delete anyone's (purge path).
+    if (!ownerHash || (entry.ownerHash !== ownerHash && !isAdminHash(ownerHash))) {
       socket.emit('error-msg', 'You can only delete your own published tracks.');
       return;
     }
@@ -947,6 +1244,7 @@ io.on('connection', (socket) => {
     while (rateTimes.length && now - rateTimes[0] > 60_000) rateTimes.shift();
     if (rateTimes.length >= 10) { fail('Rating too fast — try again shortly.'); return; }
     rateTimes.push(now);
+    if (!ipBucketAllow(myIp, 'rate')) { fail('Rating too fast — try again shortly.'); return; }
     const ownerHash = (socket.data.ownerHash as string | null) ?? null;
     if (!ownerHash) { fail('Connect with a client identity to rate tracks.'); return; }
     const entry = typeof payload.id === 'string' ? registry.get(payload.id) : undefined;
@@ -978,11 +1276,28 @@ io.on('connection', (socket) => {
     const ownerHash = (socket.data.ownerHash as string | null) ?? null;
     if (!isAdminHash(ownerHash)) { fail('Admin access required.'); return; }
     const action = payload.action;
-    if (action !== 'approve' && action !== 'reject' && action !== 'hide' && action !== 'unhide') {
+    if (action !== 'approve' && action !== 'reject' && action !== 'hide' && action !== 'unhide' && action !== 'purge') {
       fail('Invalid moderation action.'); return;
     }
     const entry = typeof payload.id === 'string' ? registry.get(payload.id) : undefined;
     if (!entry) { fail('Unknown track.'); return; }
+    // Purge (Session 6): admin-only permanent removal of ANY track,
+    // including pending junk — the escape hatch that keeps registry caps
+    // from ever deadlocking (delete-track was owner-only).
+    if (action === 'purge') {
+      registry.delete(entry.def.id);
+      saveRegistry();
+      socket.emit('moderate-result', { ok: true, id: entry.def.id, status: 'purged', purged: true });
+      broadcastTracks();
+      return;
+    }
+    // Approved-library cap, enforced at approval time (admin publishes
+    // bypass it — they go straight to approved — so keep this check on
+    // the moderation path only).
+    if ((action === 'approve' || action === 'unhide') && entry.status !== 'approved' && approvedTrackCount() >= MAX_TRACKS) {
+      fail(`Approved-track limit (${MAX_TRACKS}) reached — purge a track first.`);
+      return;
+    }
     entry.status = action === 'approve' || action === 'unhide' ? 'approved' : action === 'reject' ? 'rejected' : 'hidden';
     entry.updatedAt = Date.now();
     saveRegistry();
@@ -998,6 +1313,7 @@ io.on('connection', (socket) => {
     while (reportTimes.length && now - reportTimes[0] > 60_000) reportTimes.shift();
     if (reportTimes.length >= 10) { fail('Reporting too fast — try again shortly.'); return; }
     reportTimes.push(now);
+    if (!ipBucketAllow(myIp, 'report')) { fail('Reporting too fast — try again shortly.'); return; }
     const entry = typeof payload.id === 'string' ? registry.get(payload.id) : undefined;
     if (!entry) { fail('Unknown track.'); return; }
     entry.reports++;
@@ -1076,6 +1392,7 @@ io.on('connection', (socket) => {
   });
 
   safe('disconnect', () => {
+    releaseIpSocket();
     if (!myRoom) return;
     const seat = myRoom.seats.find((s) => s.socketId === socket.id);
     if (seat) {
@@ -1108,3 +1425,40 @@ io.on('connection', (socket) => {
 httpServer.listen(PORT, HOST, () => {
   console.log(`[apexslots] authoritative server on ${HOST ?? '*'}:${PORT}`);
 });
+
+// Shutdown flush (Session 6): systemd stops the service with SIGTERM — drain
+// any in-flight serialized write, synchronously flush whatever is still
+// dirty (fsynced, .bak preserved), then exit. Bounded so a wedged fs can
+// never hang the stop forever.
+async function shutdown(signal: string) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[apexslots] ${signal} received — flushing registry and shutting down`);
+  if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
+  const force = setTimeout(() => {
+    console.error('[apexslots] shutdown timed out — forcing exit');
+    process.exit(1);
+  }, 5000);
+  force.unref();
+  try {
+    await saveChain;
+    if (saveDirty) {
+      if (saveBlocked) {
+        console.error('[apexslots] registry NOT flushed on shutdown: corrupt file could not be quarantined (see startup log)');
+      } else {
+        saveDirty = false;
+        writeRegistrySync();
+        console.log('[apexslots] registry flushed on shutdown');
+      }
+    }
+  } catch (e) {
+    console.error('[apexslots] registry flush on shutdown FAILED', e);
+  }
+  for (const room of rooms.values()) stopRoom(room);
+  clearTimeout(force);
+  try { io.close(); } catch { /* already closed */ }
+  try { httpServer.close(); } catch { /* already closed */ }
+  process.exit(0);
+}
+process.on('SIGTERM', () => { void shutdown('SIGTERM'); });
+process.on('SIGINT', () => { void shutdown('SIGINT'); });

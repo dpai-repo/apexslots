@@ -1,0 +1,212 @@
+// Soak / abuse test (Session 6): hammers a THROWAWAY server (temp data dir,
+// small env caps) with many rooms, junk publishes, repeated create-room and
+// reconnect storms, and asserts the admission caps hold, the registry can
+// never deadlock (admin purge frees space), the server stays healthy, and
+// the persisted registry stays valid JSON after a SIGTERM flush.
+//   npm run test:soak
+import { io, type Socket } from 'socket.io-client';
+import { spawn } from 'node:child_process';
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { officialTracks } from '../shared/trackModel.js';
+
+const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+const dataDir = mkdtempSync(join(tmpdir(), 'apexslots-soak-'));
+const port = 20000 + Math.floor(Math.random() * 20000);
+const url = `http://127.0.0.1:${port}`;
+const ADMIN = 'soak-admin-token';
+const CAPS = {
+  MAX_ROOMS: 12, MAX_TRACKS_TOTAL: 30, APPROVED: 5,
+};
+let failures = 0;
+const check = (n: string, c: boolean, x = '') => { console.log(`${c ? 'PASS' : 'FAIL'}  ${n} ${x}`); if (!c) failures++; };
+const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const once = (s: Socket, ev: string, ms = 4000) => new Promise<unknown>((resolve) => {
+  const t = setTimeout(() => resolve(null), ms);
+  s.once(ev, (v: unknown) => { clearTimeout(t); resolve(v); });
+});
+const health = async () => (await (await fetch(new URL('/health', url))).json()) as { ok: boolean; rooms: number };
+const healthy = async () => { try { return (await fetch(new URL('/health', url))).ok; } catch { return false; } };
+let seq = 0;
+function connect(ownerId: string | null = `soak-owner-${++seq}`): Promise<Socket> {
+  return new Promise((resolve, reject) => {
+    const s = io(url, { transports: ['websocket'], timeout: 6000, auth: ownerId ? { ownerId } : undefined });
+    s.on('connect', () => resolve(s));
+    s.on('connect_error', reject);
+    setTimeout(() => reject(new Error('connect timeout')), 8000);
+  });
+}
+const base = structuredClone(officialTracks()[0]);
+
+const child = spawn(join(root, 'node_modules', '.bin', 'tsx'), [join(root, 'server', 'server.ts')], {
+  cwd: root, stdio: 'ignore',
+  env: {
+    ...process.env, PORT: String(port), APEX_DATA_DIR: dataDir, ADMIN_TOKEN: ADMIN,
+    APEX_MAX_ROOMS: String(CAPS.MAX_ROOMS), APEX_MAX_SOCKETS: '80', APEX_MAX_SOCKETS_PER_IP: '100',
+    APEX_MAX_TRACKS: String(CAPS.APPROVED), APEX_MAX_TRACKS_TOTAL: String(CAPS.MAX_TRACKS_TOTAL),
+    APEX_MAX_TRACKS_PER_OWNER: '1000',
+    APEX_IP_PUBLISH_PER_MIN: '10000', APEX_IP_ROOM_PER_MIN: '10000',
+    APEX_IP_REPORT_PER_MIN: '10000', APEX_IP_RATE_PER_MIN: '10000',
+  },
+});
+const sockets: Socket[] = [];
+async function cleanup() {
+  for (const s of sockets) { try { s.disconnect(); } catch { /* gone */ } }
+  try { child.kill('SIGTERM'); } catch { /* gone */ }
+  await wait(800);
+  try { if (child.exitCode === null) child.kill('SIGKILL'); } catch { /* gone */ }
+}
+
+try {
+  let up = false;
+  for (let i = 0; i < 60 && !up; i++) { up = await healthy(); if (!up) await wait(250); }
+  check('throwaway soak server starts', up);
+  if (!up) throw new Error('server did not start');
+
+  // ── Phase 1: many rooms + repeated create-room (orphan/cap behaviour) ──
+  console.log('\n-- phase 1: room flood (cap ' + CAPS.MAX_ROOMS + ') --');
+  let created = 0, rejectedFull = 0;
+  const roomSockets: Socket[] = [];
+  for (let i = 0; i < 30; i++) {
+    const s = await connect();
+    sockets.push(s); roomSockets.push(s);
+    const resP = Promise.race([
+      once(s, 'room-created').then((v) => ({ ok: v !== null })),
+      once(s, 'error-msg').then((v) => ({ ok: false, full: typeof v === 'string' && /Server is full/.test(v) })),
+    ]) as Promise<{ ok: boolean; full?: boolean }>;
+    s.emit('create-room', { name: 'Soak', levels: [0, 0, 0, 0] });
+    const res = await resP;
+    if (res.ok) created++;
+    else if (res.full) rejectedFull++;
+  }
+  const roomsAfterFlood = (await health()).rooms;
+  check('room cap holds under flood (health rooms <= cap)', roomsAfterFlood <= CAPS.MAX_ROOMS, `rooms=${roomsAfterFlood} createdEvents=${created} fullEvents=${rejectedFull}`);
+
+  // Repeated create-room on ONE socket must not grow the room count.
+  // Drop below the cap first (at-cap creates are rejected before detach),
+  // leaving the repeater as the only room holder.
+  for (const s of roomSockets.slice(1)) { try { s.disconnect(); } catch { /* gone */ } }
+  await wait(1000);
+  const repeater = roomSockets[0];
+  const beforeRepeat = (await health()).rooms;
+  let repeatCreated = 0;
+  for (let i = 0; i < 5; i++) {
+    const p = once(repeater, 'room-created', 3000);
+    repeater.emit('create-room', { name: 'Again', levels: [0, 0, 0, 0] });
+    if ((await p) !== null) repeatCreated++;
+  }
+  const afterRepeat = (await health()).rooms;
+  check('repeated create-room does not leak orphan rooms',
+    repeatCreated === 5 && beforeRepeat === 1 && afterRepeat === 1,
+    `created=${repeatCreated} before=${beforeRepeat} after=${afterRepeat}`);
+  for (const s of roomSockets) { try { s.disconnect(); } catch { /* gone */ } }
+  await wait(1200);
+  check('rooms retire when their sockets leave', (await health()).rooms === 0, `rooms=${(await health()).rooms}`);
+  check('server healthy after room flood', await healthy());
+
+  // ── Phase 2: junk publishes to the total cap, then admin purge recovery ──
+  console.log('\n-- phase 2: junk publish flood + purge recovery --');
+  const stamp = Date.now().toString(36);
+  const accepted: string[] = [];
+  let rejectedFullReg = 0;
+  for (let i = 0; i < 45; i++) {
+    const s = await connect(`soak-junk-${i}`); // fresh self-minted identity each time
+    const p = once(s, 'publish-result', 5000) as Promise<{ ok: boolean; id?: string; error?: string } | null>;
+    s.emit('publish-track', { track: { ...base, id: `soak-junk-${i}-${stamp}`, name: `Junk ${i}` } });
+    const r = await p;
+    if (r?.ok && r.id) accepted.push(r.id);
+    else if (r && /registry is full/.test(r.error ?? '')) rejectedFullReg++;
+    s.disconnect();
+    await wait(30);
+  }
+  check('junk publishes accepted only up to the total cap', accepted.length === CAPS.MAX_TRACKS_TOTAL && rejectedFullReg > 0,
+    `accepted=${accepted.length} rejectedFull=${rejectedFullReg}`);
+  check('server healthy after publish flood', await healthy());
+
+  const adm = await connect(ADMIN);
+  sockets.push(adm);
+  let admList: Array<{ def: { id: string } }> = [];
+  adm.on('published-tracks', (l: Array<{ def: { id: string } }>) => { admList = Array.isArray(l) ? l : []; });
+  await wait(600);
+  for (const id of accepted.slice(0, 5)) {
+    const p = once(adm, 'moderate-result', 4000) as Promise<{ ok: boolean } | null>;
+    adm.emit('moderate-track', { id, action: 'purge' });
+    await p;
+  }
+  await wait(800);
+  check('admin purge removed junk from the registry', !accepted.slice(0, 5).some((id) => admList.some((e) => e.def.id === id)),
+    `adminList=${admList.length}`);
+
+  let republished = 0;
+  for (let i = 0; i < 5; i++) {
+    const s = await connect(`soak-after-purge-${i}`);
+    const p = once(s, 'publish-result', 5000) as Promise<{ ok: boolean } | null>;
+    s.emit('publish-track', { track: { ...base, id: `soak-repub-${i}-${stamp}`, name: `Repub ${i}` } });
+    const r = await p;
+    if (r?.ok) republished++;
+    s.disconnect();
+    await wait(30);
+  }
+  check('publishing recovers after purge (no registry deadlock)', republished === 5, `republished=${republished}`);
+
+  // ── Phase 3: garbage flood + reconnect storm ──
+  console.log('\n-- phase 3: garbage + reconnect storm --');
+  const g = await connect('soak-garbage');
+  sockets.push(g);
+  let garbageRejected = 0;
+  for (let i = 0; i < 30; i++) {
+    const p = once(g, 'publish-result', 3000) as Promise<{ ok: boolean } | null>;
+    g.emit('publish-track', { track: { version: 2, pieces: [null, 42, { kind: 'nope' }], id: `soak-garbage-${i}` } });
+    if ((await p)?.ok === false) garbageRejected++;
+  }
+  check('garbage publishes all rejected', garbageRejected === 30, `rejected=${garbageRejected}/30`);
+  g.disconnect();
+
+  for (let i = 0; i < 25; i++) {
+    const s = await connect(`soak-storm-${i}`);
+    s.emit('create-room', { name: 'Storm', levels: [0, 0, 0, 0] });
+    await once(s, 'room-created', 1000);
+    s.disconnect(); // abrupt drop, mid-lobby
+  }
+  await wait(1500);
+  const afterStorm = await health();
+  check('server healthy after reconnect storm, no leaked rooms/sockets',
+    afterStorm.ok && afterStorm.rooms === 0, `rooms=${afterStorm.rooms}`);
+  check('no orphaned temp files after storm', !readdirSync(dataDir).some((f) => f.includes('.tmp-')));
+
+  // Final publish is in-flight inside the 250 ms debounce when cleanup()
+  // SIGTERMs the server — the shutdown flush must still persist it. Free
+  // one total-cap slot first (the registry is back at the cap by now).
+  const purgeFinP = once(adm, 'moderate-result', 4000);
+  adm.emit('moderate-track', { id: `soak-repub-0-${stamp}`, action: 'purge' });
+  await purgeFinP;
+  const fin = await connect('soak-final');
+  const finP = once(fin, 'publish-result', 5000) as Promise<{ ok: boolean; id?: string } | null>;
+  fin.emit('publish-track', { track: { ...base, id: `soak-final-${stamp}`, name: 'Soak Final' } });
+  const finRes = await finP;
+  check('final publish accepted (shutdown-flush probe)', finRes?.ok === true && finRes?.id === `soak-final-${stamp}`, JSON.stringify(finRes));
+  fin.disconnect();
+} catch (e) {
+  console.error('soak aborted:', e);
+  failures++;
+} finally {
+  await cleanup();
+}
+
+// ── Persistence verdict: SIGTERM flushed a valid registry ──
+try {
+  const files = readdirSync(dataDir);
+  const main = JSON.parse(readFileSync(join(dataDir, 'published-tracks.json'), 'utf8')) as Array<{ def?: { id?: string } }>;
+  check('registry file valid after SIGTERM flush', Array.isArray(main) && main.length > 0, `tracks=${main.length} files=${files.join(',')}`);
+  check('SIGTERM flush persisted the in-debounce final publish', main.some((e) => e.def?.id?.startsWith('soak-final-')));
+  check('last-good .bak exists and parses', files.includes('published-tracks.json.bak')
+    && Array.isArray(JSON.parse(readFileSync(join(dataDir, 'published-tracks.json.bak'), 'utf8'))));
+} catch (e) {
+  check('registry file valid after SIGTERM flush', false, String(e));
+}
+rmSync(dataDir, { recursive: true, force: true });
+
+console.log(failures === 0 ? '\nSOAK PASSED' : `\n${failures} FAILED`);
+process.exit(failures ? 1 : 0);

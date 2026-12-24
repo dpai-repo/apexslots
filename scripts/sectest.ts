@@ -3,7 +3,7 @@
 //   npm run server &  npm run test:server
 import { io, type Socket } from 'socket.io-client';
 import { spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -306,11 +306,12 @@ check('throttle lease-decays to neutral after inputs stop', lastThrottle < 0.1, 
   const hubUrl = `http://127.0.0.1:${port}`;
   const adminToken = 'sectest-admin-token';
   const legacyDef = { ...structuredClone(officialTracks()[0]), id: 'legacy-hub-track', name: 'Legacy Track' };
-  mkdirSync(join(dataDir, 'server-data'), { recursive: true });
-  writeFileSync(join(dataDir, 'server-data', 'published-tracks.json'),
+  // Session 6: the data dir is fixed (not cwd-relative); APEX_DATA_DIR pins
+  // this isolated server to its temp registry, seeded in legacy format.
+  writeFileSync(join(dataDir, 'published-tracks.json'),
     JSON.stringify([{ def: legacyDef, ownerHash: 'legacy-owner-hash-value', plays: 7, publishedAt: 123456789 }]));
   const child = spawn(join(root, 'node_modules', '.bin', 'tsx'), [join(root, 'server', 'server.ts')],
-    { cwd: dataDir, env: { ...process.env, PORT: String(port), ADMIN_TOKEN: adminToken }, stdio: 'ignore' });
+    { cwd: dataDir, env: { ...process.env, PORT: String(port), ADMIN_TOKEN: adminToken, APEX_DATA_DIR: dataDir }, stdio: 'ignore' });
   type HubEntry = { def: { id: string; name: string }; mine: boolean; plays?: number; status?: string; version?: number; ratingSum?: number; ratingCount?: number; reports?: number; isAdmin?: boolean };
   const connectHub = (ownerId: string | null): Promise<Socket> => new Promise((resolve, reject) => {
     const s = io(hubUrl, { transports: ['websocket'], timeout: 6000, auth: ownerId ? { ownerId } : undefined });
@@ -651,6 +652,230 @@ check('host rematch fan-out: rematch-reset reaches host, guest and spectator',
   fReset?.code === finCreated!.code && gReset2?.code === finCreated!.code && hReset?.code === finCreated!.code && fAck?.ok === true,
   JSON.stringify([fReset, gReset2, hReset, fAck]));
 check('host rematch resets room to lobby', !!fLobby && fLobby.code === finCreated!.code && fLobby.seats.length === 2);
+
+// ── Session 6: admission caps, registry-cap accounting, admin purge,
+// per-IP limits, corrupt-registry quarantine/recovery ──
+// Isolated throwaway servers (temp APEX_DATA_DIR, small env caps).
+{
+  const rootS6 = join(dirname(fileURLToPath(import.meta.url)), '..');
+  const baseS6 = structuredClone(officialTracks()[0]);
+  type S6Entry = { def: { id: string; name: string }; mine: boolean; status?: string; isAdmin?: boolean };
+  const spawnS6 = async (extra: Record<string, string>, seed?: (dir: string) => void) => {
+    const dir = mkdtempSync(join(tmpdir(), 'apexslots-s6-'));
+    seed?.(dir);
+    const port = 20000 + Math.floor(Math.random() * 20000);
+    const sUrl = `http://127.0.0.1:${port}`;
+    const child = spawn(join(rootS6, 'node_modules', '.bin', 'tsx'), [join(rootS6, 'server', 'server.ts')],
+      { cwd: rootS6, env: { ...process.env, PORT: String(port), APEX_DATA_DIR: dir, ...extra }, stdio: 'ignore' });
+    let up = false;
+    for (let i = 0; i < 50 && !up; i++) {
+      try { up = (await fetch(new URL('/health', sUrl))).ok; } catch { /* not up yet */ }
+      if (!up) await wait(200);
+    }
+    return { dir, sUrl, child, up };
+  };
+  const connectS6 = (sUrl: string, ownerId: string | null): Promise<Socket> => new Promise((resolve, reject) => {
+    const s = io(sUrl, { transports: ['websocket'], timeout: 6000, auth: ownerId ? { ownerId } : undefined });
+    s.on('connect', () => resolve(s));
+    s.on('connect_error', reject);
+    setTimeout(() => reject(new Error('s6 connect timeout')), 8000);
+  });
+  const emitResS6 = async (s: Socket, ev: string, payload: unknown, resEv: string) => {
+    const p = once(s, resEv, 4000);
+    s.emit(ev, payload);
+    return await p as Record<string, unknown> | null;
+  };
+  const killS6 = async (child: ReturnType<typeof spawn>) => {
+    try { child.kill('SIGTERM'); } catch { /* gone */ }
+    await wait(700);
+    try { if (child.exitCode === null) child.kill('SIGKILL'); } catch { /* gone */ }
+  };
+  const waitForS6 = async (pred: () => boolean, ms = 6000): Promise<boolean> => {
+    const t0 = Date.now();
+    while (Date.now() - t0 < ms) { if (pred()) return true; await wait(100); }
+    return pred();
+  };
+  const healthOf = async (sUrl: string) => (await (await fetch(new URL('/health', sUrl))).json()) as { ok: boolean; rooms: number };
+  const stamp = Date.now().toString(36);
+
+  // Server A: approved-cap accounting at approval time, per-owner pending
+  // slots, admin purge/delete, room cap + repeated-create orphan fix.
+  {
+    const srv = await spawnS6({
+      ADMIN_TOKEN: 's6-admin-token', APEX_MAX_TRACKS: '2', APEX_MAX_TRACKS_TOTAL: '50',
+      APEX_MAX_TRACKS_PER_OWNER: '2', APEX_MAX_ROOMS: '3',
+      APEX_IP_PUBLISH_PER_MIN: '1000', APEX_IP_ROOM_PER_MIN: '1000',
+    });
+    check('s6 server A (registry/room caps) starts', srv.up);
+    const socks: Socket[] = [];
+    try {
+      if (srv.up) {
+        const ownA = await connectS6(srv.sUrl, 's6-owner-a');
+        const ownB = await connectS6(srv.sUrl, 's6-owner-b');
+        const adm = await connectS6(srv.sUrl, 's6-admin-token');
+        socks.push(ownA, ownB, adm);
+        let admList: S6Entry[] = [];
+        adm.on('published-tracks', (l: S6Entry[]) => { admList = Array.isArray(l) ? l : []; });
+        await wait(500);
+        const t1 = `s6-a1-${stamp}`, t2 = `s6-a2-${stamp}`, t3 = `s6-a3-${stamp}`, tB = `s6-b1-${stamp}`;
+        const pubA1 = await emitResS6(ownA, 'publish-track', { track: { ...baseS6, id: t1, name: 'S6 A1' } }, 'publish-result');
+        const pubA2 = await emitResS6(ownA, 'publish-track', { track: { ...baseS6, id: t2, name: 'S6 A2' } }, 'publish-result');
+        check('s6: owner publishes 2 pending within per-owner cap', pubA1?.ok === true && pubA2?.ok === true, JSON.stringify([pubA1, pubA2]));
+        const pubA3Full = await emitResS6(ownA, 'publish-track', { track: { ...baseS6, id: t3, name: 'S6 A3' } }, 'publish-result');
+        check('s6: 3rd new track from same owner rejected by per-owner cap', pubA3Full?.ok === false && /too many/.test(String(pubA3Full?.error ?? '')), JSON.stringify(pubA3Full));
+        const pubB = await emitResS6(ownB, 'publish-track', { track: { ...baseS6, id: tB, name: 'S6 B1' } }, 'publish-result');
+        check('s6: other owner pending publish unaffected by A’s pending junk', pubB?.ok === true && pubB?.status === 'pending', JSON.stringify(pubB));
+        const apB = await emitResS6(adm, 'moderate-track', { id: tB, action: 'approve' }, 'moderate-result');
+        const ap1 = await emitResS6(adm, 'moderate-track', { id: t1, action: 'approve' }, 'moderate-result');
+        check('s6: admin approves up to the approved cap (2)', apB?.ok === true && ap1?.ok === true, JSON.stringify([apB, ap1]));
+        const ap2 = await emitResS6(adm, 'moderate-track', { id: t2, action: 'approve' }, 'moderate-result');
+        check('s6: approving past the approved cap rejected, track stays pending',
+          ap2?.ok === false && /Approved-track limit/.test(String(ap2?.error ?? '')), JSON.stringify(ap2));
+        const purgeNo = await emitResS6(ownA, 'moderate-track', { id: t2, action: 'purge' }, 'moderate-result');
+        check('s6: non-admin purge rejected', purgeNo?.ok === false, JSON.stringify(purgeNo));
+        const purgeOk = await emitResS6(adm, 'moderate-track', { id: t2, action: 'purge' }, 'moderate-result');
+        check('s6: admin purge removes pending junk permanently',
+          purgeOk?.ok === true && purgeOk?.status === 'purged'
+          && await waitForS6(() => !admList.some((e) => e.def.id === t2)), JSON.stringify(purgeOk));
+        const pubA3 = await emitResS6(ownA, 'publish-track', { track: { ...baseS6, id: t3, name: 'S6 A3' } }, 'publish-result');
+        check('s6: after purge, owner can publish again (per-owner slot freed; no deadlock)', pubA3?.ok === true && pubA3?.status === 'pending', JSON.stringify(pubA3));
+        adm.emit('delete-track', { id: tB }); // admin may delete another owner's track
+        check('s6: admin delete-track frees an approved slot', await waitForS6(() => !admList.some((e) => e.def.id === tB)));
+        const ap3 = await emitResS6(adm, 'moderate-track', { id: t3, action: 'approve' }, 'moderate-result');
+        check('s6: approval succeeds once a slot is freed', ap3?.ok === true && ap3?.status === 'approved', JSON.stringify(ap3));
+
+        // Room admission: repeated create-room must not orphan the first
+        // lobby, and the global room cap must reject beyond MAX_ROOMS.
+        const createOn = async (s: Socket) => {
+          const p = once(s, 'room-created', 4000);
+          s.emit('create-room', { name: 'S6Room', levels: [0, 0, 0, 0] });
+          return await p as { code: string } | null;
+        };
+        const host = await connectS6(srv.sUrl, 's6-host');
+        socks.push(host);
+        const c1 = await createOn(host);
+        const c2 = await createOn(host); // same socket, second lobby
+        const roomsAfterRepeat = (await healthOf(srv.sUrl)).rooms;
+        check('s6: repeated create-room leaves exactly one room (no orphan lobby)',
+          !!c1?.code && !!c2?.code && c1.code !== c2.code && roomsAfterRepeat === 1,
+          `c1=${c1?.code} c2=${c2?.code} rooms=${roomsAfterRepeat}`);
+        const fill1 = await connectS6(srv.sUrl, 's6-fill-1');
+        const fill2 = await connectS6(srv.sUrl, 's6-fill-2');
+        socks.push(fill1, fill2);
+        await createOn(fill1);
+        await createOn(fill2);
+        const late = await connectS6(srv.sUrl, 's6-late');
+        socks.push(late);
+        const fullErrP = once(late, 'error-msg', 4000);
+        late.emit('create-room', { name: 'Late', levels: [0, 0, 0, 0] });
+        const fullErr = await fullErrP as string | null;
+        const roomsAtCap = (await healthOf(srv.sUrl)).rooms;
+        check('s6: global room cap rejects creation beyond MAX_ROOMS',
+          typeof fullErr === 'string' && /Server is full/.test(fullErr) && roomsAtCap === 3,
+          `err=${String(fullErr)} rooms=${roomsAtCap}`);
+      }
+    } finally {
+      for (const s of socks) { try { s.disconnect(); } catch { /* gone */ } }
+      await killS6(srv.child);
+      rmSync(srv.dir, { recursive: true, force: true });
+    }
+  }
+
+  // Server B: per-IP socket cap + per-IP publish budget (fresh socket and
+  // fresh self-minted ownerId per attempt must NOT reset either).
+  {
+    const srv = await spawnS6({
+      ADMIN_TOKEN: 's6b-admin-token', APEX_MAX_SOCKETS_PER_IP: '3',
+      APEX_IP_PUBLISH_PER_MIN: '3', APEX_MAX_TRACKS_TOTAL: '50', APEX_MAX_TRACKS_PER_OWNER: '50',
+    });
+    check('s6 server B (per-IP limits) starts', srv.up);
+    const held: Socket[] = [];
+    try {
+      if (srv.up) {
+        for (let i = 0; i < 3; i++) held.push(await connectS6(srv.sUrl, `s6b-held-${i}`));
+        let fourthRejected = false;
+        try {
+          const s4 = await connectS6(srv.sUrl, 's6b-held-3');
+          s4.disconnect();
+        } catch { fourthRejected = true; }
+        check('s6: per-IP socket cap rejects the 4th concurrent connection from one IP', fourthRejected);
+        held[1].disconnect();
+        held[2].disconnect();
+        await wait(500); // let the server release those slots
+        let lastOk: Record<string, unknown> | null = null;
+        for (let i = 0; i < 3; i++) {
+          const s = await connectS6(srv.sUrl, `s6b-pub-owner-${i}`);
+          lastOk = await emitResS6(s, 'publish-track', { track: { ...baseS6, id: `s6b-pub-${i}-${stamp}`, name: `S6B Pub ${i}` } }, 'publish-result');
+          s.disconnect();
+          await wait(250);
+        }
+        check('s6: 3 publishes accepted within per-IP budget', lastOk?.ok === true, JSON.stringify(lastOk));
+        const s5 = await connectS6(srv.sUrl, 's6b-pub-owner-fresh');
+        held.push(s5);
+        const over = await emitResS6(s5, 'publish-track', { track: { ...baseS6, id: `s6b-pub-over-${stamp}`, name: 'S6B Over' } }, 'publish-result');
+        check('s6: per-IP publish budget blocks a fresh socket+identity from the same IP',
+          over?.ok === false && /too fast/.test(String(over?.error ?? '')), JSON.stringify(over));
+      }
+    } finally {
+      for (const s of held) { try { s.disconnect(); } catch { /* gone */ } }
+      await killS6(srv.child);
+      rmSync(srv.dir, { recursive: true, force: true });
+    }
+  }
+
+  // Server C1: corrupt main file at boot → quarantined (preserved), server
+  // still serves, new writes land in a fresh valid main file.
+  {
+    const srv = await spawnS6({ ADMIN_TOKEN: 's6c-admin-token' }, (dir) => {
+      writeFileSync(join(dir, 'published-tracks.json'), '{not json');
+    });
+    check('s6 server C1 (corrupt main) starts', srv.up);
+    try {
+      if (srv.up) {
+        const s = await connectS6(srv.sUrl, 's6c-owner');
+        const pub = await emitResS6(s, 'publish-track', { track: { ...baseS6, id: `s6c-pub-${stamp}`, name: 'S6C Pub' } }, 'publish-result');
+        check('s6: publish works after corrupt-file boot', pub?.ok === true, JSON.stringify(pub));
+        await wait(900); // debounced serialized write lands
+        const files = readdirSync(srv.dir);
+        const quarantined = files.find((f) => f.includes('.corrupt-'));
+        check('s6: corrupt file quarantined byte-for-byte, never silently overwritten',
+          !!quarantined && readFileSync(join(srv.dir, quarantined), 'utf8') === '{not json', files.join(','));
+        const main = JSON.parse(readFileSync(join(srv.dir, 'published-tracks.json'), 'utf8')) as unknown[];
+        check('s6: fresh main registry is valid JSON with the new track', Array.isArray(main) && main.length === 1);
+        s.disconnect();
+      }
+    } finally {
+      await killS6(srv.child);
+      rmSync(srv.dir, { recursive: true, force: true });
+    }
+  }
+
+  // Server C2: corrupt main + valid last-good .bak → recovers from .bak.
+  {
+    const bakDef = { ...structuredClone(officialTracks()[0]), id: `s6c-bak-${stamp}`, name: 'Bak Track' };
+    const srv = await spawnS6({ ADMIN_TOKEN: 's6c-admin-token' }, (dir) => {
+      writeFileSync(join(dir, 'published-tracks.json'), 'garbage!!');
+      writeFileSync(join(dir, 'published-tracks.json.bak'),
+        JSON.stringify([{ def: bakDef, ownerHash: 's6c-bak-owner', plays: 3, publishedAt: 123456789 }]));
+    });
+    check('s6 server C2 (corrupt main + valid .bak) starts', srv.up);
+    try {
+      if (srv.up) {
+        const s = await connectS6(srv.sUrl, 's6c-viewer');
+        let list: S6Entry[] = [];
+        s.on('published-tracks', (l: S6Entry[]) => { list = Array.isArray(l) ? l : []; });
+        check('s6: registry recovered from last-good .bak when main is corrupt',
+          await waitForS6(() => list.some((e) => e.def.id === bakDef.id && e.status === 'approved')));
+        const files = readdirSync(srv.dir);
+        check('s6: corrupt main quarantined in .bak-recovery boot too', files.some((f) => f.includes('.corrupt-')), files.join(','));
+        s.disconnect();
+      }
+    } finally {
+      await killS6(srv.child);
+      rmSync(srv.dir, { recursive: true, force: true });
+    }
+  }
+}
 
 a.disconnect();
 b.disconnect();
