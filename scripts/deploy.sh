@@ -7,8 +7,9 @@
 # What it does:
 #   1. git pull --ff-only (refuses to clobber a dirty tree unless ALLOW_DIRTY=1)
 #   2. npm ci && npm run build      (client connects to same-origin /socket.io/)
-#   3. Publishes dist/ into <webroot>/<APP_PATH>/ (previous release kept for rollback)
-#   4. Runs the authoritative game server as a systemd service on 127.0.0.1:$GAME_PORT
+#   3. Runs the authoritative game server as a systemd service on 127.0.0.1:$GAME_PORT
+#      and health-checks it (/health) BEFORE publishing anything
+#   4. Publishes dist/ into <webroot>/<APP_PATH>/ (previous release kept for rollback)
 #   5. Configures the detected web server (Apache or Nginx): serves the static
 #      site at https://$DOMAIN/$APP_PATH/ and proxies /socket.io/ to the game
 #      server. Obtains a Let's Encrypt cert via certbot (webroot) unless one
@@ -20,7 +21,10 @@
 #   BRANCH          git branch to deploy              (default: main)
 #   GAME_PORT       game server port                  (default: 3001)
 #   GAME_HOST       game server bind/proxy target     (default: 127.0.0.1)
-#   ADMIN_TOKEN     secret shared by admin clients (default: unset = no admins)
+#   ADMIN_TOKEN     secret shared by admin clients (default: unset = keep the
+#                   operator-installed file below; no file = no admins)
+#   ADMIN_ENV_FILE  root-only env file for the secret, OUTSIDE the repo
+#                   (default: /etc/apexslots/apexslots.env, installed 0600)
 #   SERVER          auto|apache|nginx                 (default: auto = running server)
 #   CERTBOT_EMAIL   email for certbot                  (default: register without email)
 #   ALLOW_DIRTY=1   deploy the working tree as-is, skip pull (for testing WIP)
@@ -37,6 +41,7 @@ BRANCH="${BRANCH:-main}"
 GAME_PORT="${GAME_PORT:-3001}"
 GAME_HOST="${GAME_HOST:-127.0.0.1}"
 ADMIN_TOKEN="${ADMIN_TOKEN:-}"
+ADMIN_ENV_FILE="${ADMIN_ENV_FILE:-/etc/apexslots/apexslots.env}"
 SERVER_MODE="${SERVER:-auto}"
 CERTBOT_EMAIL="${CERTBOT_EMAIL:-}"
 ALLOW_DIRTY="${ALLOW_DIRTY:-0}"
@@ -48,7 +53,7 @@ warn() { printf '[deploy] WARNING: %s\n' "$*" >&2; }
 die()  { printf '[deploy] ERROR: %s\n' "$*" >&2; exit 1; }
 
 usage() {
-  sed -n '2,30p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  awk 'NR >= 2 && /^set -euo pipefail$/{exit} NR >= 2' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 while [ $# -gt 0 ]; do
@@ -77,6 +82,27 @@ export GAME_PORT
 cd "$REPO_DIR"
 
 run() { if [ "$DRY_RUN" = 1 ]; then log "(dry-run) $*"; else "$@"; fi; }
+
+# Secret hygiene for dry-run artifacts: the systemd unit no longer embeds
+# ADMIN_TOKEN at all, but scrub deploy-out/ literally anyway (belt and
+# braces) so a preview tree can never carry the live token into the repo.
+redact_literal() { # $1 = file, $2 = literal secret
+  [ -n "$2" ] || return 0
+  local tmp; tmp="$(mktemp)"
+  # Secret via ENVIRON (not awk -v, which interprets backslash escapes).
+  APEX_REDACT_SECRET="$2" awk '
+    BEGIN { secret = ENVIRON["APEX_REDACT_SECRET"]; repl = "<redacted>" }
+    { line = $0; out = ""
+      while ((i = index(line, secret)) > 0) { out = out substr(line, 1, i - 1) repl; line = substr(line, i + length(secret)) }
+      print out line }' "$1" > "$tmp" && mv "$tmp" "$1"
+}
+scrub_out_dir() {
+  [ "$DRY_RUN" = 1 ] && [ -n "$ADMIN_TOKEN" ] || return 0
+  [ -d "$OUT_DIR" ] || return 0
+  local f
+  while IFS= read -r f; do redact_literal "$f" "$ADMIN_TOKEN"; done \
+    < <(grep -rlF -- "$ADMIN_TOKEN" "$OUT_DIR" 2>/dev/null || true)
+}
 SUDO=""
 resolve_sudo() {
   [ "$DRY_RUN" = 1 ] && return 0
@@ -125,6 +151,12 @@ git_update() {
 install_and_build() {
   command -v node >/dev/null || die "node not found (expected on PATH for the service user too)"
   command -v npm  >/dev/null || die "npm not found"
+  # Node is pinned (package.json engines + .nvmrc, used by CI): warn loudly
+  # off-range instead of silently deploying on an untested runtime.
+  case "$(node -v)" in
+    v22.*|v24.*) ;;
+    *) warn "node $(node -v) is outside the pinned range (.nvmrc: 24; engines: ^22.12 || ^24) — use a pinned LTS" ;;
+  esac
   if [ "$SKIP_INSTALL" = 0 ]; then log "npm ci"; npm ci || die "npm ci failed"; fi
   if [ "$SKIP_BUILD" = 0 ]; then
     # The built client connects to SOCKET_URL='/' by default, i.e. same-origin
@@ -220,13 +252,14 @@ publish_dist() {
 }
 
 # ── 6. game server service ──────────────────────────────────────────────────
-write_systemd_unit() { # $1 = output path
-  local owner node tsx
+write_systemd_unit() { # $1 = output path — carries NO secret (EnvironmentFile below)
+  local owner node tsx trust_env=""
   owner="$(stat -c %U "$REPO_DIR" 2>/dev/null || id -un)"
   node="$(command -v node)"
   tsx="$REPO_DIR/node_modules/tsx/dist/cli.mjs"
-  local admin_env=""
-  if [ -n "$ADMIN_TOKEN" ]; then admin_env="Environment=ADMIN_TOKEN=$ADMIN_TOKEN"; fi
+  # X-Forwarded-For is trusted only when the game server binds loopback
+  # behind the local reverse proxy (deploy.sh configures that proxy).
+  case "$GAME_HOST" in 127.0.0.1|localhost|::1) trust_env="Environment=APEX_TRUST_PROXY=1" ;; esac
   cat > "$1" <<EOF
 [Unit]
 Description=Apex Slots authoritative game server
@@ -238,7 +271,9 @@ User=$owner
 WorkingDirectory=$REPO_DIR
 Environment=PORT=$GAME_PORT
 Environment=HOST=$GAME_HOST
-$admin_env
+Environment=APEX_DATA_DIR=$REPO_DIR/server-data
+$trust_env
+EnvironmentFile=-$ADMIN_ENV_FILE
 ExecStart=$node $tsx $REPO_DIR/server/server.ts
 Restart=on-failure
 RestartSec=3
@@ -248,14 +283,46 @@ WantedBy=multi-user.target
 EOF
 }
 
+install_admin_env_file() {
+  # The token lives ONLY in a root-only file outside the repo (0600). The
+  # installed unit references it via EnvironmentFile and carries no secret;
+  # dry-run writes a redacted example, never the live value.
+  if [ -z "$ADMIN_TOKEN" ]; then
+    log "no ADMIN_TOKEN supplied at deploy time — keeping any existing $ADMIN_ENV_FILE (operator-managed); admins stay disabled if it is absent"
+    return 0
+  fi
+  if [ "$DRY_RUN" = 1 ]; then
+    mkdir -p "$OUT_DIR"
+    printf '# Apex Slots admin secret — install on the host as %s (0600, root). Never commit the real value.\nADMIN_TOKEN=<redacted>\n' "$ADMIN_ENV_FILE" > "$OUT_DIR/apexslots.env.example"
+    log "(dry-run) ADMIN_TOKEN would be installed root-only (0600) at $ADMIN_ENV_FILE; redacted example at $OUT_DIR/apexslots.env.example"
+    return 0
+  fi
+  $SUDO mkdir -p "$(dirname "$ADMIN_ENV_FILE")"
+  local tmp; tmp="$(mktemp)"
+  printf 'ADMIN_TOKEN=%s\n' "$ADMIN_TOKEN" > "$tmp"
+  $SUDO install -m 0600 "$tmp" "$ADMIN_ENV_FILE"
+  rm -f "$tmp"
+  log "ADMIN_TOKEN installed root-only (0600) at $ADMIN_ENV_FILE (the systemd unit carries no secret)"
+}
+
 install_game_service() {
   local unit=/etc/systemd/system/apexslots.service tmp
+  install_admin_env_file
   tmp="$(mktemp)"; write_systemd_unit "$tmp"
   if [ "$DRY_RUN" = 1 ]; then
     mkdir -p "$OUT_DIR/systemd"; cp "$tmp" "$OUT_DIR/systemd/apexslots.service"
     log "(dry-run) game server unit written to $OUT_DIR/systemd/apexslots.service"; rm -f "$tmp"; return 0
   fi
   if command -v systemctl >/dev/null && [ -d /run/systemd/system ]; then
+    # Back up the previous unit first (0600: a pre-Session-6 unit may still
+    # carry an inlined ADMIN_TOKEN — rollback material, root-only).
+    if [ -f "$unit" ]; then
+      local bakdir=/var/backups/apexslots bak
+      $SUDO mkdir -p "$bakdir"; $SUDO chmod 0700 "$bakdir"
+      bak="$bakdir/apexslots.service.bak.$(date +%s)"
+      $SUDO cp -a "$unit" "$bak" && $SUDO chmod 0600 "$bak" || warn "could not back up previous unit $unit"
+      log "previous systemd unit backed up to $bak (rollback: install it back and restart apexslots)"
+    fi
     $SUDO install -m 0644 "$tmp" "$unit"
     $SUDO systemctl daemon-reload
     $SUDO systemctl enable --now apexslots.service 2>/dev/null || $SUDO systemctl enable --now apexslots.service
@@ -266,7 +333,10 @@ install_game_service() {
     local pidfile="$REPO_DIR/.deploy-backup/apexslots.pid"
     mkdir -p "$(dirname "$pidfile")"
     [ -f "$pidfile" ] && kill "$(cat "$pidfile")" 2>/dev/null || true
-    (cd "$REPO_DIR" && HOST="$GAME_HOST" PORT="$GAME_PORT" ${ADMIN_TOKEN:+ADMIN_TOKEN="$ADMIN_TOKEN"} nohup npm run server >"$REPO_DIR/.deploy-backup/apexslots.log" 2>&1 & echo $! > "$pidfile")
+    (cd "$REPO_DIR" && export HOST="$GAME_HOST" PORT="$GAME_PORT" APEX_DATA_DIR="$REPO_DIR/server-data" \
+       && if [ -r "$ADMIN_ENV_FILE" ]; then set -a; . "$ADMIN_ENV_FILE"; set +a; \
+          elif [ -n "$ADMIN_TOKEN" ]; then export ADMIN_TOKEN="$ADMIN_TOKEN"; fi \
+       && nohup npm run server >"$REPO_DIR/.deploy-backup/apexslots.log" 2>&1 & echo $! > "$pidfile")
     log "game server started in background (pid $(cat "$pidfile")), log: .deploy-backup/apexslots.log"
   fi
   rm -f "$tmp"
@@ -550,21 +620,24 @@ apply_nginx() {
 verify() {
   [ "$DRY_RUN" = 1 ] && { log "(dry-run) skipping live verification"; return 0; }
   wait_for_health
-  local scheme=80 port=80
+  # Bug fixed in Session 6: this used to be "http${scheme:+s}" with scheme
+  # holding a port number — always non-empty, so always https, and no-cert
+  # (plain HTTP) deploys could never verify. scheme/port now track have_cert.
+  local scheme=http port=80
   have_cert && { scheme=https; port=443; }
   local site_ok=0
-  if curl -s --resolve "$DOMAIN:$port:127.0.0.1" -o /dev/null -w '%{http_code}' "http${scheme:+s}://$DOMAIN/$APP_PATH/" 2>/dev/null | grep -q '^200$' \
-     || curl -sk --resolve "$DOMAIN:$port:127.0.0.1" "http${scheme:+s}://$DOMAIN/$APP_PATH/" 2>/dev/null | grep -q 'id="root"'; then
+  if curl -s --resolve "$DOMAIN:$port:127.0.0.1" -o /dev/null -w '%{http_code}' "$scheme://$DOMAIN/$APP_PATH/" 2>/dev/null | grep -q '^200$' \
+     || curl -sk --resolve "$DOMAIN:$port:127.0.0.1" "$scheme://$DOMAIN/$APP_PATH/" 2>/dev/null | grep -q 'id="root"'; then
     site_ok=1
-    log "site answers at http${scheme:+s}://$DOMAIN/$APP_PATH/"
+    log "site answers at $scheme://$DOMAIN/$APP_PATH/"
   else
-    warn "could not verify http${scheme:+s}://$DOMAIN/$APP_PATH/ locally (--resolve to 127.0.0.1 failed) — check DNS/firewall, then open the URL in a browser"
+    warn "could not verify $scheme://$DOMAIN/$APP_PATH/ locally (--resolve to 127.0.0.1 failed) — check DNS/firewall, then open the URL in a browser"
   fi
   # The proxy is the part that silently breaks (wrong server block wins → nginx
   # 404 while the static site still serves fine), so probe it explicitly: a
   # real Socket.io polling handshake returns a session id.
-  if curl -sk --resolve "$DOMAIN:$port:127.0.0.1" "http${scheme:+s}://$DOMAIN/socket.io/?EIO=4&transport=polling" 2>/dev/null | grep -q '"sid"'; then
-    log "socket.io answers through the proxy at http${scheme:+s}://$DOMAIN/socket.io/"
+  if curl -sk --resolve "$DOMAIN:$port:127.0.0.1" "$scheme://$DOMAIN/socket.io/?EIO=4&transport=polling" 2>/dev/null | grep -q '"sid"'; then
+    log "socket.io answers through the proxy at $scheme://$DOMAIN/socket.io/"
   elif [ "$site_ok" = 1 ]; then
     die "site serves but /socket.io/ does not reach the game server through the proxy — check which server block actually wins: sudo nginx -T | grep -nE 'listen|server_name|apexslots' (the snippet must be included in the :443 (or serving) block for $DOMAIN)"
   else
@@ -584,9 +657,18 @@ main() {
   detect_docroot
   PUBLISH_DIR="$DOCROOT/$APP_PATH"
   obtain_cert
-  publish_dist
+  # Game server FIRST (Session 6): install + health-check it before the
+  # static site is swapped. A broken server fails the deploy here and the
+  # previously published dist keeps serving untouched.
   install_game_service
+  if [ "$DRY_RUN" = 1 ]; then
+    log "(dry-run) would health-check http://$GAME_HOST:$GAME_PORT/health before publishing dist"
+  else
+    wait_for_health
+  fi
+  publish_dist
   if [ "$SERVER" = apache ]; then apply_apache; else apply_nginx; fi
+  scrub_out_dir # dry-run artifacts must be secret-free (see redact_literal)
   verify
   if have_cert; then
     log "DONE — public testing URL: https://$DOMAIN/$APP_PATH/"

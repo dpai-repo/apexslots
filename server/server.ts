@@ -250,6 +250,7 @@ const DATA_DIR = process.env.APEX_DATA_DIR
 const DATA_FILE = join(DATA_DIR, 'published-tracks.json');
 const BAK_FILE = `${DATA_FILE}.bak`;
 let saveBlocked = false; // set only when a corrupt file could not be quarantined: saves then refuse to overwrite it
+let serverReady = false; // readiness (/health): true only after the registry load settled without blocking saves
 
 function tokenHash(v: unknown): string | null {
   if (typeof v !== 'string' || v.length < 8 || v.length > 128) return null;
@@ -444,6 +445,8 @@ async function flushSaveAsync(): Promise<void> {
   await saveChain;
 }
 loadRegistry();
+serverReady = !saveBlocked;
+if (!serverReady) console.error('[apexslots] NOT READY: /health will report 503 until the registry save blockage above is resolved by an operator');
 
 function computePublishedListFor(ownerHash: string | null, isAdmin = false) {
   // Personalised visibility: everyone sees approved tracks; owners also see
@@ -591,7 +594,21 @@ function freshTrackId(): string {
 }
 
 const httpServer = createServer((req, res) => {
-  if (req.url === '/health') { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ ok: true, rooms: rooms.size })); return; }
+  const path = (req.url ?? '').split('?')[0];
+  if (path === '/health') {
+    // Readiness-aware (Session 6): 200 only once the registry load has
+    // settled and saves are not blocked; a quarantined-but-unrecoverable
+    // registry answers 503 so deploys/load balancers stop routing here
+    // instead of falsely reporting healthy. Live counts aid operators.
+    const body = {
+      ok: serverReady, ready: serverReady,
+      rooms: rooms.size, sockets: io.sockets.sockets.size, tracks: registry.size,
+      ...(serverReady ? {} : { reason: 'registry-unavailable' }),
+    };
+    res.writeHead(serverReady ? 200 : 503, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(body));
+    return;
+  }
   res.writeHead(404); res.end();
 });
 const io = new Server(httpServer, { cors: { origin: '*' }, maxHttpBufferSize: 256_000 });

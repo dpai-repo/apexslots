@@ -173,9 +173,12 @@ which every player sees it as a community track. Re-publishing your own
 track bumps its version and sends it back to `pending` for another look;
 rejected/hidden tracks likewise stay visible only to their owner (with a
 status chip in the Hub). Operators enable moderation by setting the
-`ADMIN_TOKEN` env var on the server (`ADMIN_TOKEN=… npm run server`); a
+`ADMIN_TOKEN` env var on the server (`ADMIN_TOKEN=… npm run server`; the
+deployed systemd service reads it from a root-only `EnvironmentFile` under
+`/etc/apexslots/`, installed `0600` by `scripts/deploy.sh` — the unit
+itself carries no secret); a
 client that presents that token as its handshake `ownerId` is the admin and
-gets Approve / Reject / Hide / Unhide controls in the Hub (unset env = no
+gets Approve / Reject / Hide / Unhide / Purge controls in the Hub (unset env = no
 admins, everything else unaffected). Ownership is a per-install token
 presented in the socket handshake and stored server-side as a hash, never
 broadcast; only the owner can delete their tracks (legacy registry entries

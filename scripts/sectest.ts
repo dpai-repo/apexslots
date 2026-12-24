@@ -875,6 +875,37 @@ check('host rematch resets room to lobby', !!fLobby && fLobby.code === finCreate
       rmSync(srv.dir, { recursive: true, force: true });
     }
   }
+
+  // Server D: corrupt main in a READ-ONLY data dir → quarantine fails →
+  // saves blocked → /health is readiness-aware (503), corrupt file intact.
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'apexslots-s6d-'));
+    writeFileSync(join(dir, 'published-tracks.json'), '{not json');
+    chmodSync(dir, 0o555);
+    const port = 20000 + Math.floor(Math.random() * 20000);
+    const sUrl = `http://127.0.0.1:${port}`;
+    const child = spawn(join(rootS6, 'node_modules', '.bin', 'tsx'), [join(rootS6, 'server', 'server.ts')],
+      { cwd: rootS6, env: { ...process.env, PORT: String(port), APEX_DATA_DIR: dir, ADMIN_TOKEN: 's6d-admin-token' }, stdio: 'ignore' });
+    try {
+      let status = 0;
+      let body: { ready?: boolean } = {};
+      for (let i = 0; i < 50 && !status; i++) {
+        try {
+          const r = await fetch(new URL('/health', sUrl));
+          status = r.status;
+          body = await r.json() as { ready?: boolean };
+        } catch { await wait(200); }
+      }
+      check('s6: unquarantinable corrupt registry → /health 503 readiness-aware',
+        status === 503 && body.ready === false, `status=${status} body=${JSON.stringify(body)}`);
+      check('s6: corrupt file left intact when quarantine is impossible',
+        readFileSync(join(dir, 'published-tracks.json'), 'utf8') === '{not json');
+    } finally {
+      await killS6(child);
+      try { chmodSync(dir, 0o755); } catch { /* already gone */ }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
 }
 
 a.disconnect();
