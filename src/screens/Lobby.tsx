@@ -65,7 +65,10 @@ export default function Lobby(props: Props) {
   const mySlotRef = useRef<number | null>(null);
 
   useEffect(() => {
-    const socket = props.existingSocket ?? io(SOCKET_URL, { transports: ['websocket', 'polling'], timeout: 6000, auth: { ownerId: props.save.ownerId, adminToken: props.save.adminToken || undefined } });
+    // Phase 6: gameplay sockets carry ONLY the personal ownerId identity — no
+    // admin capability is used here, so the adminToken credential is not sent
+    // (it belongs to TrackHub/Editor publishing/moderation sockets only).
+    const socket = props.existingSocket ?? io(SOCKET_URL, { transports: ['websocket', 'polling'], timeout: 6000, auth: { ownerId: props.save.ownerId } });
     socketRef.current = socket;
     if (props.existingSocket) {
       setStatus(socket.connected ? 'online' : 'connecting');

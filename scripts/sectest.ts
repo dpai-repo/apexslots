@@ -1877,6 +1877,7 @@ check('host rematch resets room to lobby', !!fLobby && fLobby.code === finCreate
 // B) spectating-tab no-kick + pure spectator keeps channel.
 // C) multi-seat rejoin discriminator resumes the intended car.
 // D) post-rematch reconnect lands in the new race (roomState signal).
+// E) gameplay needs no adminToken.
 {
   const rootP6 = join(dirname(fileURLToPath(import.meta.url)), '..');
   const spawnP6 = async (extra: Record<string, string>) => {
@@ -2150,6 +2151,20 @@ check('host rematch resets room to lobby', !!fLobby && fLobby.code === finCreate
       JSON.stringify({ gRej, roomState: gStart?.roomState, gSnaps }));
     H.disconnect(); G2.disconnect();
     await wait(200);
+  }
+
+  // E) Gameplay needs no adminToken: an ownerId-only socket races fine and is
+  //    not admin (the credential belongs to TrackHub/Editor sockets only).
+  {
+    const s = await connect('p6e-gamer'); // connect() sends ownerId only, no adminToken
+    s.emit('create-room', { name: 'P6E', levels: [0, 0, 0, 0] });
+    const c = await once(s, 'room-created') as { code: string } | null;
+    check('p6 E: gameplay works with ownerId only (no adminToken needed)', !!c?.code);
+    const modP = once(s, 'moderate-result', 3000);
+    s.emit('moderate-track', { id: 'whatever', action: 'approve' });
+    const mod = await modP as { ok: boolean } | null;
+    check('p6 E: gameplay ownerId-only socket is not admin', mod?.ok === false, JSON.stringify(mod));
+    s.disconnect();
   }
 }
 
