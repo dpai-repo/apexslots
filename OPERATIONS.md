@@ -1,0 +1,123 @@
+# Operations checklist
+
+Actionable runbook for the deployment host. Detail and rationale live in
+`README.md` (Operations sections); this file is the checklists. The game
+server is `apexslots.service`, bound to `127.0.0.1:3001` behind the local
+proxy; data dir defaults to `<repo>/server-data` (`APEX_DATA_DIR` overrides,
+relative values resolve against the repo root).
+
+Run the rotation checklist with the companion script (Layer 1 automated with
+pass/fail detection; Layers 2–3 prompted where a human is required):
+
+```sh
+sudo bash scripts/ops-checklist.sh                 # full checklist, interactive
+sudo bash scripts/ops-checklist.sh --metadata-only # Layer 1 only (automation)
+```
+
+It never reads or prints the token; exit codes: 0 verified, 1 a check failed,
+2 incomplete (human steps skipped).
+
+**Secret rule:** the `ADMIN_TOKEN` value is never printed, pasted into chat,
+committed, or copied into artifacts. Verify by metadata and behavior only;
+record attestations without the value or its hash.
+
+---
+
+## Admin-token rotation — verification
+
+Rotation is an operator step. "Confirmed working" is layer 2; the gate is
+**verified** only when all three layers pass and layer 3 is recorded.
+
+### Layer 1 — host metadata (no secret exposed)
+
+- [ ] Env file is root-only, outside the repo:
+      `stat -c '%a %U %n' /etc/apexslots/apexslots.env` → `600 root`
+- [ ] Unit references it and carries **no** inline secret:
+      `grep -n ADMIN_TOKEN /etc/systemd/system/apexslots.service`
+      → only `EnvironmentFile=-/etc/apexslots/apexslots.env`,
+      never `Environment=ADMIN_TOKEN=…`
+- [ ] Service active and healthy:
+      `systemctl is-active apexslots.service` → `active`;
+      `curl -fsS http://127.0.0.1:3001/health` → `200`, `"ready":true`
+- [ ] A valid-length token actually loaded (server logs only when it didn't):
+      `journalctl -u apexslots.service -b | grep -c 'ADMIN_TOKEN unset/short'` → `0`
+- [ ] Repo/artifacts clean: `deploy-out/apexslots.env.example` is `<redacted>`;
+      no tracked file contains a literal token (fixtures/variables only)
+
+> Token must match `^[A-Za-z0-9-]{8,128}$` (`openssl rand -hex 32` qualifies);
+> a malformed/short token silently disables admin (the `unset/short` log).
+
+### Layer 2 — functional new/old test (operator browser)
+
+Admin is decided by `sha256(presented) === sha256(env ADMIN_TOKEN)`
+(`server/server.ts`), so rotation is proven when the new token matches and
+the old one no longer does. Set **`adminToken`**, never `ownerId`
+(console snippet: `README.md` admin-token section).
+
+- [ ] New token, admin profile: set `adminToken`, reload → Track Hub shows the
+      admin row (Approve / Reject / Hide / Unhide / Purge) on server tracks
+- [ ] Own tracks still `mine` under an **unchanged `ownerId`** (personal
+      publishing/seat identity preserved)
+- [ ] One real moderation action succeeds with the new token (e.g. approve a
+      pending track)
+- [ ] Old token, **separate** browser profile: set `adminToken` to the old
+      value, reload → **no** admin controls
+- [ ] If a legacy client had overwritten `ownerId` with the token: original
+      `ownerId` restored from the pre-change backup
+
+### Layer 3 — record the attestation
+
+- [ ] Add a row to the Rotation log below (date, host, results). No token
+      value, no token hash.
+
+### Rotation log
+
+| Date (UTC) | Host | L1 metadata | L2 new admin | L2 old rejected | ownerId intact | Operator |
+|---|---|---|---|---|---|---|
+| _yyyy-mm-dd_ | _hostname_ | pass/fail | pass/fail | pass/fail | yes/no | _name_ |
+
+---
+
+## Routine ops checks
+
+### Health
+
+- [ ] `curl -fsS http://127.0.0.1:3001/health` → `200`, `"ready":true`
+- `503 reason:"save-failing"` → a write is failing (disk/permissions/fsync);
+      writer retries every 2 s, recovers on next good write. Check disk space
+      and data-dir permissions.
+- `503 reason:"registry-unavailable"` → load blocked or quarantine failed;
+      inspect `server-data/` for `.corrupt-*` / `.invalid-*` files (preserved,
+      never auto-deleted).
+- `pendingValidation > 0` → loaded tracks still being geometry-checked
+      (async, ~15–16 s at the 2000-track cap); they're unavailable until done.
+      Officials race immediately. Normal shortly after boot.
+
+### Data-dir lock & pid
+
+- [ ] Exactly one server per data dir: `server-data/server.lock` holds the
+      live pid; a second server on the same dir **refuses to start**.
+- Stop/redeploy via the **real** pid: `kill -TERM "$(cat server-data/server.pid)"`
+      (npm/tsx wrapper pids don't reliably signal the server child). Clean
+      shutdown flushes the registry, then releases `server.lock` + `server.pid`.
+- Stale lock after a crash (dead pid) is taken over automatically on next boot.
+      If a boot refuses citing a *live* pid that isn't a server (pid reuse),
+      remove `server.lock` manually and restart.
+
+### Deploy / redeploy (`scripts/deploy.sh`)
+
+- [ ] Dry-run first: `sudo DRY_RUN=1 DOMAIN=… scripts/deploy.sh` — inspect
+      `deploy-out/` (no inline secret; redacted env example).
+- [ ] Live deploy health-checks the server **before** publishing dist; a dead
+      backend fails the deploy before the site swaps.
+- Previous unit backed up to `/var/backups/apexslots/` (0600); previous dist
+      kept at `.deploy-backup/prev` for rollback.
+- No-token deploy keeps any existing operator-managed env file (admins stay
+      disabled if absent). Supply `ADMIN_TOKEN=…` only on the host, never in CI.
+
+### Tests (before/after changes)
+
+- [ ] `npm run typecheck && npm run test:sim && npm run build`
+- [ ] With a live server: `npm run test:server`, `npx tsx scripts/socktest.ts`
+- [ ] `npm run test:soak` (self-spawns a throwaway server)
+- Editor latency spot-check: `npx tsx scripts/bench-editor-latency.ts`
