@@ -2447,6 +2447,204 @@ check('host rematch resets room to lobby', !!fLobby && fLobby.code === finCreate
   }
 }
 
+// ── Phase 8: reconnect robustness — revival completeness, discriminator
+// completeness, half-open wording, deploy pid identity ──
+// Dense reconnect sections run on ISOLATED throwaway servers with raised
+// rejoin/join budgets (Phase 8E): the main test server's shared 30/min per-IP
+// rejoin bucket made these timing-sensitive under load.
+{
+  const rootP8 = join(dirname(fileURLToPath(import.meta.url)), '..');
+  const spawnP8 = async (extra: Record<string, string> = {}) => {
+    const dir = mkdtempSync(join(tmpdir(), 'apexslots-p8-'));
+    const port = 20000 + Math.floor(Math.random() * 20000);
+    const sUrl = `http://127.0.0.1:${port}`;
+    const child = spawn(join(rootP8, 'node_modules', '.bin', 'tsx'), [join(rootP8, 'server', 'server.ts')],
+      { cwd: rootP8, env: { ...process.env, PORT: String(port), APEX_DATA_DIR: dir, ADMIN_TOKEN: 'p8-admin-token',
+        APEX_IP_REJOIN_PER_MIN: '1000', APEX_IP_JOIN_PER_MIN: '1000', ...extra }, stdio: 'ignore' });
+    let up = false;
+    for (let i = 0; i < 50 && !up; i++) {
+      try { up = (await fetch(new URL('/health', sUrl))).ok; } catch { /* not up yet */ }
+      if (!up) await wait(200);
+    }
+    return { dir, sUrl, child, up };
+  };
+  const connectP8 = (sUrl: string, ownerId: string | null): Promise<Socket> => new Promise((resolve, reject) => {
+    const s = io(sUrl, { transports: ['websocket'], timeout: 6000, auth: ownerId ? { ownerId } : undefined });
+    s.on('connect', () => resolve(s));
+    s.on('connect_error', reject);
+    setTimeout(() => reject(new Error('p8 connect timeout')), 8000);
+  });
+  const killP8 = async (child: ReturnType<typeof spawn>) => {
+    try { child.kill('SIGTERM'); } catch { /* gone */ }
+    await wait(700);
+    try { if (child.exitCode === null) child.kill('SIGKILL'); } catch { /* gone */ }
+  };
+
+  // A) Reconnect revival completeness: spectator rejoin into a RACING room
+  //    emits race-start (the revival signal); a mid-race drop spanning
+  //    rematch+start rejects the stale carId but a slot-only retry lands in
+  //    the new race; room-rejoined/replays carry the CURRENT hostId and a
+  //    newer finished generation is replayed in full.
+  {
+    const srv = await spawnP8();
+    check('p8 server A (reconnect revival) starts', srv.up);
+    const socks: Socket[] = [];
+    try {
+      if (srv.up) {
+        const H = await connectP8(srv.sUrl, 'p8-host');
+        const G = await connectP8(srv.sUrl, 'p8-guest');
+        socks.push(H, G);
+        H.emit('create-room', { name: 'P8Life', levels: [2, 2, 2, 2], laps: 1 });
+        const fc = await once(H, 'room-created') as { code: string } | null;
+        check('p8 A: lifecycle room created', !!fc?.code);
+        const code = fc!.code;
+        G.emit('join-room', { code, name: 'P8Guest', levels: [2, 2, 2, 2] });
+        await once(G, 'room-joined');
+        const aStartP = once(H, 'race-start', 6000);
+        H.emit('start-race');
+        const aStart = await aStartP as { carIds: string[] } | null;
+        const carIdsA = aStart!.carIds;
+        const gCarA = carIdsA[1];
+        check('p8 A: race A started with two cars', carIdsA.length === 2 && !!gCarA, JSON.stringify(carIdsA));
+
+        // A1: a spectator drops mid-race and rejoins the RACING room — it must
+        // get race-start (mySlot -1, roomState 'racing') like the join path,
+        // not just a snapshot stream a results-screen client cannot use.
+        const S = await connectP8(srv.sUrl, 'p8-spec');
+        socks.push(S);
+        const sJoinP = once(S, 'race-start', 5000);
+        S.emit('join-room', { code, name: 'P8Spec', levels: [0, 0, 0, 0] });
+        const sJoin = await sJoinP as { mySlot: number } | null;
+        check('p8 A1: spectator joined mid-race', sJoin?.mySlot === -1, JSON.stringify(sJoin));
+        S.disconnect();
+        await wait(400);
+        const S2 = await connectP8(srv.sUrl, 'p8-spec');
+        socks.push(S2);
+        const sRejP = once(S2, 'room-rejoined', 5000);
+        const sStartP = once(S2, 'race-start', 5000);
+        let sSnaps = 0;
+        S2.on('snapshot', () => { sSnaps++; });
+        S2.emit('rejoin-room', { code, spectator: true });
+        const [sRej, sStart] = await Promise.all([sRejP, sStartP]) as [{ spectating: boolean; mySlot: number } | null, { mySlot: number; roomState?: string } | null];
+        await wait(500);
+        check('p8 A1: spectator rejoin into RACING room emits race-start (mySlot -1, roomState racing) + snapshots',
+          sRej?.spectating === true && sRej?.mySlot === -1 && sStart?.mySlot === -1 && sStart?.roomState === 'racing' && sSnaps > 0,
+          JSON.stringify({ sRej, sStart, sSnaps }));
+        check('p8 A1: spectator rejoin never kicks the driver', H.connected && G.connected);
+        S2.disconnect();
+
+        // A2 setup: the guest drops MID-RACE (its client never sees the finish).
+        G.disconnect();
+        await wait(400);
+        console.log('  (p8 A: waiting ~35s for idle DNF finish of race A…)');
+        const finA = await once(H, 'race-finished', 90_000);
+        check('p8 A: race A finished while the guest was dropped', !!finA);
+
+        // A1: spectator rejoin into a FINISHED room mirrors the join path
+        // (race-start roomState 'finished' + the retained results replay).
+        const S3 = await connectP8(srv.sUrl, 'p8-spec');
+        socks.push(S3);
+        const s3StartP = once(S3, 'race-start', 5000);
+        const s3FinP = once(S3, 'race-finished', 5000);
+        S3.emit('rejoin-room', { code, spectator: true });
+        const [s3Start, s3Fin] = await Promise.all([s3StartP, s3FinP]) as [{ mySlot: number; roomState?: string } | null, { cars?: unknown[] } | null];
+        check('p8 A1: spectator rejoin into FINISHED room mirrors join path (race-start finished + replay)',
+          s3Start?.mySlot === -1 && s3Start?.roomState === 'finished' && Array.isArray(s3Fin?.cars) && s3Fin!.cars!.length === 2,
+          JSON.stringify({ s3Start, cars: s3Fin?.cars?.length }));
+        S3.disconnect();
+
+        // Rematch + start race B while the guest is still away.
+        const rAck = await new Promise<{ ok: boolean } | null>((res) => H.emit('rematch', res));
+        check('p8 A: host rematch ok', rAck?.ok === true, JSON.stringify(rAck));
+        const bStartP = once(H, 'race-start', 6000);
+        H.emit('start-race');
+        const bStart = await bStartP as { carIds: string[] } | null;
+        const carIdsB = bStart!.carIds;
+        check('p8 A: race B started with fresh carIds', carIdsB.length === 2 && carIdsB.every((id) => !carIdsA.includes(id)), JSON.stringify({ carIdsA, carIdsB }));
+
+        // A1: a results-screen spectator (dropped before the rematch) revives —
+        // its rejoin now carries the racing revival signal.
+        const S4 = await connectP8(srv.sUrl, 'p8-spec');
+        socks.push(S4);
+        const s4StartP = once(S4, 'race-start', 5000);
+        S4.emit('rejoin-room', { code, spectator: true });
+        const s4Start = await s4StartP as { mySlot: number; roomState?: string } | null;
+        check('p8 A1: post-rematch spectator rejoin gets the racing revival signal',
+          s4Start?.mySlot === -1 && s4Start?.roomState === 'racing', JSON.stringify(s4Start));
+        S4.disconnect();
+
+        // A2: the guest reconnects sending its OLD carId (exactly what the
+        // unfixed client does after a mid-race drop spanning rematch+start).
+        // The server stays strict (multi-seat disambiguation intact)…
+        const G2 = await connectP8(srv.sUrl, 'p8-guest');
+        socks.push(G2);
+        const staleErrP = once(G2, 'error-msg', 4000);
+        const staleRejP = once(G2, 'room-rejoined', 1500);
+        G2.emit('rejoin-room', { code, slot: 1, carId: gCarA });
+        const [staleErr, staleRej] = await Promise.all([staleErrP, staleRejP]);
+        check('p8 A2: stale-carId rejoin (prior race generation) rejected, no binding/ack',
+          typeof staleErr === 'string' && /not yours to resume/.test(staleErr) && staleRej === null, JSON.stringify([staleErr, staleRej]));
+        // …and the client's documented recovery — retry by slot (stable across
+        // rematches) — lands in the NEW race with a fresh generation.
+        const gRejP = once(G2, 'room-rejoined', 5000);
+        const gStartP = once(G2, 'race-start', 5000);
+        let gSnaps = 0;
+        G2.on('snapshot', () => { gSnaps++; });
+        G2.emit('rejoin-room', { code, slot: 1 });
+        const [gRej, gStart] = await Promise.all([gRejP, gStartP]) as [{ mySlot: number; myCarId: string; spectating: boolean; hostId?: string } | null, { roomState?: string; carIds?: string[] } | null];
+        await wait(500);
+        check('p8 A2: slot-only retry lands in the NEW race (ack + race-start racing + fresh carIds + snapshots)',
+          gRej?.mySlot === 1 && gRej?.spectating === false && gRej?.myCarId === carIdsB[1]
+          && gStart?.roomState === 'racing' && Array.isArray(gStart?.carIds) && gStart!.carIds!.every((id) => !carIdsA.includes(id)) && gSnaps > 0,
+          JSON.stringify({ gRej, roomState: gStart?.roomState, gSnaps }));
+        check('p8 A3: room-rejoined carries the current hostId', gRej?.hostId === H.id, JSON.stringify({ hostId: gRej?.hostId, host: H.id }));
+        G2.disconnect();
+        await wait(300);
+
+        // A3: let race B finish too; the guest (whose last known generation is
+        // A) rejoins into a FINISHED room of a NEWER generation — it must get
+        // race-start(finished) + the new authoritative replay, the signal the
+        // client uses to refresh stale results.
+        console.log('  (p8 A: waiting ~35s for idle DNF finish of race B…)');
+        const finB = await once(H, 'race-finished', 90_000);
+        check('p8 A: race B finished', !!finB);
+        const G3 = await connectP8(srv.sUrl, 'p8-guest');
+        socks.push(G3);
+        const g3StartP = once(G3, 'race-start', 5000);
+        const g3FinP = once(G3, 'race-finished', 5000);
+        G3.emit('rejoin-room', { code, slot: 1 });
+        const [g3Start, g3Fin] = await Promise.all([g3StartP, g3FinP]) as [{ roomState?: string; carIds?: string[] } | null, { cars?: Array<{ id: string }>; hostId?: string } | null];
+        check('p8 A3: rejoin into a newer FINISHED race replays race-start(finished) + results of the new generation',
+          g3Start?.roomState === 'finished' && Array.isArray(g3Start?.carIds) && g3Start!.carIds!.every((id) => !carIdsA.includes(id))
+          && Array.isArray(g3Fin?.cars) && g3Fin!.cars!.length === 2 && g3Fin!.cars!.every((c) => carIdsB.includes(c.id)),
+          JSON.stringify({ roomState: g3Start?.roomState, cars: g3Fin?.cars?.map((c) => c.id) }));
+
+        // A3: host migration during a drop — the host leaves the finished room
+        // (host-change to the seated guest), then the guest drops and rejoins:
+        // room-rejoined must carry the CURRENT host, not the stale one.
+        const hcP = once(G3, 'host-change', 4000);
+        H.disconnect();
+        const hc = await hcP as { hostId: string } | null;
+        check('p8 A3: host migration in finished state broadcasts the new host', hc?.hostId === G3.id, JSON.stringify(hc));
+        G3.disconnect();
+        await wait(400);
+        const G4 = await connectP8(srv.sUrl, 'p8-guest');
+        socks.push(G4);
+        const g4RejP = once(G4, 'room-rejoined', 5000);
+        const g4FinP = once(G4, 'race-finished', 5000);
+        G4.emit('rejoin-room', { code, slot: 1 });
+        const [g4Rej, g4Fin] = await Promise.all([g4RejP, g4FinP]) as [{ hostId?: string } | null, { hostId?: string } | null];
+        check('p8 A3: room-rejoined + replay reconcile hostId after a migration during the drop',
+          g4Rej?.hostId === G4.id && g4Fin?.hostId === G4.id, JSON.stringify({ rej: g4Rej?.hostId, fin: g4Fin?.hostId, self: G4.id }));
+      }
+    } finally {
+      for (const s of socks) { try { s.disconnect(); } catch { /* gone */ } }
+      await killP8(srv.child);
+      rmSync(srv.dir, { recursive: true, force: true });
+    }
+  }
+}
+
 a.disconnect();
 b.disconnect();
 c.disconnect();

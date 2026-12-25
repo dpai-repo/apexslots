@@ -11,6 +11,7 @@ import { GhostLap } from '../store/save.js';
 import { CameraMode, ExternalInput, HudState, RaceMode, RaceResults, RacerSetup, Weather } from './types.js';
 import { CAMERA_ORDER, CHASE_CAMERA_INDEX, nextCameraIndex } from './camera.js';
 import { applyGamepadDeadzone } from './gamepad.js';
+import { buildRejoinPayload, hostIdFromPayload } from './reconnect.js';
 
 interface Props {
   track: TrackDefinition;
@@ -327,34 +328,49 @@ export default function GameCanvas(props: Props) {
     let rejoinFailed = false;
     let connectionError: string | null = null;
     let rejoinTimer: ReturnType<typeof setTimeout> | null = null;
+    // Phase 8A: a rejected carId is from a prior race generation (the drop
+    // spanned rematch+start). Drop it and retry by slot — slot is stable
+    // across rematches, and resending the stale carId would loop forever.
+    let carIdRejected = false;
+    let lastRejoinHadCarId = false;
     const REJOIN_ACK_TIMEOUT_MS = 8000;
     const clearRejoinTimer = () => { if (rejoinTimer) { clearTimeout(rejoinTimer); rejoinTimer = null; } };
     const sendRejoin = () => {
-      if (!p.socket || !p.roomCode) return;
+      if (!p.socket?.connected || !p.roomCode) return;
       awaitingRejoin = true;
       rejoinFailed = false;
       connectionError = null;
       connectionState = 'reconnecting';
-      // Phase 6: send the seat discriminator so a multi-seat owner resumes the
-      // INTENDED car, not the first disconnected owned seat. `slot` is stable
-      // across rematches; `carId` is only attached while the race is live —
-      // after a finish it may be stale (a rematch assigns fresh carIds), and
-      // resuming by slot alone lets a post-rematch rejoin land in the new race.
-      const rejoinPayload: { code: string; spectator: boolean; slot?: number; carId?: string } = { code: p.roomCode, spectator: !!p.spectator };
-      if (!p.spectator) {
-        rejoinPayload.slot = p.playerIndex;
-        const intendedCarId = p.serverCarIds?.[p.playerIndex];
-        if (!serverFinished && intendedCarId) rejoinPayload.carId = intendedCarId;
-      }
+      // Phase 6/8: the pure payload builder sends the seat discriminator so a
+      // multi-seat owner resumes the INTENDED car; carId is only attached
+      // while the race is live and not already rejected as stale.
+      const rejoinPayload = buildRejoinPayload({
+        roomCode: p.roomCode, spectator: !!p.spectator, playerIndex: p.playerIndex,
+        serverCarIds: p.serverCarIds, serverFinished, carIdRejected,
+      });
+      lastRejoinHadCarId = rejoinPayload.carId !== undefined;
       p.socket.emit('rejoin-room', rejoinPayload);
       clearRejoinTimer();
       rejoinTimer = setTimeout(() => {
         rejoinTimer = null;
         if (!awaitingRejoin) return;
-        awaitingRejoin = false;
-        rejoinFailed = true;
-        connectionError = 'Rejoin timed out — the server did not confirm your seat.';
+        handleRejoinFailure('Rejoin timed out — the server did not confirm your seat.');
       }, REJOIN_ACK_TIMEOUT_MS);
+    };
+    // A rejoin rejection or ack timeout: recover by slot when the carId was
+    // the problem, else surface the failure (banner + manual Retry /
+    // back-to-lobby).
+    const handleRejoinFailure = (m: string) => {
+      clearRejoinTimer();
+      awaitingRejoin = false;
+      if (lastRejoinHadCarId && !carIdRejected) {
+        carIdRejected = true; // never resend the stale carId (manual Retry too)
+        sendRejoin();
+        return;
+      }
+      rejoinFailed = true;
+      connectionError = m;
+      if (connectionState === 'connected') connectionState = 'reconnecting';
     };
     rejoinRetryRef.current = () => { if (p.socket?.connected) sendRejoin(); };
     const onConnect = () => {
@@ -363,12 +379,18 @@ export default function GameCanvas(props: Props) {
       if (p.roomCode) sendRejoin(); // stay frozen until room-rejoined acks
       else connectionState = 'connected';
     };
-    const onRoomRejoined = () => {
+    const onRoomRejoined = (payload?: unknown) => {
       clearRejoinTimer();
       awaitingRejoin = false;
       rejoinFailed = false;
       connectionError = null;
+      carIdRejected = false;
       connectionState = 'connected'; // acked: unfreeze the local sim
+      // Phase 8A: reconcile the host from the ack — a host migration during
+      // the drop made any retained results' hostId stale (RaceScreen also
+      // reconciles its displayed results from this payload).
+      const hid = hostIdFromPayload(payload);
+      if (hid && serverResults) serverResults = { ...serverResults, hostId: hid };
     };
     const onDisconnect = () => {
       connectionState = everConnected ? 'reconnecting' : 'offline';
@@ -387,11 +409,7 @@ export default function GameCanvas(props: Props) {
     const onErrorMsg = (m: unknown) => {
       if (typeof m !== 'string') return;
       if (awaitingRejoin || /rejoin|no room with that code|seat/i.test(m)) {
-        clearRejoinTimer();
-        awaitingRejoin = false;
-        rejoinFailed = true;
-        connectionError = m;
-        if (connectionState === 'connected') connectionState = 'reconnecting';
+        handleRejoinFailure(m);
       }
     };
     const onSnapshot = (payload: { cars: Array<Record<string, unknown>>; standings?: string[] }) => {

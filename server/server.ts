@@ -1869,9 +1869,20 @@ io.on('connection', (socket) => {
       socket.join(room.code);
       socket.emit('room-rejoined', { code: room.code, playerId: socket.id, mySlot: -1, myCarId: null, spectating: true, hostId: room.hostId });
       if (room.state === 'finished') {
+        // Phase 8: mirror the join-room spectator path — race-start carries
+        // the room context (roomState 'finished'), then the retained replay
+        // refreshes the results. A results-screen spectator reconciles hostId
+        // and (for a newer generation) revives instead of stranding.
+        socket.emit('race-start', raceStartPayload(room, -1));
         const replay = retainedResultsPayload(room);
         if (replay) socket.emit('race-finished', replay);
       } else if (room.sim) {
+        // Phase 8: a spectator rejoining a RACING room gets race-start exactly
+        // like the join-room spectator path — a results-screen spectator whose
+        // drop spanned rematch+start revives into the new race (the client's
+        // roomState-'racing' revival listener) instead of stranding on stale
+        // results with only a snapshot stream it cannot map.
+        socket.emit('race-start', raceStartPayload(room, -1));
         const snap = snapshotPayload(room);
         if (snap) socket.emit('snapshot', snap);
       } else {

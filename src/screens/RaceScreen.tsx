@@ -3,6 +3,7 @@ import type { Socket } from 'socket.io-client';
 import { TrackDefinition } from '../../shared/trackModel.js';
 import { TrackSpline } from '../../shared/spline.js';
 import GameCanvas from '../game/GameCanvas.js';
+import { hostIdFromPayload, shouldReviveOnRaceStart } from '../game/reconnect.js';
 import { ExternalInput, HudState, RaceMode, RaceResults, RacerSetup, Weather } from '../game/types.js';
 import { GhostLap } from '../store/save.js';
 import { PIT_SPEED_LIMIT, CarStats } from '../../shared/sim.js';
@@ -77,6 +78,11 @@ export default function RaceScreen(props: Props) {
   const reviveRef = useRef(props.onReviveOnline);
   useEffect(() => { reviveRef.current = props.onReviveOnline; });
   const resultsRef = useRef<RaceResults | null>(null);
+  // Phase 8: car-generation mirror for the revival decision — a race-start
+  // whose carIds differ from the ones this race mounted with is a NEWER race
+  // (a drop spanning rematch+start), even mid-race with no results showing.
+  const serverCarIdsRef = useRef(props.serverCarIds);
+  serverCarIdsRef.current = props.serverCarIds;
 
   // Rematch fan-out (Session 4): a persistent listener for EVERY online
   // client (host, racers, spectators). When the host rematches, the server
@@ -94,22 +100,42 @@ export default function RaceScreen(props: Props) {
     // server broadcasts the new hostId; update the results so the new host's
     // Rematch button appears (the original race-finished hostId is stale).
     const onHostChange = (p: unknown) => {
-      const hid = p && typeof p === 'object' ? (p as { hostId?: unknown }).hostId : undefined;
-      if (typeof hid === 'string') setResults((r) => (r ? { ...r, hostId: hid } : r));
+      const hid = hostIdFromPayload(p);
+      if (hid) setResults((r) => (r ? { ...r, hostId: hid } : r));
     };
-    // Phase 6: post-rematch new-race revival. A client sitting on results that
-    // reconnects after a rematch already started a new race receives race-start
-    // (roomState 'racing') — transition into the race instead of stranding on
-    // stale results. Guarded to results-only + racing so a mid-race rejoin's
-    // race-start and a finished-room replay (roomState 'finished') don't revive.
+    // Phase 8A: a host migration that happened WHILE we were dropped never
+    // reached us (no host-change listener fires retroactively). The rejoin
+    // ack and any finished-replay carry the CURRENT hostId — reconcile the
+    // displayed results so isHost (Rematch rights) is correct after reconnect.
+    const onRejoinHost = (p: unknown) => {
+      const hid = hostIdFromPayload(p);
+      if (hid) setResults((r) => (r ? { ...r, hostId: hid } : r));
+    };
+    // Phase 6/8: post-rematch new-race revival. A client sitting on results
+    // that reconnects after a rematch already started a new race receives
+    // race-start (roomState 'racing') — transition into the race instead of
+    // stranding on stale results. Phase 8 extends the decision (pure helper,
+    // test-locked): a NEW car generation also revives mid-race (drop spanning
+    // rematch+start) and refreshes stale results from a newer finished replay;
+    // a same-generation rejoin race-start never remounts.
     const onRaceStart = (payload: OnlineRaceStart) => {
-      if (resultsRef.current && payload.roomState === 'racing') reviveRef.current?.(payload);
+      if (shouldReviveOnRaceStart({
+        roomState: payload.roomState,
+        payloadCarIds: payload.carIds,
+        currentCarIds: serverCarIdsRef.current,
+        onResults: resultsRef.current !== null,
+      })) reviveRef.current?.(payload);
     };
     s.on('rematch-reset', onRematchReset);
     s.on('error-msg', onError);
     s.on('host-change', onHostChange);
+    s.on('room-rejoined', onRejoinHost);
+    s.on('race-finished', onRejoinHost);
     s.on('race-start', onRaceStart);
-    return () => { s.off('rematch-reset', onRematchReset); s.off('error-msg', onError); s.off('host-change', onHostChange); s.off('race-start', onRaceStart); };
+    return () => {
+      s.off('rematch-reset', onRematchReset); s.off('error-msg', onError); s.off('host-change', onHostChange);
+      s.off('room-rejoined', onRejoinHost); s.off('race-finished', onRejoinHost); s.off('race-start', onRaceStart);
+    };
   }, [props.socket, props.mode]);
 
   // Analog trigger ramp for touch/mouse hold buttons
