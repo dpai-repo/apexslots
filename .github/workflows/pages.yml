@@ -33,6 +33,7 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run test:sim
+      - run: npm run test:client
       - run: npm run build
         env:
           # Optional: point the static site at a deployed game server for

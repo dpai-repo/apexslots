@@ -117,6 +117,19 @@ the old one no longer does. Set **`adminToken`**, never `ownerId`
       lock is taken over automatically on next boot. If a boot refuses citing
       a *live* pid that isn't a server (pid reuse), remove `server.lock`
       manually and restart — this manual step applies to the fallback only.
+- **Filesystem caveat — keep the data dir on a LOCAL disk.** The flock
+      primary assumes local-filesystem semantics. On **NFS** (and similar
+      network shares) Linux emulates `flock(2)` with POSIX byte-range locks:
+      crash-release then depends on the NFS server's lock/state recovery (a
+      crashed client may hold the lock until the grace period expires, and
+      some NFS configurations do not propagate locks between clients at all),
+      so the "kernel releases it on any death" guarantee no longer holds
+      verbatim. The `link(2)` fallback's atomicity is likewise not guaranteed
+      on every network filesystem. Use a local disk (ext4/xfs/btrfs/…) for
+      `APEX_DATA_DIR`; if a network share is unavoidable, verify `/health`
+      reports `"lock":"flock"`, exercise a crash-takeover (SIGKILL the server,
+      boot a replacement) before trusting it, and keep the manual-removal
+      runbook step above handy.
 
 ### Deploy / redeploy (`scripts/deploy.sh`)
 
@@ -136,9 +149,9 @@ the old one no longer does. Set **`adminToken`**, never `ownerId`
 
 ### Tests (before/after changes)
 
-- [ ] `npm run typecheck && npm run test:sim && npm run build`
+- [ ] `npm run typecheck && npm run test:sim && npm run test:client && npm run build`
 - [ ] With a live server: `npm run test:server`, `npx tsx scripts/socktest.ts`
 - [ ] `npm run test:soak` (self-spawns a throwaway server)
 - Editor latency spot-check: `npx tsx scripts/bench-editor-latency.ts`
 - Boot bench (parse+sanitize + full-validation at the 2000-track cap):
-      `npx tsx scripts/bench-boot.ts`
+      `npm run bench:boot` (or `npx tsx scripts/bench-boot.ts`)

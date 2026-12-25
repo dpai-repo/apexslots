@@ -109,3 +109,12 @@ export function hostIdFromPayload(p: unknown): string | null {
   const hid = (p as { hostId?: unknown }).hostId;
   return typeof hid === 'string' && hid.length > 0 ? hid : null;
 }
+
+/**
+ * Gameplay socket auth (Phase 6E): ONLY the personal ownerId identity. The
+ * adminToken credential belongs to TrackHub/Editor publishing/moderation
+ * sockets and must never ride along on a gameplay handshake.
+ */
+export function gameplaySocketAuth(ownerId: string): { ownerId: string } {
+  return { ownerId };
+}

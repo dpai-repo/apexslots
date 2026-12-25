@@ -1,4 +1,4 @@
-# Phase 6 follow-up plan — security residuals after Phases 1–5
+# Phase 6–8 follow-up plan — security residuals after Phases 1–5
 
 Context: Sessions 1–8 and Phases 1–5 all landed and are test-locked. The P0
 admin-token rotation gate is **verified and recorded** (attestation
@@ -7,9 +7,13 @@ the post-Phase-5 review surfaced that are **still open**, severity-ordered.
 Baseline at HEAD `1629b66`: `typecheck` pass · `test:sim` **295 PASS** ·
 `test:server` / `socktest` / `test:soak` all PASSED.
 
-Two sessions, highest severity first. Phase 6 is the gate for public internet
-exposure (online protocol security); Phase 7 is durability/ops hardening that
-can follow. Low-severity caveats are a recorded backlog, not phased.
+Three sessions, highest severity first. Phase 6 is the gate for public internet
+exposure (online protocol security); Phase 7 is durability/ops hardening;
+**Phase 8** (added after the Phase 6–7 review at HEAD `38ef1b8`) closes the
+reconnect robustness/UX residuals and test/doc hygiene that review surfaced.
+Phases 6–8 are implemented (Phase 8 landed as separate commits A–E; the manual
+two-tab network-kill + spectator-reconnect attestation is recorded in
+OPERATIONS.md). Low-severity caveats are a recorded backlog, not phased.
 
 **Standard verification each phase:**
 
@@ -198,6 +202,111 @@ bench script committed and runs; full suites green.
 > for the lock race, .bak trust window, and redeploy-kill. Verify: typecheck,
 > test:sim, build, live test:server, socktest, test:soak. Report the lock approach
 > chosen (flock vs atomic-takeover) and why, plus each item landed/partial.
+> ```
+
+---
+
+## Phase 8 — P3: Reconnect robustness, discriminator completeness & test/doc hygiene (Medium / Low)
+
+**Goal:** close the reconnect strands and UX regressions the Phase 6–7 review
+surfaced, complete the rejoin discriminator, and make the client-only fixes
+test-locked. No security holes remain (the High/Med-High items landed in Phase 6);
+this is robustness/UX + hygiene. Added after the review at HEAD `38ef1b8`.
+
+### Phase 8 residuals
+
+| Residual | Severity | Part |
+|---|---|---|
+| D-spectator strand: spectator rejoin into a **racing** room emits no `race-start` (`server.ts:1874-1876`, vs the join-room spectator path `:1776,1788`) → a results-screen spectator never revives after rematch+start | **Medium** | A |
+| B half-open-window dead end: a legitimate driver reconnecting within the server `pingTimeout` window (~20–45 s) is rejected; **Lobby has no retry** (error alert + disabled create/join → stuck until reload), GameCanvas manual-only; misleading "not yours to resume" wording (`server.ts:1885`) | **Medium** | B |
+| C/D stale-carId strand: a mid-race drop spanning rematch+start sends the old `carId` (`GameCanvas.tsx:347`, `serverFinished=false`) → rejected (`server.ts:1326-1330,1885`); Retry resends the same stale carId forever | **Med-Low** | A |
+| D stale-results / missed `host-change`: `room-rejoined.hostId` ignored (`GameCanvas.tsx:366-372`) → `isHost` stale after a host migration during the drop; `finishedSent` blocks a newer finished-replay refresh | **Low** | A |
+| C manual `join-room` resume ignores the discriminator (`server.ts:1756`, no `match`) → manual re-join resumes the first owned seat | **Low** | C |
+| Deploy `apex_pid_kind` substring match (`deploy.sh:335-349`) classifies any process carrying the script path (e.g. `less …/server.ts`) as "server" → could SIGTERM a non-server | **Low-Med** | D |
+| Test quality: C/E sectests non-discriminating (pass pre-fix), B/D client halves untested; README "code-probing" claim overstated (invalid-code joins consume no bucket, `server.ts:1733-1736`); main sectest timing-sensitive under the shared 30/min rejoin budget | **Low** | E |
+| Doc/cosmetic: NFS/flock-emulation caveat undocumented; no `bench:boot` npm alias | **Low** | E |
+
+**Scope (commit separately):**
+
+- **A. Reconnect revival completeness.**
+  - Spectator rejoin into a racing room emits `raceStartPayload(room,-1)` (mirror
+    the join-room spectator path) so a results-screen spectator revives. Sectest.
+  - Stale-carId: a rejoin whose `carId` is from a prior race generation must not
+    strand. Either the server accepts a slot-match when the carId is stale (race
+    advanced) **without** breaking multi-seat disambiguation, or the client retries
+    by slot on a carId-mismatch rejection. Decide and document the mechanism;
+    preserve multi-seat correctness; sectest the mid-race-drop-spanning-rematch case.
+  - Reconcile `hostId` from `room-rejoined` (`onRoomRejoined` currently ignores it)
+    so `isHost` is correct after a host migration during the drop; refresh a stale
+    results display when a finished replay for a newer race arrives.
+- **B. Reconnect UX (half-open window).** Lobby gains a retry/reconnect affordance
+  on rejoin rejection (don't leave create/join disabled with only an error alert);
+  GameCanvas may add bounded auto-retry/backoff before falling back to manual Retry.
+  Server: clearer wording distinguishing "your seat is still connected elsewhere"
+  from "not yours to resume".
+- **C. Discriminator completeness.** `join-room` resume parses and applies
+  `slot`/`carId` (`server.ts:1756`) so manual re-join resumes the intended car. Sectest.
+- **D. Deploy pid-match tightening.** `apex_pid_kind` requires a node/tsx executable
+  prefix, not just a substring path match, so a non-server process carrying the
+  script path isn't killed. Test: a `sleep`/`less` carrying the path is not "server".
+- **E. Test quality + docs.** Make the C/E fixes test-locked — extract the client
+  decision logic to a pure helper and test it (or a lightweight harness); the C/E
+  checks must fail when their fix is reverted. If a browser harness is out of scope,
+  extract + test the pure logic and say so. Correct the README "code-probing" claim
+  (or throttle invalid-code joins). Reduce main-sectest timing sensitivity under the
+  shared rejoin budget (isolate per-test-server budgets / raise caps for dense
+  reconnect sections). Document the NFS/flock-emulation caveat; add a `bench:boot`
+  npm alias.
+
+**Acceptance:** spectator-on-results revives; mid-race-drop-spanning-rematch reconnect
+lands in the new race (no stale-carId loop); Lobby rejected-rejoin has a retry path;
+manual join resumes the intended car; deploy doesn't kill non-server path-carriers;
+C/E tests discriminating; full suites green; **manual two-tab network-kill +
+spectator-reconnect attestation recorded** (the Phase 6 manual pass was never recorded).
+
+> **Handoff prompt — Phase 8 (P3)**
+> ```text
+> You are working in /home/dpai-repo/projects/apexslots. Read FOLLOWUP_PLAN.md,
+> Phase 8, in full — authoritative scope. Requires Phases 6-7 merged (HEAD at
+> plan time 38ef1b8; simtest 295 PASS, sectest/socktest/soak PASS, /health
+> lock=flock). Work from current HEAD. No security holes remain; this is
+> reconnect robustness/UX + test/doc hygiene.
+>
+> Do Phase 8 only, as separate commits:
+> A) Reconnect revival: (1) spectator rejoin into a RACING room must emit
+>    raceStartPayload(room,-1) like the join-room spectator path (server.ts
+>    ~:1874-1876 vs :1776,1788) so a results-screen spectator revives. (2) Fix the
+>    stale-carId strand: a mid-race drop spanning rematch+start sends an old carId
+>    (GameCanvas ~:347) and is rejected; Retry loops forever. Accept a slot-match
+>    when the carId is from a prior race generation WITHOUT breaking multi-seat
+>    disambiguation, or retry by slot on carId-mismatch — decide/document, keep
+>    multi-seat correct, add a sectest. (3) Reconcile hostId from room-rejoined
+>    (GameCanvas onRoomRejoined ~:366 ignores it) and refresh stale results on a
+>    newer finished replay.
+> B) Half-open-window UX: Lobby (~:128) leaves a rejected rejoin stuck (error
+>    alert, disabled create/join, no retry) — add a retry/reconnect affordance;
+>    GameCanvas may add bounded auto-retry/backoff. Server: clearer wording for a
+>    live-owned seat (~:1885) vs "not yours".
+> C) join-room resume (~:1756) must parse+apply slot/carId so manual re-join
+>    resumes the intended car. Sectest.
+> D) deploy.sh apex_pid_kind (~:335-349): require a node/tsx executable prefix,
+>    not a substring path match, so a non-server carrying the script path isn't
+>    SIGTERMed. Add a test (sleep/less carrying the path is not "server").
+> E) Test quality + docs: make the Phase-6 C/E fixes test-locked (extract pure
+>    client decision logic and test it, or a lightweight harness; the checks must
+>    fail when reverted — currently they don't). Correct the README "code-probing"
+>    claim (invalid-code joins consume no bucket) or throttle them. Reduce main
+>    sectest timing sensitivity under the shared 30/min rejoin budget. Document
+>    the NFS/flock-emulation caveat; add a bench:boot npm alias.
+>
+> Constraints: keep the rejoin ack-gate, lobby grace, flock lock, and S4 protocol
+> intact; additive fields only. Do not weaken the SECURITY-1 throttle. The
+> link-fallback microscopic TOCTOU is plan-sanctioned (flock primary eliminates
+> it) — leave it. SECRET RULE: never print/commit the ADMIN_TOKEN value or hash.
+> Verify: typecheck, test:sim, build, live test:server, socktest, test:soak. Then
+> perform and RECORD a manual two-tab network-kill + spectator-reconnect pass
+> (attestation in OPERATIONS.md or a test note) — the Phase 6 manual pass was never
+> recorded. Report each part landed/partial with evidence and any new fields.
 > ```
 
 ---

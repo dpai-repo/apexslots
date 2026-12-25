@@ -5,7 +5,7 @@ import { SaveData } from '../store/save.js';
 import { CarStats, statsForLevels } from '../../shared/sim.js';
 import { bodyById } from '../game/bodies.js';
 import { RacerSetup, Weather } from '../game/types.js';
-import { buildLobbyRejoinPayload, joinRoomSlot } from '../game/reconnect.js';
+import { buildLobbyRejoinPayload, joinRoomSlot, gameplaySocketAuth } from '../game/reconnect.js';
 import { SOCKET_URL } from '../socketUrl.js';
 
 export interface OnlineSession {
@@ -73,7 +73,7 @@ export default function Lobby(props: Props) {
     // Phase 6: gameplay sockets carry ONLY the personal ownerId identity — no
     // admin capability is used here, so the adminToken credential is not sent
     // (it belongs to TrackHub/Editor publishing/moderation sockets only).
-    const socket = props.existingSocket ?? io(SOCKET_URL, { transports: ['websocket', 'polling'], timeout: 6000, auth: { ownerId: props.save.ownerId } });
+    const socket = props.existingSocket ?? io(SOCKET_URL, { transports: ['websocket', 'polling'], timeout: 6000, auth: gameplaySocketAuth(props.save.ownerId) });
     socketRef.current = socket;
     if (props.existingSocket) {
       setStatus(socket.connected ? 'online' : 'connecting');

@@ -962,9 +962,31 @@ check('host rematch resets room to lobby', !!fLobby && fLobby.code === finCreate
 // rematch missed while offline is replayed on rejoin; a migrated host is
 // broadcast in finished state; a spectator rejoin never kicks a driven seat;
 // and an optional slot/carId discriminator resumes the intended car.
+// Phase 8E: this dense reconnect section runs on an ISOLATED throwaway server
+// with a raised rejoin/join budget, so it never self-throttles under the main
+// test server's shared 30/min per-IP rejoin bucket (timing sensitivity). The
+// local `connect` shadows the main-server one; assertions are unchanged.
 {
-  // A) Lobby grace: solo host drops, room retained, owner rejoins own seat.
-  const solo = await connect('p2-solo-host');
+  const rootP2 = join(dirname(fileURLToPath(import.meta.url)), '..');
+  const dirP2 = mkdtempSync(join(tmpdir(), 'apexslots-p2-'));
+  const portP2 = 20000 + Math.floor(Math.random() * 20000);
+  const urlP2 = `http://127.0.0.1:${portP2}`;
+  const childP2 = spawn(join(rootP2, 'node_modules', '.bin', 'tsx'), [join(rootP2, 'server', 'server.ts')],
+    { cwd: rootP2, env: { ...process.env, PORT: String(portP2), APEX_DATA_DIR: dirP2, ADMIN_TOKEN: 'p2-admin-token',
+      APEX_IP_REJOIN_PER_MIN: '1000', APEX_IP_JOIN_PER_MIN: '1000' }, stdio: 'ignore' });
+  let upP2 = false;
+  for (let i = 0; i < 50 && !upP2; i++) { try { upP2 = (await fetch(new URL('/health', urlP2))).ok; } catch { /* not up yet */ } if (!upP2) await wait(200); }
+  check('p2 isolated reconnect server (raised rejoin budget) starts', upP2);
+  const connect = (ownerId: string | null = `p2-owner-${++connectSeq}`): Promise<Socket> => new Promise((resolve, reject) => {
+    const s = io(urlP2, { transports: ['websocket'], timeout: 6000, auth: ownerId ? { ownerId } : undefined });
+    s.on('connect', () => resolve(s));
+    s.on('connect_error', reject);
+    setTimeout(() => reject(new Error('p2 connect timeout')), 8000);
+  });
+  try {
+  {
+    // A) Lobby grace: solo host drops, room retained, owner rejoins own seat.
+    const solo = await connect('p2-solo-host');
   solo.emit('create-room', { name: 'P2Solo', levels: [0, 0, 0, 0] });
   const soloCreated = await once(solo, 'room-created') as { code: string } | null;
   check('p2: solo lobby created', !!soloCreated?.code);
@@ -1108,6 +1130,13 @@ check('host rematch resets room to lobby', !!fLobby && fLobby.code === finCreate
     !!sLobby && sLobby.code === fCreated!.code && sLobby.seats.every((s) => !s.you), JSON.stringify(sLobby?.code));
   H2.disconnect(); G.disconnect(); S.disconnect();
   await wait(200);
+  }
+  } finally {
+    try { childP2.kill('SIGTERM'); } catch { /* gone */ }
+    await wait(700);
+    try { if (childP2.exitCode === null) childP2.kill('SIGKILL'); } catch { /* gone */ }
+    rmSync(dirP2, { recursive: true, force: true });
+  }
 }
 
 // ── Session 6: admission caps, registry-cap accounting, admin purge,
@@ -2028,6 +2057,15 @@ check('host rematch resets room to lobby', !!fLobby && fLobby.code === finCreate
     }
   }
 
+  // Phase 8E: B/C/D/E are dense reconnect sections — run them on an ISOLATED
+  // server with a raised rejoin/join budget so they never self-throttle under
+  // the main server's shared 30/min per-IP rejoin bucket. The local `connect`
+  // shadows the main-server one; assertions are unchanged.
+  {
+    const srvB = await spawnP6({ ADMIN_TOKEN: 'p6b-admin-token', APEX_IP_REJOIN_PER_MIN: '1000', APEX_IP_JOIN_PER_MIN: '1000' });
+    check('p6 B-E isolated reconnect server (raised rejoin budget) starts', srvB.up);
+    const connect = (ownerId: string | null): Promise<Socket> => connectP6(srvB.sUrl, ownerId);
+    try {
   // B) Spectating-tab guard: a same-owner rejoin never kicks the live driver;
   //    a spectator rejoin keeps the channel.
   {
@@ -2165,6 +2203,11 @@ check('host rematch resets room to lobby', !!fLobby && fLobby.code === finCreate
     const mod = await modP as { ok: boolean } | null;
     check('p6 E: gameplay ownerId-only socket is not admin', mod?.ok === false, JSON.stringify(mod));
     s.disconnect();
+  }
+    } finally {
+      await killP6(srvB.child);
+      rmSync(srvB.dir, { recursive: true, force: true });
+    }
   }
 }
 

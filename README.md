@@ -260,7 +260,7 @@ Default caps (all env-overridable, invalid values fail loudly at boot):
 |---|---|---|
 | `APEX_MAX_SOCKETS_PER_IP` | 24 | Concurrent sockets per client-IP identity |
 | `APEX_IP_PUBLISH_PER_MIN` / `APEX_IP_REPORT_PER_MIN` / `APEX_IP_RATE_PER_MIN` / `APEX_IP_ROOM_PER_MIN` / `APEX_IP_REJOIN_PER_MIN` | 30 each | Per-IP attempts per minute, per kind (rejoin also has a strict per-socket 10/min layer) |
-| `APEX_IP_JOIN_PER_MIN` | 60 | Per-IP **plain** (non-resume) joins per minute — new lobby seat or spectator. Deliberately generous so human-paced joins are never throttled; it only caps spectator floods / room-code probing. Seat-**resume** attempts via `join-room` are throttled by the stricter shared `rejoin` bucket instead (see below) |
+| `APEX_IP_JOIN_PER_MIN` | 60 | Per-IP **plain** (non-resume) joins per minute — new lobby seat or spectator. Deliberately generous so human-paced joins are never throttled; it caps spectator floods and repeated joins of **existing** rooms. Seat-**resume** attempts via `join-room` are throttled by the stricter shared `rejoin` bucket instead (see below). Joins with a malformed or unknown code are rejected with the generic error **before any bucket is consumed**, so room-code *discovery* probes are not rate-limited (see SECURITY-1 below) |
 | `APEX_ROOM_GRACE_MS` | 60000 | Grace window (ms) before an empty **lobby/finished** room retires after its last seated socket drops, so a dropped solo host can still rejoin their seat. Join/rejoin/start cancels it; grace rooms count against `APEX_MAX_ROOMS`. Intentional room switches close immediately (no grace) |
 
 These defaults are deliberately not higher: a legitimate client holds one
@@ -283,6 +283,17 @@ two handlers cannot double the allowance. Plain joins that do not resume a seat
 (new lobby seat / spectator) instead consume the generous per-IP `join` bucket
 above; anonymous joins (no `ownerId`, cannot resume) hit only `join`. This keeps
 human-paced joins unthrottled while closing the token-guessing/seat-steal bypass.
+
+**Room-code discovery probes are not rate-limited (deliberate, documented).**
+A `join-room`/`rejoin-room` whose code is malformed or unknown is rejected with
+the same generic `No room with that code.` error *before* any bucket is
+consumed — the raw input is never echoed, and the error is identical for
+malformed and unknown codes. Probing random codes to *discover* live rooms is
+therefore free; what is throttled is acting on a discovered room (every
+identified resume attempt) and joining it (the `join` bucket). The code space
+is 32^6 ≈ 1.07 billion against at most `APEX_MAX_ROOMS` (200) live rooms, so
+blind discovery is impractical; targeted guessing of a *known* code is exactly
+what the SECURITY-1 budgets bound.
 
 Admin-token rotation is an operator step on the host: replace
 `ADMIN_TOKEN` in `/etc/apexslots/apexslots.env` (`0600`, root-only; the
@@ -336,6 +347,9 @@ save re-verifies lock ownership, so a displaced writer aborts instead of
 writing. Where util-linux `flock` is unavailable (or `APEX_LOCK_FLOCK=0`),
 the server falls back to the Phase-4 `link(2)` lock with a re-verified stale
 takeover — see `OPERATIONS.md` for that mode's manual-removal runbook note.
+Keep the data dir on a **local disk**: on NFS, `flock(2)` is emulated with
+POSIX locks and crash-release depends on NFS state recovery — see the
+filesystem caveat in `OPERATIONS.md`.
 The server also writes its real pid to `server.pid` — `scripts/deploy.sh`'s
 nohup fallback and any manual stop should SIGTERM **that** pid (npm/tsx
 wrapper pids do not reliably deliver signals to the server child). A clean
@@ -361,8 +375,9 @@ immediately (boot ≈ 0.6–0.8 s including tsx startup), while loaded tracks st
 **unavailable** (not listed, raceable, quick-matched or rateable) until
 checked. Runtime publishes are validated synchronously in the handler and
 are available immediately. Reproduce the numbers with
-`npx tsx scripts/bench-boot.ts` (spawns a real server seeded with 2,000
-valid tracks and reports its own parse+sanitize / full-validation timings).
+`npm run bench:boot` (or `npx tsx scripts/bench-boot.ts`; spawns a real server
+seeded with 2,000 valid tracks and reports its own parse+sanitize /
+full-validation timings).
 
 **Last-good backup.** `published-tracks.json.bak` is only ever rotated from
 a main file that is digest-verified known-good (written by this server, or
@@ -379,11 +394,13 @@ guarantees a single writer).
 
 ```bash
 npm run test:sim        # headless physics/validation checks
+npm run test:client     # headless client reconnect decision-logic + wiring checks
 npm run test:server     # adversarial socket tests (needs a running server)
+npm run test:soak       # soak/abuse test (self-spawns a throwaway server)
 npm run typecheck
 npm run build
 tsx scripts/socktest.ts # needs `npm run server` running; full 2-client race
-tsx scripts/bench-boot.ts  # reproducible boot bench at the 2000-track cap
+npm run bench:boot      # reproducible boot bench at the 2000-track cap
 ```
 
 ## Spec coverage map
