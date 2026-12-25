@@ -557,7 +557,8 @@ function loadRegistry() {
 // well-shaped but geometrically impossible tracks (open loops, impossible
 // curvature) that would resurrect into races. Every loaded entry therefore
 // goes through the SAME fullValidation gate as publishing. Measured cost at
-// the 2,000-track cap: ~7–20 ms per track (~14 s total) — far too slow to
+// the 2,000-track cap: ~6–20 ms per track (~13–14 s total on the dev host —
+// reproduce with scripts/bench-boot.ts) — far too slow to
 // block boot, so validation runs ASYNCHRONOUSLY in time-budgeted chunks and
 // loaded tracks are UNAVAILABLE (not listed, not raceable, not quick-match
 // pool, not rateable) until checked. Invalid entries are quarantined to a

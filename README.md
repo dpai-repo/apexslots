@@ -324,14 +324,22 @@ shows admin controls.
 
 **Data directory.** `APEX_DATA_DIR` overrides the default `server-data/`;
 a *relative* value resolves against the **repo root**, never the launcher's
-cwd. The directory is exclusively locked by one server (`server.lock`,
-holder pid + stale detection): a second server on the same data dir
-**refuses to start** instead of clobbering the registry, and a lock left by
-a crashed (dead-pid) process is taken over automatically. The server also
-writes its real pid to `server.pid` — `scripts/deploy.sh`'s nohup fallback
-and any manual stop should SIGTERM **that** pid (npm/tsx wrapper pids do not
-reliably deliver signals to the server child). A clean shutdown flushes the
-registry, then releases both files.
+cwd. The directory is exclusively locked by one server: a second server on
+the same data dir **refuses to start** instead of clobbering the registry.
+The lock is an `flock(2)` held for the process lifetime by a small coprocess
+(`flock → sh → cat`, visible in `ps`): the **kernel releases it on any death,
+including SIGKILL**, so a crashed predecessor never blocks the next boot and
+there is no stale-pid logic (and no PID-reuse false positive). Concurrent
+boots are arbitrated by the kernel — exactly one writer wins. `server.lock`
+still carries the holder pid (+ a per-boot token) for operators, and every
+save re-verifies lock ownership, so a displaced writer aborts instead of
+writing. Where util-linux `flock` is unavailable (or `APEX_LOCK_FLOCK=0`),
+the server falls back to the Phase-4 `link(2)` lock with a re-verified stale
+takeover — see `OPERATIONS.md` for that mode's manual-removal runbook note.
+The server also writes its real pid to `server.pid` — `scripts/deploy.sh`'s
+nohup fallback and any manual stop should SIGTERM **that** pid (npm/tsx
+wrapper pids do not reliably deliver signals to the server child). A clean
+shutdown flushes the registry, then releases both files.
 
 **`/health` truthfulness.** 200 only while the registry load settled, saves
 are not blocked, **and the most recent save succeeded**. An ongoing write
@@ -345,20 +353,27 @@ good write. Load-time blockage reports `reason: "registry-unavailable"`.
 `fullValidation` gate as publishing; geometrically invalid entries are
 quarantined to a preserved `published-tracks.json.invalid-<ts>` file, never
 silently dropped or overwritten. Measured at the 2,000-track cap
-(Node 24, dev host): parse+sanitize ≈ **170 ms**, full validation ≈ **15–16 s**
-(~7–8 ms/track) — too slow to block boot, so it runs **asynchronously** in
+(Node 24, dev host, `scripts/bench-boot.ts`, official-catalog corpus):
+parse+sanitize ≈ **140 ms**, full validation ≈ **13–14 s**
+(~6.6–7 ms/track) — too slow to block boot, so it runs **asynchronously** in
 ~40 ms time-budgeted chunks: the server accepts connections and races
-immediately (boot ≈ 0.8 s including tsx startup), while loaded tracks stay
+immediately (boot ≈ 0.6–0.8 s including tsx startup), while loaded tracks stay
 **unavailable** (not listed, raceable, quick-matched or rateable) until
 checked. Runtime publishes are validated synchronously in the handler and
-are available immediately.
+are available immediately. Reproduce the numbers with
+`npx tsx scripts/bench-boot.ts` (spawns a real server seeded with 2,000
+valid tracks and reports its own parse+sanitize / full-validation timings).
 
 **Last-good backup.** `published-tracks.json.bak` is only ever rotated from
 a main file that is digest-verified known-good (written by this server, or
-boot-loaded and fully validated). An externally corrupted or modified main
-is never copied over the backup — the save rewrites main from the in-memory
-registry and `.bak` survives byte-for-byte. Stranded `*.tmp-*` files from a
-crashed writer are cleaned at boot (the lock guarantees a single writer).
+boot-loaded and fully validated). A self-write establishes trust **only
+once the boot validation pass has completed** — while it is pending, memory
+can still hold unchecked geometry, so `.bak` never rotates from an
+unvalidated state (even on the SIGTERM shutdown flush). An externally
+corrupted or modified main is never copied over the backup — the save
+rewrites main from the in-memory registry and `.bak` survives byte-for-byte.
+Stranded `*.tmp-*` files from a crashed writer are cleaned at boot (the lock
+guarantees a single writer).
 
 ## Development
 
@@ -368,6 +383,7 @@ npm run test:server     # adversarial socket tests (needs a running server)
 npm run typecheck
 npm run build
 tsx scripts/socktest.ts # needs `npm run server` running; full 2-client race
+tsx scripts/bench-boot.ts  # reproducible boot bench at the 2000-track cap
 ```
 
 ## Spec coverage map
