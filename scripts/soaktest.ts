@@ -7,8 +7,8 @@
 // flips (503 → 200) and corrupt-main/.bak anti-poisoning.
 //   npm run test:soak
 import { io, type Socket } from 'socket.io-client';
-import { spawn } from 'node:child_process';
-import { chmodSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -299,6 +299,121 @@ try {
     check('corrupt-main + save leaves .bak intact (no poisoning)',
       bakAfter.equals(bakBefore) && Array.isArray(mainNow) && mainNow.length > 0, `bak ${bakBefore.length}B -> ${bakAfter.length}B`);
   }
+
+  // ── Phase 7: lock concurrency & the .bak trust window (isolated dirs) ──
+  console.log('\n-- phase 7: flock crash auto-release, stale-lock race, .bak trust window --');
+  const spawnP7 = (dir: string, extra: Record<string, string> = {}) => {
+    const p = 20000 + Math.floor(Math.random() * 20000);
+    const u = `http://127.0.0.1:${p}`;
+    const c = spawn(join(root, 'node_modules', '.bin', 'tsx'), [join(root, 'server', 'server.ts')], {
+      cwd: root, stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, PORT: String(p), APEX_DATA_DIR: dir, ADMIN_TOKEN: ADMIN, ...extra },
+    });
+    let out = '';
+    c.stdout?.on('data', (d: Buffer) => { out += d.toString(); });
+    c.stderr?.on('data', (d: Buffer) => { out += d.toString(); });
+    return { c, u, getOut: () => out };
+  };
+  const healthP7 = async (u: string, ms = 12000): Promise<Record<string, unknown> | null> => {
+    const t0 = Date.now();
+    while (Date.now() - t0 < ms) {
+      try { const r = await fetch(new URL('/health', u)); if (r.ok) return await r.json() as Record<string, unknown>; } catch { /* not up yet */ }
+      await wait(150);
+    }
+    return null;
+  };
+  const killP7 = async (s: ReturnType<typeof spawnP7>) => {
+    try { s.c.kill('SIGTERM'); } catch { /* gone */ }
+    await wait(800);
+    try { if (s.c.exitCode === null && s.c.signalCode === null) s.c.kill('SIGKILL'); } catch { /* gone */ }
+  };
+  {
+    // SIGKILL of the REAL server → kernel releases the flock (watchdog pipe
+    // EOF) → the next boot takes over with no stale-pid logic at all.
+    const dir = mkdtempSync(join(tmpdir(), 'apexslots-soak-kill-'));
+    const a = spawnP7(dir);
+    let b: ReturnType<typeof spawnP7> | null = null;
+    try {
+      const h = await healthP7(a.u);
+      check('soak p7: crash-test server starts in flock mode', h?.lock === 'flock', JSON.stringify(h?.lock));
+      const realPid = Number.parseInt(readFileSync(join(dir, 'server.pid'), 'utf8').trim(), 10);
+      process.kill(realPid, 'SIGKILL');
+      await wait(700);
+      b = spawnP7(dir);
+      const hb = await healthP7(b.u);
+      check('soak p7: SIGKILL crash auto-releases the lock — next boot takes over', !!hb);
+    } finally {
+      await killP7(a);
+      if (b) await killP7(b);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  {
+    // Two servers race a STALE lock (dead pid content) → exactly one writer.
+    const dir = mkdtempSync(join(tmpdir(), 'apexslots-soak-race-'));
+    const dead = spawnSync(process.execPath, ['-e', '']);
+    writeFileSync(join(dir, 'server.lock'), `${dead.pid}\n`);
+    const s1 = spawnP7(dir), s2 = spawnP7(dir);
+    try {
+      const [h1, h2] = await Promise.all([healthP7(s1.u, 15000), healthP7(s2.u, 15000)]);
+      check('soak p7: concurrent stale-lock boot yields exactly one writer', [h1, h2].filter(Boolean).length === 1, `h1=${!!h1} h2=${!!h2}`);
+      const loser = h1 ? s2 : s1;
+      await wait(1000);
+      check('soak p7: the loser refuses to start', loser.c.exitCode !== null && loser.c.exitCode !== 0 && /REFUSING TO START/.test(loser.getOut()), `code=${loser.c.exitCode}`);
+    } finally {
+      await killP7(s1); await killP7(s2);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  {
+    // .bak trust window, SYNC flush path: two publishes during pending boot
+    // validation (the first save must not establish trust), then SIGTERM with
+    // the second still in debounce — the shutdown flush must persist main but
+    // never rotate .bak from the unvalidated state.
+    const dir = mkdtempSync(join(tmpdir(), 'apexslots-soak-bak-'));
+    const officials = officialTracks();
+    const stamp = Date.now().toString(36);
+    const seed = Array.from({ length: 700 }, (_, i) => ({
+      def: { ...structuredClone(officials[i % officials.length]), id: `soak7-seed-${i}-${stamp}`, name: `Seed ${i}` },
+      ownerHash: null, plays: 0, publishedAt: 1700000000000, status: 'approved',
+    }));
+    writeFileSync(join(dir, 'published-tracks.json'), JSON.stringify(seed));
+    const s = spawnP7(dir);
+    try {
+      const h = await healthP7(s.u);
+      check('soak p7: trust-window server starts with validation pending', !!h && (h.pendingValidation as number) > 0, `pending=${h?.pendingValidation}`);
+      const sock = await new Promise<Socket>((resolve, reject) => {
+        const sk = io(s.u, { transports: ['websocket'], timeout: 6000, auth: { ownerId: 'soak7-owner' } });
+        sk.on('connect', () => resolve(sk));
+        sk.on('connect_error', reject);
+        setTimeout(() => reject(new Error('soak7 connect timeout')), 8000);
+      });
+      const pub1 = `soak7-pub1-${stamp}`, pub2 = `soak7-pub2-${stamp}`;
+      const p1 = once(sock, 'publish-result', 4000) as Promise<{ ok: boolean } | null>;
+      sock.emit('publish-track', { track: { ...base, id: pub1, name: 'Soak7 Pub1' } });
+      const r1 = await p1;
+      // Wait for the first debounced save to land (inside the window).
+      let landed = false;
+      for (let i = 0; i < 50 && !landed; i++) {
+        await wait(100);
+        const mm = JSON.parse(readFileSync(join(dir, 'published-tracks.json'), 'utf8')) as Array<{ def: { id: string } }>;
+        landed = mm.some((e) => e.def.id === pub1);
+      }
+      const p2 = once(sock, 'publish-result', 4000) as Promise<{ ok: boolean } | null>;
+      sock.emit('publish-track', { track: { ...base, id: pub2, name: 'Soak7 Pub2' } });
+      const r2 = await p2;
+      sock.disconnect();
+      check('soak p7: publishes accepted during pending validation', r1?.ok === true && r2?.ok === true && landed);
+      await killP7(s); // SIGTERM inside the validation window → sync flush of pub2
+      const main = JSON.parse(readFileSync(join(dir, 'published-tracks.json'), 'utf8')) as Array<{ def: { id: string } }>;
+      check('soak p7: SIGTERM flush persisted the in-debounce publish', main.some((e) => e.def.id === pub1) && main.some((e) => e.def.id === pub2));
+      check('soak p7: SIGTERM flush did NOT rotate .bak from unvalidated state', !existsSync(join(dir, 'published-tracks.json.bak')), readdirSync(dir).join(','));
+    } finally {
+      await killP7(s);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  check('main soak server healthy after phase 7', await healthy());
 
   // Final publish is in-flight inside the 250 ms debounce when cleanup()
   // SIGTERMs the server — the shutdown flush must still persist it. Free

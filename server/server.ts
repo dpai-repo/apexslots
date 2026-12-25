@@ -5,9 +5,10 @@
 // Players who drop out are taken over by AI drivers so races never stall.
 
 import { createServer } from 'node:http';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { closeSync, copyFileSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { promises as fsp } from 'node:fs';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Server, type Socket } from 'socket.io';
@@ -391,7 +392,7 @@ const DATA_FILE = join(DATA_DIR, 'published-tracks.json');
 const BAK_FILE = `${DATA_FILE}.bak`;
 const LOCK_FILE = join(DATA_DIR, 'server.lock');
 const PID_FILE = join(DATA_DIR, 'server.pid');
-let saveBlocked = false; // set only when a corrupt file could not be quarantined: saves then refuse to overwrite it
+let saveBlocked = false; // set when a corrupt file could not be quarantined OR the data-dir lock was lost: saves then refuse to write
 let serverReady = false; // readiness (/health): true only after the registry load settled without blocking saves
 // Ongoing save health (Phase 4): /health must reflect CURRENT save failures,
 // not just load-time blockage. Set on any failed write (incl. dir-fsync),
@@ -405,17 +406,35 @@ function noteSaveSuccess() { lastSaveError = null; lastSaveErrorAt = 0; }
 // matches the payload) or it is the boot-loaded file after every loaded
 // entry passed fullValidation. An externally modified/corrupted main never
 // overwrites .bak; the save still writes a fresh main from memory.
+// Phase 7: a self-write only establishes trust once the boot validation pass
+// has COMPLETED — while it is pending, memory (and thus the payload) can
+// still hold unchecked geometry, so .bak must not rotate from it.
 let mainDigest: string | null = null; // sha256 of the known-good main contents
 let mainTrusted = false;
 let bootMainDigest: string | null = null; // digest of the main file as loaded at boot
 let bootQuarantined = 0; // entries quarantined by the boot validation pass
+let bootValidationDone = false; // gates mainTrusted on self-writes (Phase 7)
 const sha256 = (data: string | Buffer): string => createHash('sha256').update(data).digest('hex');
-// Exclusive-writer lock (Phase 4): two servers on one data dir would clobber
-// each other's registry (each holds its own in-memory copy and rewrites the
-// whole file). The lock carries the holder's pid; a dead holder's lock is
-// stale and taken over. deploy.sh's nohup fallback SIGTERMs the REAL server
-// process via the server-written pidfile (wrapper pids don't relay signals).
+// Exclusive-writer lock (Phase 4, race-safe in Phase 7): two servers on one
+// data dir would clobber each other's registry (each holds its own in-memory
+// copy and rewrites the whole file). Primary mode: an flock(2) held by a
+// coprocess for our whole lifetime — the kernel releases it on ANY death
+// (crash/SIGKILL included), so there is no stale-pid logic and no PID-reuse
+// false positive. The lock file still carries our pid (+ a per-boot token)
+// for operators, and server.pid carries the REAL server pid (tsx/npm wrappers
+// spawn children). deploy.sh's nohup fallback SIGTERMs that pid. Fallback
+// mode (no util-linux flock, or APEX_LOCK_FLOCK=0): the Phase-4 link(2) lock,
+// hardened — stale takeover re-verifies the exact dead content before
+// unlink, a settle recheck catches a racing takeover, and EVERY save
+// re-verifies lock ownership so a displaced writer aborts instead of writing.
 let lockHeld = false;
+let lockMode: 'flock' | 'link' | null = null;
+let lockChild: ChildProcess | null = null; // flock parent; its stdin pipe is the crash watchdog
+let lockCatPid = 0; // the exec'd cat that holds the flock fd (SIGTERM-immune)
+const LOCK_TOKEN = randomUUID(); // per-boot identity: pid alone is reusable, pid+token is not
+let lockContent = ''; // exact bytes we wrote into LOCK_FILE
+let lockWatchTimer: NodeJS.Timeout | null = null;
+let flockFailReason = ''; // stderr of a failed flock attempt (refusal diagnostics)
 
 function tokenHash(v: unknown): string | null {
   if (typeof v !== 'string' || v.length < 8 || v.length > 128) return null;
@@ -529,6 +548,9 @@ function loadRegistry() {
     }
   }
   console.log('[apexslots] no usable registry file — starting empty (any corrupt file was quarantined above, never overwritten)');
+  // Nothing to validate: complete immediately so self-writes can establish
+  // trust (Phase 7 gates mainTrusted on bootValidationDone).
+  startLoadValidation([]);
 }
 // ── Boot geometry validation (Phase 4) ──────────────────────────────────────
 // Structural sanitising on load is not enough: a tampered file can carry
@@ -575,6 +597,10 @@ function validateChunk() {
   completeBootValidation();
 }
 function completeBootValidation() {
+  // Phase 7: from here on every registry entry is validated (boot-loaded ones
+  // checked, runtime ones checked in the publish handler), so self-writes may
+  // establish trust. Before this point they must NOT (the .bak trust window).
+  bootValidationDone = true;
   // The boot-loaded main becomes known-good (eligible for .bak rotation)
   // only if every loaded entry passed AND no save has replaced it since.
   if (bootMainDigest !== null && mainDigest === bootMainDigest && bootQuarantined === 0) mainTrusted = true;
@@ -598,7 +624,7 @@ function quarantineInvalidEntries(entries: PublishedTrack[]) {
     saveBlocked = true;
   }
 }
-// ── Exclusive-writer lock & pidfile (Phase 4) ───────────────────────────────
+// ── Exclusive-writer lock & pidfile (Phase 4; race-safe flock in Phase 7) ───
 function pidAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try { process.kill(pid, 0); return true; }
@@ -610,16 +636,106 @@ function readPidFile(path: string): number | null {
     return Number.isInteger(n) && n > 0 ? n : null;
   } catch { return null; }
 }
+function readLockContent(): string | null {
+  try { return readFileSync(LOCK_FILE, 'utf8'); } catch { return null; }
+}
+/** The flock is held by the exec'd cat, NOT by the flock parent (which dies
+ * on a cgroup-wide SIGTERM while cat — SIGTERM-immune — keeps the fd). */
+function catAlive(): boolean {
+  if (!lockCatPid) return false;
+  try { process.kill(lockCatPid, 0); return true; }
+  catch (e) { return (e as NodeJS.ErrnoException).code === 'EPERM'; }
+}
+/** Ownership re-verification, run at EVERY save (both lock modes): a writer
+ * displaced by a racing boot must abort before it writes, never clobber. */
+function lockStillOurs(): boolean {
+  if (!lockHeld) return false;
+  if (lockMode === 'flock' && !catAlive()) return false;
+  return readLockContent() === lockContent;
+}
+function noteLockLost(why: string) {
+  lockHeld = false;
+  saveBlocked = true;
+  if (lockWatchTimer) { clearInterval(lockWatchTimer); lockWatchTimer = null; }
+  console.error(`[apexslots] DATA-DIR LOCK LOST (${why}) — saves BLOCKED: another writer may own ${DATA_DIR}. Restart this server to re-acquire the lock; never run two servers on one data dir.`);
+  noteSaveFailure(new Error(`data-dir lock lost: ${why}`));
+}
+function assertLockOwnership() {
+  if (lockStillOurs()) return;
+  const why = lockMode === 'flock' ? 'lock holder process died' : 'lock file no longer carries our pid+token (displaced by another booting server?)';
+  noteLockLost(why);
+  throw new Error('data-dir lock lost — refusing to write');
+}
+function onLockChildExit() {
+  if (!lockHeld || shuttingDown) return; // expected release on shutdown
+  // systemd SIGTERMs the whole cgroup: the flock parent dies but cat keeps
+  // the fd (trap "" TERM survives exec) — the lock is NOT lost while we flush.
+  if (catAlive()) return;
+  noteLockLost('lock holder process exited');
+}
+function startLockWatch() {
+  if (lockMode !== 'flock') return;
+  // Prompt detection even on a quiet server (no saves to trigger the check).
+  lockWatchTimer = setInterval(() => {
+    if (!lockHeld || shuttingDown) return;
+    if (!catAlive()) noteLockLost('lock holder process died');
+  }, 5000);
+  lockWatchTimer.unref();
+}
+const FLOCK_HANDSHAKE = 'apexlock-ok';
+/**
+ * Primary lock (Phase 7): flock(2) via util-linux flock(1), held for the
+ * process lifetime by a coprocess chain `flock → sh → exec cat`:
+ *  - flock forks; parent and cat both hold the lock fd on LOCK_FILE's inode.
+ *  - cat ignores SIGTERM (the shell trap survives exec), so a cgroup-wide
+ *    SIGTERM never releases the lock before our shutdown flush completes.
+ *  - cat blocks on the stdin pipe WE keep open. Any death of this server —
+ *    crash or SIGKILL included — closes the pipe, cat sees EOF and exits, and
+ *    the KERNEL releases the flock. No stale-pid logic, no PID-reuse false
+ *    positive, no takeover race: flock -n arbitrates concurrent boots.
+ * The handshake line reports cat's pid (sh's pid survives exec) so ownership
+ * can be re-verified at every save. Resolves 'unavailable' when flock(1) is
+ * missing (non-Linux dev hosts) → hardened link-lock fallback.
+ */
+function tryFlockLock(): Promise<'acquired' | 'refused' | 'unavailable'> {
+  return new Promise((resolve) => {
+    let child: ChildProcess;
+    try {
+      child = spawn('flock', ['-n', LOCK_FILE, 'sh', '-c', `trap "" TERM; echo ${FLOCK_HANDSHAKE} $$; exec cat`],
+        { stdio: ['pipe', 'pipe', 'pipe'] });
+    } catch { resolve('unavailable'); return; }
+    let out = '';
+    let settled = false;
+    const finish = (r: 'acquired' | 'refused' | 'unavailable') => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(r);
+    };
+    const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* gone */ } finish('refused'); }, 5000);
+    child.on('error', () => { finish('unavailable'); }); // ENOENT: no flock binary → fallback
+    child.stderr?.on('data', (d: Buffer) => { flockFailReason += d.toString(); });
+    child.stdout?.on('data', (d: Buffer) => {
+      out += d.toString();
+      const m = out.match(new RegExp(`${FLOCK_HANDSHAKE} (\\d+)`));
+      if (m && !settled) {
+        lockChild = child;
+        lockCatPid = Number(m[1]);
+        child.on('exit', () => { onLockChildExit(); });
+        finish('acquired');
+      }
+    });
+    child.on('exit', () => { finish('refused'); }); // exited before the handshake → contention/error
+  });
+}
 /**
  * Acquire the exclusive writer lock on DATA_DIR. A live holder → refuse to
- * start (exit 1): a second server would clobber the registry. A dead holder
- * (crash/SIGKILL) → stale lock, taken over. Creation is atomic via link(2)
- * of a unique temp file; after winning, the lock content is re-verified so
- * a stale-takeover race between two booting servers leaves exactly one
- * survivor. An unwritable dir (permissions) degrades to saveBlocked/503 —
- * the same semantics as an unquarantinable corrupt file — instead of dying.
+ * start (exit 1): a second server would clobber the registry. With flock the
+ * kernel auto-releases on holder death, so a crashed predecessor never blocks
+ * the next boot. An unwritable dir (permissions) degrades to saveBlocked/503
+ * — the same semantics as an unquarantinable corrupt file — instead of dying.
  */
-function acquireDataDirLock() {
+async function acquireDataDirLock() {
   try {
     mkdirSync(DATA_DIR, { recursive: true });
   } catch (err) {
@@ -627,12 +743,58 @@ function acquireDataDirLock() {
     saveBlocked = true;
     return;
   }
+  // Writability probe ('a' creates without truncating a live holder's pid).
+  try {
+    const fd = openSync(LOCK_FILE, 'a');
+    closeSync(fd);
+  } catch (err) {
+    console.error(`[apexslots] cannot write lock file in ${DATA_DIR} — saves blocked (directory ownership/permissions?)`, err);
+    saveBlocked = true;
+    return;
+  }
+  lockContent = `${process.pid}\n${LOCK_TOKEN}\n`;
+  if (process.env.APEX_LOCK_FLOCK !== '0') {
+    const r = await tryFlockLock();
+    if (r === 'acquired') {
+      lockMode = 'flock';
+      lockHeld = true;
+      try {
+        writeFileSync(LOCK_FILE, lockContent); // operator visibility: holder pid + boot token
+      } catch (err) {
+        console.error('[apexslots] lock acquired but its pid content is unwritable — saves blocked', err);
+        saveBlocked = true;
+      }
+      startLockWatch();
+      return;
+    }
+    if (r === 'refused') {
+      const holder = readPidFile(LOCK_FILE);
+      if (holder !== null && pidAlive(holder)) {
+        console.error(`[apexslots] REFUSING TO START: another server (pid ${holder}) holds the lock on ${DATA_DIR} — two writers would clobber the registry. Stop it first, or use a different APEX_DATA_DIR.`);
+      } else {
+        console.error(`[apexslots] REFUSING TO START: could not acquire the data-dir lock on ${DATA_DIR}${flockFailReason ? ` (${flockFailReason.trim()})` : ''}`);
+      }
+      process.exit(1);
+    }
+    console.error('[apexslots] flock(1) unavailable — using the link-based lock fallback (set APEX_LOCK_FLOCK=0 to force it)');
+  }
+  await acquireLinkLock();
+}
+/**
+ * Fallback lock (no util-linux flock): Phase-4 link(2) of a unique temp file,
+ * hardened for Phase 7. The lock content carries pid + a per-boot token;
+ * stale takeover only unlinks when the content is STILL exactly the dead
+ * bytes we judged (a fresh live lock never matches), a settle recheck catches
+ * a racing takeover microseconds later, and every save re-verifies ownership
+ * (assertLockOwnership) so a displaced writer aborts before writing.
+ */
+async function acquireLinkLock() {
   const tmp = `${LOCK_FILE}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
   // process.exit() skips finally blocks — every refusal path must drop the
   // temp lock itself so a refused boot never strands a .tmp- file.
   const dropTmp = () => { try { unlinkSync(tmp); } catch { /* already gone */ } };
   try {
-    writeFileSync(tmp, `${process.pid}\n`);
+    writeFileSync(tmp, lockContent);
   } catch (err) {
     console.error(`[apexslots] cannot write lock file in ${DATA_DIR} — saves blocked (directory ownership/permissions?)`, err);
     saveBlocked = true;
@@ -642,11 +804,21 @@ function acquireDataDirLock() {
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
         linkSync(tmp, LOCK_FILE); // atomic: EEXIST when another server holds it
-        if (readPidFile(LOCK_FILE) !== process.pid) {
+        if (readLockContent() !== lockContent) {
           console.error('[apexslots] REFUSING TO START: lost the data-dir lock race to another booting server');
           dropTmp();
           process.exit(1);
         }
+        // Settle recheck: a racer that judged the OLD lock stale before our
+        // link may unlink us microseconds later. Let that interleaving
+        // surface, then re-verify; per-save checks cover anything later.
+        await new Promise((r) => setTimeout(r, 50));
+        if (readLockContent() !== lockContent) {
+          console.error('[apexslots] REFUSING TO START: lost the data-dir lock race to another booting server (stale-takeover race)');
+          dropTmp();
+          process.exit(1);
+        }
+        lockMode = 'link';
         lockHeld = true;
         return;
       } catch (e) {
@@ -657,9 +829,12 @@ function acquireDataDirLock() {
           dropTmp();
           process.exit(1);
         }
-        // Stale lock (dead/unreadable pid): remove and retry. The post-link
-        // verification above arbitrates any race with another booting server.
-        try { unlinkSync(LOCK_FILE); } catch { /* another process raced us */ }
+        // Stale lock (dead/unreadable pid): remove ONLY if the content is
+        // still exactly what we judged dead — never a fresh live lock that
+        // landed since. The settle recheck + per-save ownership verification
+        // close the remaining microscopic window.
+        const observed = readLockContent();
+        try { if (readLockContent() === observed) unlinkSync(LOCK_FILE); } catch { /* another process raced us */ }
       }
     }
     console.error(`[apexslots] REFUSING TO START: could not acquire the data-dir lock on ${DATA_DIR} after retries`);
@@ -685,7 +860,17 @@ function writePidFile() {
 function releaseDataDirLock() {
   if (!lockHeld) return;
   lockHeld = false;
-  try { if (readPidFile(LOCK_FILE) === process.pid) unlinkSync(LOCK_FILE); } catch { /* gone */ }
+  if (lockWatchTimer) { clearInterval(lockWatchTimer); lockWatchTimer = null; }
+  if (lockMode === 'flock') {
+    // EOF on the watchdog pipe makes cat exit; SIGKILL belts-and-braces it
+    // (cat ignores SIGTERM by design). The kernel then releases the flock.
+    try { lockChild?.stdin?.end(); } catch { /* gone */ }
+    try { lockChild?.kill('SIGKILL'); } catch { /* gone */ }
+    if (lockCatPid) { try { process.kill(lockCatPid, 'SIGKILL'); } catch { /* gone */ } }
+    lockChild = null;
+    lockCatPid = 0;
+  }
+  try { if (readLockContent() === lockContent) unlinkSync(LOCK_FILE); } catch { /* gone */ }
   try { if (readPidFile(PID_FILE) === process.pid) unlinkSync(PID_FILE); } catch { /* gone */ }
 }
 /** Stranded temp files from a crashed writer (the lock guarantees we're alone). */
@@ -717,7 +902,7 @@ let saveSeq = 0;
 let shuttingDown = false;
 function saveRegistry() {
   if (saveBlocked) {
-    console.error(`[apexslots] registry save SKIPPED: a corrupt file in ${DATA_DIR} could not be quarantined — operator intervention required`);
+    console.error(`[apexslots] registry save SKIPPED: saves are blocked (an unquarantinable corrupt file, or a lost data-dir lock — see the error log); operator intervention required`);
     return;
   }
   saveDirty = true;
@@ -794,6 +979,7 @@ function rotateBakIfGoodSync(): string | null {
 }
 /** Synchronous flush payload (shutdown path): same temp+fsync+.bak+rename dance. */
 function writeRegistrySync() {
+  assertLockOwnership(); // Phase 7: a displaced writer aborts, never clobbers
   mkdirSync(DATA_DIR, { recursive: true });
   const payload = JSON.stringify([...registry.values()], null, 1);
   const tmp = `${DATA_FILE}.tmp-${process.pid}-${++saveSeq}`;
@@ -805,7 +991,9 @@ function writeRegistrySync() {
     renameSync(tmp, DATA_FILE);
     fsyncDirSync(DATA_DIR);
     mainDigest = sha256(payload);
-    mainTrusted = true;
+    // Phase 7: trust only once boot validation completed — a self-write while
+    // it is pending can carry unchecked geometry, which must never reach .bak.
+    mainTrusted = bootValidationDone;
     noteSaveSuccess();
   } catch (e) {
     noteSaveFailure(e);
@@ -823,6 +1011,7 @@ async function flushSaveAsync(): Promise<void> {
       const tmp = `${DATA_FILE}.tmp-${process.pid}-${++saveSeq}`;
       let bakTmp: string | null = null;
       try {
+        assertLockOwnership(); // Phase 7: a displaced writer aborts, never clobbers
         await fsp.mkdir(DATA_DIR, { recursive: true });
         await fsp.writeFile(tmp, payload);
         await fsyncFileAsync(tmp);
@@ -830,7 +1019,8 @@ async function flushSaveAsync(): Promise<void> {
         await fsp.rename(tmp, DATA_FILE);
         await fsyncDirAsync(DATA_DIR);
         mainDigest = sha256(payload);
-        mainTrusted = true;
+        // Phase 7: trust only once boot validation completed (see writeRegistrySync).
+        mainTrusted = bootValidationDone;
         noteSaveSuccess(); // /health recovers on the next successful write
       } catch (e) {
         console.error(`[apexslots] FAILED to save track registry to ${DATA_FILE} — changes since the last good write are at risk; will retry (/health reports 503 until a save succeeds)`, e);
@@ -838,7 +1028,7 @@ async function flushSaveAsync(): Promise<void> {
         try { await fsp.rm(tmp, { force: true }); } catch { /* temp may not exist */ }
         if (bakTmp) { try { await fsp.rm(bakTmp, { force: true }); } catch { /* already renamed/gone */ } }
         saveDirty = true;
-        if (!shuttingDown && !saveTimer) {
+        if (!shuttingDown && !saveTimer && !saveBlocked) {
           saveTimer = setTimeout(() => { saveTimer = null; void flushSaveAsync(); }, 2000);
         }
         break;
@@ -1023,6 +1213,7 @@ const httpServer = createServer((req, res) => {
       ok, ready: ok,
       rooms: rooms.size, sockets: io.sockets.sockets.size, tracks: registry.size,
       pendingValidation: validationPending, // loaded tracks not yet fullValidation-checked (unavailable)
+      lock: lockHeld ? lockMode : 'none', // Phase 7: 'flock' (kernel-arbitrated) or 'link' (fallback)
       ...(ok ? {} : { reason: (!serverReady || saveBlocked) ? 'registry-unavailable' : 'save-failing' }),
       ...(lastSaveError !== null ? { saveError: lastSaveError, saveErrorAt: lastSaveErrorAt } : {}),
     };
@@ -2027,8 +2218,8 @@ io.on('connection', (socket) => {
 // registry, clean stranded temps from any crashed predecessor, publish our
 // real pid, then load + start the background geometry validation. Runs after
 // all module definitions so the empty-registry completion path can safely
-// touch the list cache.
-acquireDataDirLock(); // exits when another live server owns this data dir
+// touch the list cache. Phase 7: lock acquisition is async (flock handshake).
+await acquireDataDirLock(); // exits when another live server owns this data dir
 if (lockHeld) { cleanStrandedTemps(); writePidFile(); }
 loadRegistry();
 serverReady = !saveBlocked;
@@ -2056,7 +2247,7 @@ async function shutdown(signal: string) {
     await saveChain;
     if (saveDirty) {
       if (saveBlocked) {
-        console.error('[apexslots] registry NOT flushed on shutdown: corrupt file could not be quarantined (see startup log)');
+        console.error('[apexslots] registry NOT flushed on shutdown: saves are blocked (unquarantinable corrupt file or lost data-dir lock — see the error log)');
       } else {
         saveDirty = false;
         writeRegistrySync();
@@ -2076,6 +2267,7 @@ async function shutdown(signal: string) {
 process.on('SIGTERM', () => { void shutdown('SIGTERM'); });
 process.on('SIGINT', () => { void shutdown('SIGINT'); });
 // Best-effort lock/pidfile release on any exit path (incl. the forced-exit
-// timeout above). A SIGKILL/crash leaves a stale lock, which the next boot
-// detects via the dead pid and takes over.
+// timeout above). Phase 7: with flock, even a SIGKILL/crash releases the lock
+// — the kernel closes our watchdog pipe, the holder coprocess exits, and the
+// flock is dropped. No stale-lock state can survive us.
 process.on('exit', releaseDataDirLock);

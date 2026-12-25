@@ -3,7 +3,7 @@
 //   npm run server &  npm run test:server
 import { io, type Socket } from 'socket.io-client';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -2165,6 +2165,285 @@ check('host rematch resets room to lobby', !!fLobby && fLobby.code === finCreate
     const mod = await modP as { ok: boolean } | null;
     check('p6 E: gameplay ownerId-only socket is not admin', mod?.ok === false, JSON.stringify(mod));
     s.disconnect();
+  }
+}
+
+// ── Phase 7: data-dir lock concurrency & ops caveats ──
+// A) concurrent-boot race on a stale lock → exactly one writer (flock primary
+//    + hardened link fallback); B) SIGKILL auto-release takeover (no pid guess).
+// C) .bak boot trust window: a self-write while boot validation is pending
+//    must never rotate .bak from unvalidated geometry.
+// D) redeploy-kill: deploy.sh stops the REAL server (identity-verified pid,
+//    orphan sweep) and never kills an unrelated reused pid.
+{
+  const rootP7 = join(dirname(fileURLToPath(import.meta.url)), '..');
+  const baseP7 = structuredClone(officialTracks()[0]);
+  const stampP7 = Date.now().toString(36);
+  const spawnP7 = (dir: string, extra: Record<string, string> = {}, quiet = false) => {
+    const port = 20000 + Math.floor(Math.random() * 20000);
+    const sUrl = `http://127.0.0.1:${port}`;
+    const child = spawn(join(rootP7, 'node_modules', '.bin', 'tsx'), [join(rootP7, 'server', 'server.ts')],
+      { cwd: rootP7, env: { ...process.env, PORT: String(port), APEX_DATA_DIR: dir, ADMIN_TOKEN: 'p7-admin-token', ...extra },
+        stdio: quiet ? 'ignore' : ['ignore', 'pipe', 'pipe'] });
+    let out = '';
+    child.stdout?.on('data', (d: Buffer) => { out += d.toString(); });
+    child.stderr?.on('data', (d: Buffer) => { out += d.toString(); });
+    return { dir, sUrl, child, getOut: () => out };
+  };
+  type P7Srv = ReturnType<typeof spawnP7>;
+  const healthP7 = async (sUrl: string, ms = 12000): Promise<Record<string, unknown> | null> => {
+    const t0 = Date.now();
+    while (Date.now() - t0 < ms) {
+      try { const r = await fetch(new URL('/health', sUrl)); if (r.ok) return await r.json() as Record<string, unknown>; } catch { /* not up yet */ }
+      await wait(150);
+    }
+    return null;
+  };
+  const killP7 = async (s: P7Srv) => {
+    try { s.child.kill('SIGTERM'); } catch { /* gone */ }
+    await wait(800);
+    try { if (s.child.exitCode === null && s.child.signalCode === null) s.child.kill('SIGKILL'); } catch { /* gone */ }
+  };
+  const connectP7 = (sUrl: string, ownerId: string): Promise<Socket> => new Promise((resolve, reject) => {
+    const sock = io(sUrl, { transports: ['websocket'], timeout: 6000, auth: { ownerId } });
+    sock.on('connect', () => resolve(sock));
+    sock.on('connect_error', reject);
+    setTimeout(() => reject(new Error('p7 connect timeout')), 8000);
+  });
+  const publishP7 = async (sUrl: string, ownerId: string, id: string): Promise<boolean> => {
+    const sock = await connectP7(sUrl, ownerId);
+    const p = once(sock, 'publish-result', 4000) as Promise<{ ok: boolean } | null>;
+    sock.emit('publish-track', { track: { ...baseP7, id, name: `P7 ${id}` } });
+    const r = await p;
+    sock.disconnect();
+    return r?.ok === true;
+  };
+  const pidAliveP7 = (pid: number): boolean => { try { process.kill(pid, 0); return true; } catch { return false; } };
+
+  // A) Two servers race a STALE lock (dead pid content, no live holder) →
+  //    exactly one writer; the other refuses (or is displaced at its save).
+  for (const mode of ['flock', 'link'] as const) {
+    const dir = mkdtempSync(join(tmpdir(), 'apexslots-p7-race-'));
+    const dead = spawnSync(process.execPath, ['-e', '']); // exits immediately; pid cannot be reused this fast
+    writeFileSync(join(dir, 'server.lock'), `${dead.pid}\n`);
+    const extra: Record<string, string> = mode === 'link' ? { APEX_LOCK_FLOCK: '0' } : {};
+    const s1 = spawnP7(dir, extra), s2 = spawnP7(dir, extra);
+    try {
+      const [h1, h2] = await Promise.all([healthP7(s1.sUrl, 15000), healthP7(s2.sUrl, 15000)]);
+      let survivors: P7Srv[] = [];
+      if (h1) survivors.push(s1);
+      if (h2) survivors.push(s2);
+      if (survivors.length === 2) {
+        // Rare link-mode interleaving: both passed boot. Force a save from
+        // each — per-save ownership re-verification must displace exactly one.
+        await publishP7(s1.sUrl, `p7a-force1-${stampP7}`, `p7a-force1-${stampP7}`);
+        await publishP7(s2.sUrl, `p7a-force2-${stampP7}`, `p7a-force2-${stampP7}`);
+        await wait(1200);
+        survivors = [];
+        if (await healthP7(s1.sUrl, 2000)) survivors.push(s1);
+        if (await healthP7(s2.sUrl, 2000)) survivors.push(s2);
+      }
+      check(`p7 A (${mode}): concurrent stale-lock boot yields exactly one writer`, survivors.length === 1, `h1=${!!h1} h2=${!!h2}`);
+      if (survivors.length === 1) {
+        const winner = survivors[0];
+        const loser = winner === s1 ? s2 : s1;
+        const wh = await healthP7(winner.sUrl, 2000);
+        check(`p7 A (${mode}): winner reports lock=${mode}`, wh?.lock === mode, JSON.stringify(wh?.lock));
+        const loserOk = await healthP7(loser.sUrl, 1000);
+        check(`p7 A (${mode}): the other server refused at boot or was displaced (never a second writer)`,
+          loserOk === null && (/REFUSING TO START/.test(loser.getOut()) || /DATA-DIR LOCK LOST/.test(loser.getOut()) || loser.child.exitCode !== null),
+          `code=${loser.child.exitCode} out=${loser.getOut().slice(-160)}`);
+        const id = `p7a-win-${mode}-${stampP7}`;
+        const ok = await publishP7(winner.sUrl, `p7a-${mode}`, id);
+        await wait(600);
+        const main = JSON.parse(readFileSync(join(dir, 'published-tracks.json'), 'utf8')) as Array<{ def: { id: string } }>;
+        check(`p7 A (${mode}): the sole writer's publish persists`, ok && main.some((e) => e.def.id === id));
+      }
+    } finally {
+      await killP7(s1); await killP7(s2);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // B) SIGKILL of the REAL server: the kernel releases the flock (watchdog
+  //    pipe EOF), so the next boot takes over with no stale-pid logic — a
+  //    reused pid in the leftover lock content can never cause a refusal.
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'apexslots-p7-kill-'));
+    const a = spawnP7(dir);
+    let b: P7Srv | null = null;
+    try {
+      const h = await healthP7(a.sUrl);
+      check('p7 B: server starts in flock mode', h?.lock === 'flock', JSON.stringify(h?.lock));
+      const realPid = Number.parseInt(readFileSync(join(dir, 'server.pid'), 'utf8').trim(), 10);
+      process.kill(realPid, 'SIGKILL'); // crash: no flush, no release handler
+      await wait(700);
+      check('p7 B: SIGKILL leaves the lock file behind (stale-looking)', existsSync(join(dir, 'server.lock')));
+      b = spawnP7(dir);
+      const hb = await healthP7(b.sUrl);
+      check('p7 B: next boot takes over automatically (kernel auto-release, no pid-liveness guess)', !!hb);
+      if (hb) {
+        const newPid = Number.parseInt(readFileSync(join(dir, 'server.pid'), 'utf8').trim(), 10);
+        check('p7 B: pidfile now carries the new real server pid', newPid !== realPid && pidAliveP7(newPid));
+      }
+    } finally {
+      await killP7(a);
+      if (b) await killP7(b);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // C) .bak boot trust window: seed enough valid tracks that boot validation
+  //    runs for seconds; TWO runtime publishes + their debounced saves land
+  //    INSIDE that window and must never rotate .bak from the unvalidated
+  //    main. After the pass completes, trust establishes and .bak rotates.
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'apexslots-p7-bak-'));
+    const officials = officialTracks();
+    // 700 valid tracks: boot validation runs ~5 s, so TWO runtime publishes +
+    // their debounced saves land inside the pending window. The second save
+    // is the dangerous one: if the first self-write wrongly established trust,
+    // the second rotates .bak from a main that still holds unchecked geometry.
+    const seed = Array.from({ length: 700 }, (_, i) => ({
+      def: { ...structuredClone(officials[i % officials.length]), id: `p7c-seed-${i}-${stampP7}`, name: `Seed ${i}` },
+      ownerHash: null, plays: 0, publishedAt: 1700000000000, status: 'approved',
+    }));
+    writeFileSync(join(dir, 'published-tracks.json'), JSON.stringify(seed));
+    const s = spawnP7(dir);
+    const socks: Socket[] = [];
+    try {
+      const h = await healthP7(s.sUrl);
+      check('p7 C: seeded server starts with boot validation pending', !!h && (h.pendingValidation as number) > 0, `pending=${h?.pendingValidation}`);
+      const sock = await connectP7(s.sUrl, 'p7c-owner');
+      socks.push(sock);
+      const mainPath = join(dir, 'published-tracks.json');
+      const bakPath = join(dir, 'published-tracks.json.bak');
+      // Publish + poll for the debounced save to LAND (a fixed wait can race
+      // the in-flight temp+rename under load); record the window at landing.
+      const pubAndLand = async (id: string): Promise<{ ok: boolean; landed: boolean; pending: number; bak: boolean }> => {
+        const p = once(sock, 'publish-result', 4000) as Promise<{ ok: boolean } | null>;
+        sock.emit('publish-track', { track: { ...baseP7, id, name: `P7 ${id}` } });
+        const r = await p;
+        let landed = false; let pending = -1; let bak = true;
+        for (let i = 0; i < 50 && !landed; i++) {
+          await wait(100);
+          const hh = await healthP7(s.sUrl, 1000);
+          const mm = JSON.parse(readFileSync(mainPath, 'utf8')) as Array<{ def: { id: string } }>;
+          if (mm.some((e) => e.def.id === id)) { landed = true; pending = hh?.pendingValidation as number; bak = existsSync(bakPath); }
+        }
+        return { ok: r?.ok === true, landed, pending, bak };
+      };
+      const id1 = `p7c-pub1-${stampP7}`, id2 = `p7c-pub2-${stampP7}`;
+      const w1 = await pubAndLand(id1);
+      const w2 = await pubAndLand(id2);
+      check('p7 C: self-writes during pending validation persist to main', w1.ok && w1.landed && w2.ok && w2.landed);
+      check('p7 C: both saves landed while validation was still pending', w1.pending > 0 && w2.pending > 0, `pending=${w1.pending},${w2.pending}`);
+      check('p7 C: .bak NEVER rotated from unvalidated main (trust window closed)', !w1.bak && !w2.bak, `bak=${w1.bak},${w2.bak}`);
+      let done = false;
+      for (let i = 0; i < 100 && !done; i++) { done = (await healthP7(s.sUrl, 1000))?.pendingValidation === 0; if (!done) await wait(250); }
+      check('p7 C: boot validation completes', done);
+      // Trust establishes on the first post-validation save; .bak rotates on
+      // the next (rotation always copies the PREVIOUS known-good generation).
+      const id3 = `p7c-pub3-${stampP7}`, id4 = `p7c-pub4-${stampP7}`;
+      const w3 = await pubAndLand(id3);
+      const w4 = await pubAndLand(id4);
+      const bak = existsSync(bakPath) ? JSON.parse(readFileSync(bakPath, 'utf8')) as Array<{ def: { id: string } }> : [];
+      check('p7 C: after validation completes, .bak rotates from validated state',
+        w3.ok && w4.ok && existsSync(bakPath) && bak.some((e) => e.def.id === id1) && bak.some((e) => e.def.id === id2) && bak.some((e) => e.def.id === id3), `bak=${bak.length}`);
+    } finally {
+      for (const sock of socks) { try { sock.disconnect(); } catch { /* gone */ } }
+      await killP7(s);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // D) Redeploy-kill (deploy.sh nohup stop): identity-verified kill of the
+  //    REAL server, orphan sweep for the pre-Phase-4 migration, and never a
+  //    reused unrelated pid. Exercises stop_nohup_predecessor by sourcing
+  //    deploy.sh (main() does not run when sourced).
+  {
+    const bashStop = (pidfile: string, dataDir: string): Promise<{ code: number | null; out: string }> => new Promise((resolve) => {
+      // Clear positional args before sourcing: deploy.sh's top-level flag
+      // parser would otherwise consume the caller's "$1"/"$2" and die.
+      const b = spawn('bash', ['-c', 'pf="$1"; dd="$2"; set --; source scripts/deploy.sh; stop_nohup_predecessor "$pf" "$dd"', 'bash', pidfile, dataDir],
+        { cwd: rootP7, stdio: ['ignore', 'pipe', 'pipe'] });
+      let out = '';
+      b.stdout?.on('data', (d: Buffer) => { out += d.toString(); });
+      b.stderr?.on('data', (d: Buffer) => { out += d.toString(); });
+      const t = setTimeout(() => { try { b.kill('SIGKILL'); } catch { /* gone */ } resolve({ code: null, out }); }, 30000);
+      b.once('exit', (code) => { clearTimeout(t); resolve({ code, out }); });
+    });
+
+    // D1: server.pid preferred; a legacy pidfile pointing at an UNRELATED
+    //     live process must not be killed (identity verification).
+    {
+      const dir = mkdtempSync(join(tmpdir(), 'apexslots-p7-deploy-'));
+      const legacyDir = mkdtempSync(join(tmpdir(), 'apexslots-p7-legacy-'));
+      const legacyPidfile = join(legacyDir, 'apexslots.pid');
+      const sleep = spawn('sleep', ['60'], { stdio: 'ignore' });
+      writeFileSync(legacyPidfile, `${sleep.pid}\n`);
+      const s = spawnP7(dir);
+      try {
+        const h = await healthP7(s.sUrl);
+        check('p7 D1: server up for redeploy test', !!h);
+        const realPid = Number.parseInt(readFileSync(join(dir, 'server.pid'), 'utf8').trim(), 10);
+        const res = await bashStop(legacyPidfile, dir);
+        await wait(400);
+        check('p7 D1: redeploy stops the REAL server via server.pid', !pidAliveP7(realPid), `code=${res.code} out=${res.out.slice(-200)}`);
+        check('p7 D1: unrelated live pid in the legacy pidfile is NOT killed (identity check)', pidAliveP7(sleep.pid!));
+      } finally {
+        try { sleep.kill('SIGKILL'); } catch { /* gone */ }
+        await killP7(s);
+        rmSync(dir, { recursive: true, force: true });
+        rmSync(legacyDir, { recursive: true, force: true });
+      }
+    }
+
+    // D2: migration orphan — no server.pid (pre-Phase-4), the legacy pidfile
+    //     records a WRAPPER whose SIGKILL orphaned the real server child.
+    //     The data-dir-scoped sweep must find and stop the orphan.
+    {
+      const dir = mkdtempSync(join(tmpdir(), 'apexslots-p7-orphan-'));
+      const legacyDir = mkdtempSync(join(tmpdir(), 'apexslots-p7-legacy-'));
+      const legacyPidfile = join(legacyDir, 'apexslots.pid');
+      const s = spawnP7(dir, {}, true); // stdio ignore: the orphan must not die via EPIPE
+      try {
+        const h = await healthP7(s.sUrl);
+        check('p7 D2: server up for orphan test', !!h);
+        const realPid = Number.parseInt(readFileSync(join(dir, 'server.pid'), 'utf8').trim(), 10);
+        s.child.kill('SIGKILL'); // kill the WRAPPER only — the server child survives
+        await wait(500);
+        check('p7 D2: wrapper SIGKILL orphans the real server (still alive)', pidAliveP7(realPid));
+        rmSync(join(dir, 'server.pid')); // pre-Phase-4: the server never wrote one
+        writeFileSync(legacyPidfile, `${s.child.pid}\n`); // legacy records the (dead) wrapper
+        const res = await bashStop(legacyPidfile, dir);
+        await wait(400);
+        check('p7 D2: orphan sweep stops the real server (no leftover writer)', !pidAliveP7(realPid), `code=${res.code} out=${res.out.slice(-200)}`);
+        check('p7 D2: orphan shut down cleanly (lock released)', !existsSync(join(dir, 'server.lock')), readdirSync(dir).join(','));
+      } finally {
+        await killP7(s);
+        rmSync(dir, { recursive: true, force: true });
+        rmSync(legacyDir, { recursive: true, force: true });
+      }
+    }
+
+    // D3: pid-reuse guard on the legacy fallback — no server.pid, the legacy
+    //     pidfile's pid is alive but is NOT a server → warn, never kill.
+    {
+      const dir = mkdtempSync(join(tmpdir(), 'apexslots-p7-reuse-'));
+      const legacyDir = mkdtempSync(join(tmpdir(), 'apexslots-p7-legacy-'));
+      const legacyPidfile = join(legacyDir, 'apexslots.pid');
+      const sleep = spawn('sleep', ['60'], { stdio: 'ignore' });
+      writeFileSync(legacyPidfile, `${sleep.pid}\n`);
+      try {
+        const res = await bashStop(legacyPidfile, dir);
+        check('p7 D3: reused unrelated pid is left alone with a warning', pidAliveP7(sleep.pid!) && /pid reuse/.test(res.out), `code=${res.code} out=${res.out.slice(-200)}`);
+      } finally {
+        try { sleep.kill('SIGKILL'); } catch { /* gone */ }
+        rmSync(dir, { recursive: true, force: true });
+        rmSync(legacyDir, { recursive: true, force: true });
+      }
+    }
   }
 }
 
