@@ -314,6 +314,107 @@ install_admin_env_file() {
   log "ADMIN_TOKEN installed root-only (0600) at $ADMIN_ENV_FILE (the systemd unit carries no secret)"
 }
 
+# ── 6b. nohup predecessor stop (Phase 7: identity-verified + orphan sweep) ───
+cmdline_of() { # $1 = pid — full command line (NULs → spaces), empty if gone
+  if [ -r "/proc/$1/cmdline" ]; then tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null || true
+  else ps -p "$1" -o args= 2>/dev/null || true; fi
+}
+srv_data_dir() { # $1 = pid → the data dir that server process owns
+  # APEX_DATA_DIR from its environment (relative values resolve against the
+  # repo root, exactly like server.ts); unset → the default server-data/.
+  local envval=""
+  if [ -r "/proc/$1/environ" ]; then
+    envval="$(tr '\0' '\n' < "/proc/$1/environ" 2>/dev/null | sed -n 's/^APEX_DATA_DIR=//p' | head -1 || true)"
+  fi
+  if [ -n "$envval" ]; then
+    case "$envval" in /*) printf '%s' "$envval";; *) printf '%s' "$REPO_DIR/$envval";; esac
+  else
+    printf '%s' "$REPO_DIR/server-data"
+  fi
+}
+apex_pid_kind() { # $1 = pid → "server" | "wrapper" | "" — identity check before ANY kill
+  local pid="$1" cl cwd
+  case "$pid" in ''|*[!0-9]*) return 0;; esac
+  cl="$(cmdline_of "$pid")"
+  [ -n "$cl" ] || return 0
+  case "$cl" in *"$REPO_DIR/server/server.ts"*) echo server; return 0;; esac
+  cwd="$(readlink "/proc/$pid/cwd" 2>/dev/null || true)"
+  if [ "$cwd" = "$REPO_DIR" ]; then
+    case "$cl" in
+      *server/server.ts*) echo server; return 0;;
+      *npm*|*tsx*) echo wrapper; return 0;; # legacy npm/tsx launcher (pre-Phase-4 pidfile)
+    esac
+  fi
+  return 0
+}
+orphan_server_pids() { # $1 = data dir — REAL apexslots server processes for THIS repo AND data dir
+  local want="$1" p pid cl out=""
+  if [ -d /proc ]; then
+    for p in /proc/[0-9]*; do
+      pid="${p#/proc/}"
+      cl="$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null)" || continue
+      case "$cl" in
+        *"$REPO_DIR/server/server.ts"*) ;;
+        *server/server.ts*) [ "$(readlink "$p/cwd" 2>/dev/null || true)" = "$REPO_DIR" ] || continue;;
+        *) continue;;
+      esac
+      # Scope to the data dir being redeployed: never touch a different
+      # instance (e.g. another APEX_DATA_DIR on the same host).
+      if [ "$(srv_data_dir "$pid")" = "$want" ]; then out="$out $pid"; fi
+    done
+  elif command -v ps >/dev/null 2>&1; then
+    # No /proc (e.g. macOS dev host): match the absolute script path; skip the
+    # awk filter itself (its -v argument carries the pattern). Environ is not
+    # readable here, so the data-dir scoping falls back to the script match.
+    out="$(ps -eo pid=,args= | awk -v pat="$REPO_DIR/server/server.ts" '$2 != "awk" && index($0, pat) { print $1 }' || true)"
+  fi
+  printf '%s' "$out"
+}
+stop_nohup_predecessor() { # $1 = legacy pidfile, $2 = data dir
+  local pidfile="$1" data_dir="$2"
+  # Prefer the pid the SERVER wrote (Phase 4): npm (and tsx) wrappers spawn
+  # children, so SIGTERM to a wrapper pid may never reach the real server —
+  # an orphan would race the new instance on the same data dir. Fall back to
+  # the legacy recorded pid ONLY when server.pid is absent (pre-Phase-4).
+  local oldpid=""
+  if [ -f "$data_dir/server.pid" ]; then oldpid="$(cat "$data_dir/server.pid" 2>/dev/null || true)"; fi
+  if [ -z "$oldpid" ] && [ -f "$pidfile" ]; then oldpid="$(cat "$pidfile" 2>/dev/null || true)"; fi
+  local kill_pids="" p kind
+  if [ -n "$oldpid" ] && kill -0 "$oldpid" 2>/dev/null; then
+    # Verify the recorded pid is actually ours before killing: a stale pidfile
+    # whose pid was reused by an unrelated process must never be SIGTERMed.
+    kind="$(apex_pid_kind "$oldpid")"
+    if [ -n "$kind" ]; then
+      kill_pids="$oldpid"
+    else
+      warn "recorded pid $oldpid is alive but not an apexslots server (pid reuse?) — leaving it alone"
+    fi
+  fi
+  # Sweep REAL server processes for this repo + data dir: a pre-Phase-4 server
+  # wrote no server.pid, and killing a legacy wrapper can orphan its server
+  # child — either would keep writing the registry the new instance owns.
+  for p in $(orphan_server_pids "$data_dir"); do
+    case " $kill_pids " in *" $p "*) ;; *) kill_pids="$kill_pids $p";; esac
+  done
+  [ -n "$kill_pids" ] || return 0
+  log "stopping previous apexslots server process(es):$kill_pids"
+  kill $kill_pids 2>/dev/null || true
+  local _i any
+  for _i in $(seq 1 20); do
+    any=0
+    for p in $kill_pids; do kill -0 "$p" 2>/dev/null && any=1; done
+    [ "$any" = 0 ] && break
+    sleep 0.5
+  done
+  for p in $kill_pids; do
+    if kill -0 "$p" 2>/dev/null; then
+      warn "old server (pid $p) did not exit after SIGTERM — sending SIGKILL"
+      kill -9 "$p" 2>/dev/null || true
+    fi
+  done
+  sleep 0.5
+}
+
 install_game_service() {
   local unit=/etc/systemd/system/apexslots.service tmp
   install_admin_env_file
@@ -342,24 +443,10 @@ install_game_service() {
     local pidfile="$REPO_DIR/.deploy-backup/apexslots.pid"
     local data_dir="$REPO_DIR/server-data"
     mkdir -p "$(dirname "$pidfile")"
-    # Stop the previous instance via the pid the SERVER wrote (Phase 4):
-    # npm (and tsx) wrappers spawn children, so SIGTERM to a wrapper pid may
-    # never reach the real server — an orphan would race the new instance on
-    # the same data dir (the server-side lock now refuses that outright).
-    # Prefer server-data/server.pid; fall back to the legacy recorded pid.
-    local oldpid=""
-    if [ -f "$data_dir/server.pid" ]; then oldpid="$(cat "$data_dir/server.pid" 2>/dev/null || true)"; fi
-    if [ -z "$oldpid" ] && [ -f "$pidfile" ]; then oldpid="$(cat "$pidfile" 2>/dev/null || true)"; fi
-    if [ -n "$oldpid" ] && kill -0 "$oldpid" 2>/dev/null; then
-      kill "$oldpid" 2>/dev/null || true
-      local _i
-      for _i in $(seq 1 20); do kill -0 "$oldpid" 2>/dev/null || break; sleep 0.5; done
-      if kill -0 "$oldpid" 2>/dev/null; then
-        warn "old server (pid $oldpid) did not exit after SIGTERM — sending SIGKILL"
-        kill -9 "$oldpid" 2>/dev/null || true
-        sleep 0.5
-      fi
-    fi
+    # Stop the previous instance: identity-verified kill of the server-written
+    # pid (legacy wrapper pid only as fallback) + a sweep of any orphaned real
+    # server processes for this repo (Phase 7 — see stop_nohup_predecessor).
+    stop_nohup_predecessor "$pidfile" "$data_dir"
     # Launch node+tsx directly (no npm wrapper): the recorded pid is the
     # process-tree root, and the authoritative kill target stays the
     # server-written pidfile, which is the process that flushes on SIGTERM.
