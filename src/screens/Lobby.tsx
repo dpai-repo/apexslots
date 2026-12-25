@@ -176,6 +176,9 @@ export default function Lobby(props: Props) {
   };
   const isHost = !!lobby && lobby.hostId === mySocketId.current && lobby.seats.some((s) => s.you);
   const mySeat = lobby?.seats.find((s) => s.you);
+  // Seatless spectator auto-transitioned here by rematch/rejoin (Phase 2):
+  // show the room they're watching, not the create/join UI.
+  const spectatingRoom = !!lobby && !lobby.seats.some((s) => s.you);
 
   const handleExit = () => {
     if (props.existingSocket) socketRef.current?.disconnect();
@@ -208,6 +211,13 @@ export default function Lobby(props: Props) {
       )}
 
       <div className="lobby-layout">
+        {spectatingRoom ? (
+        <section className="panel">
+          <h2>Spectating room</h2>
+          <p className="fine-print">You're watching <span className="room-code">{code}</span> from the gantry. The host drives the race; a rematch brings you back here automatically.</p>
+          <button className="btn btn-block" onClick={handleExit}>← Leave room</button>
+        </section>
+        ) : (
         <section className="panel">
           <h2>Create or join</h2>
           <label className="field-label">Track
@@ -248,6 +258,7 @@ export default function Lobby(props: Props) {
           </div>
           {!lobby && <p className="fine-print">Tip: create a room, share the code, and friends join from their Lobby screen.</p>}
         </section>
+        )}
 
         <section className="panel">
           <h2>Room {code ? <span className="room-code">{code}</span> : '—'}</h2>

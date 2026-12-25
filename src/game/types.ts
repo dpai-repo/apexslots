@@ -53,6 +53,8 @@ export interface HudState {
   cameraMode: CameraMode;
   gamepadConnected: boolean; // a gamepad is present (polled for the HUD chip)
   connectionState: 'connected' | 'reconnecting' | 'offline'; // online only: drives the HUD connection banner
+  connectionError?: string | null; // online: unfiltered rejoin/connection error (Phase 2)
+  rejoinFailed?: boolean; // online: rejoin rejected or timed out — offer retry / back-to-lobby (Phase 2)
 }
 
 export interface RaceResultRow {

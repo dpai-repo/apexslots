@@ -66,6 +66,14 @@ if (TRUST_PROXY && HOST !== '127.0.0.1' && HOST !== 'localhost' && HOST !== '::1
 const MAX_PLAYERS = 6; // spec §3.1 — six lanes, six racers
 const INPUT_LEASE_MS = 150; // no fresh input within this window → neutral (pause/network loss must not latch throttle)
 const DNF_AFTER_MS = 30_000; // no progress (s/lap) for this long → DNF, so an idle car can't block the race forever
+// Empty-room grace (Phase 2): a lobby/finished room whose last seated socket
+// DROPS is retained this long instead of closing instantly, so the dropped
+// owner can still reclaim their seat (the solo-host lobby rejoin was dead
+// because the room vanished with the drop). Grace rooms stay in `rooms`, so
+// they count against MAX_ROOMS and their code cannot be reissued. Joining /
+// rejoining / starting a race cancels the timer. Intentional switches
+// (detachFromCurrentRoom) still close an abandoned lobby immediately.
+const ROOM_GRACE_MS = envCap('APEX_ROOM_GRACE_MS', 60_000);
 
 interface Seat {
   socketId: string | null; // null = AI filler (or a dropped human awaiting resume)
@@ -100,6 +108,8 @@ interface Room {
   progress: Map<string, { s: number; lap: number; at: number }>; // carId → last progress sample (DNF)
   laneEdges: Set<string>;
   timer: NodeJS.Timeout | null;
+  graceTimer: NodeJS.Timeout | null; // empty-room grace countdown (lobby/finished, Phase 2)
+  rematchPending: boolean; // finished→lobby rematch reset awaiting replay to rejoiners (Phase 2)
   startedAt: number;
 }
 
@@ -821,9 +831,17 @@ function snapshotPayload(room: Room) {
  * whose old socket is taken over (kicked). join-room never steals a live
  * seat, so a second window of the same install can still join normally.
  */
-function findResumableSeat(room: Room, ownerHash: string | null, allowLiveTakeover: boolean): Seat | undefined {
+function findResumableSeat(room: Room, ownerHash: string | null, allowLiveTakeover: boolean, match?: { slot?: number; carId?: string }): Seat | undefined {
   if (!ownerHash) return undefined;
-  const mine = room.seats.filter((s) => s.ownerHash === ownerHash);
+  let mine = room.seats.filter((s) => s.ownerHash === ownerHash);
+  // Optional seat discriminator (Phase 2): a multi-seat owner resumes the
+  // INTENDED car. A present-but-unmatched discriminator yields no seat (the
+  // caller rejects) — never a silent fallback to a different owned seat.
+  if (match && (match.slot !== undefined || match.carId !== undefined)) {
+    mine = mine.filter((s) =>
+      (match.slot === undefined || room.seats.indexOf(s) === match.slot)
+      && (match.carId === undefined || s.carId === match.carId));
+  }
   return mine.find((s) => !s.socketId)
     ?? mine.find((s) => !!s.socketId && !io.sockets.sockets.has(s.socketId))
     ?? (allowLiveTakeover ? mine.find((s) => !!s.socketId) : undefined);
@@ -840,9 +858,12 @@ function bindSeatToSocket(room: Room, socket: Socket, seat: Seat) {
   const wasHostSeat = !!seat.ownerHash && room.hostOwnerHash === seat.ownerHash;
   const hostSocketAlive = room.seats.some((s) => s !== seat && s.socketId === room.hostId);
   const oldSocketId = seat.socketId;
+  const prevHostId = room.hostId;
   seat.socketId = socket.id;
   seat.isAI = false;
-  seat.ready = room.state === 'lobby' ? false : true;
+  // Same-seat lobby resume preserves the ready flag (Phase 2): a reconnect
+  // blip must not silently un-ready a seat the player already marked.
+  if (room.state !== 'lobby') seat.ready = true;
   if (seat.carId) {
     room.drivers.delete(seat.carId);
     room.inputs.delete(seat.carId);
@@ -850,7 +871,17 @@ function bindSeatToSocket(room: Room, socket: Socket, seat: Seat) {
     room.laneEdges.delete(seat.carId);
   }
   if (wasHostSeat && !hostSocketAlive) room.hostId = socket.id;
+  else if (!io.sockets.sockets.has(room.hostId)) {
+    // Host socket is dead (everyone dropped, or the migration target left):
+    // the first live seat back becomes host so Rematch keeps working.
+    room.hostId = socket.id;
+    room.hostOwnerHash = seat.ownerHash;
+  }
+  cancelRoomGrace(room); // someone is back: the room is no longer empty
   socket.join(room.code);
+  if (room.state === 'finished' && room.hostId !== prevHostId) {
+    io.to(room.code).emit('host-change', { code: room.code, hostId: room.hostId });
+  }
   if (oldSocketId && oldSocketId !== socket.id) io.sockets.sockets.get(oldSocketId)?.disconnect(true);
 }
 
@@ -866,6 +897,7 @@ function emitResumePayloads(room: Room, socket: Socket, seat: Seat) {
   const slot = room.seats.indexOf(seat);
   socket.emit('room-rejoined', {
     code: room.code, playerId: socket.id, mySlot: slot, myCarId: seat.carId, spectating: false,
+    hostId: room.hostId, // additive (Phase 2): current host for the results screen
   });
   if (room.state === 'finished') {
     socket.emit('room-joined', { code: room.code, playerId: socket.id });
@@ -880,6 +912,10 @@ function emitResumePayloads(room: Room, socket: Socket, seat: Seat) {
     if (snap) socket.emit('snapshot', snap);
     return;
   }
+  // Lobby resume. A rematch that fired while this client was offline reset
+  // the room to lobby; replay the reset so a client still sitting on the
+  // results screen transitions instead of stranding there (Phase 2).
+  if (room.rematchPending) socket.emit('rematch-reset', { code: room.code });
   socket.emit('room-joined', { code: room.code, playerId: socket.id });
   emitLobby(room);
 }
@@ -933,6 +969,8 @@ function startRace(room: Room) {
   room.sim = sim;
   room.state = 'racing';
   room.results = null;
+  room.rematchPending = false; // a new race supersedes any pending rematch replay
+  cancelRoomGrace(room);
   // Shared 3.2 s countdown on every client: the clock starts together.
   setTimeout(() => { if (room.sim === sim && !sim.started) sim.start(); }, 3200);
   room.seats.forEach((seat, slot) => {
@@ -1012,9 +1050,11 @@ function startRace(room: Room) {
         hostId: room.hostId,
         code: room.code,
       });
-      // Nobody left to show results/rematch to: close the room outright.
-      if (room.seats.every((s) => !s.socketId)) closeRoom(room);
-      else stopRoom(room);
+      // Nobody seated to show results/rematch to: retain the room for a
+      // short grace window (Phase 2) so a dropped solo host can rejoin and
+      // rematch, instead of vanishing the instant the race finishes.
+      stopRoom(room);
+      retireWhenEmpty(room);
     }
   }, 16);
 }
@@ -1036,6 +1076,7 @@ function retainedResultsPayload(room: Room) {
 /** Fully retire a room: stop the sim, drop all state, leave the registry. */
 function closeRoom(room: Room) {
   stopRoom(room);
+  cancelRoomGrace(room);
   room.state = 'closed';
   room.sim = null;
   room.results = null;
@@ -1045,6 +1086,58 @@ function closeRoom(room: Room) {
   room.progress.clear();
   room.laneEdges.clear();
   rooms.delete(room.code);
+}
+
+/** Cancel a pending empty-room grace timer (someone came back / race started). */
+function cancelRoomGrace(room: Room) {
+  if (room.graceTimer) { clearTimeout(room.graceTimer); room.graceTimer = null; }
+}
+
+/**
+ * Retire a lobby/finished room nobody is seated in — but only after a grace
+ * window (Phase 2). A dropped solo host must be able to rejoin their lobby:
+ * instant close made rejoin-room fail with "No room with that code." and
+ * stranded the client on a dead screen. Any bind (join/rejoin/resume) or
+ * race start cancels the timer; expiry closes only if still empty, still in
+ * lobby/finished, and still the registered room for its code.
+ */
+function retireWhenEmpty(room: Room) {
+  if (room.state !== 'lobby' && room.state !== 'finished') return;
+  if (!room.seats.every((s) => !s.socketId)) return;
+  cancelRoomGrace(room);
+  room.graceTimer = setTimeout(() => {
+    room.graceTimer = null;
+    if (rooms.get(room.code) !== room) return;
+    if (room.state !== 'lobby' && room.state !== 'finished') return;
+    if (!room.seats.every((s) => !s.socketId)) return;
+    // A seatless spectator may still be watching the channel: don't pull the
+    // room out from under them. Their eventual disconnect re-arms the grace.
+    const channel = io.sockets.adapter.rooms.get(room.code);
+    if (channel && channel.size > 0) return;
+    closeRoom(room);
+  }, ROOM_GRACE_MS);
+  room.graceTimer.unref();
+}
+
+/**
+ * Host migration after the host socket went away: the next connected seat
+ * inherits host rights (hostId + owner entitlement move together). In
+ * finished state the results screen keys its Rematch button off hostId, so
+ * every remaining member is told the new host via an additive `host-change`
+ * broadcast (the original race-finished payload is now stale on their side).
+ */
+function migrateHostIfNeeded(room: Room, goneSocketId: string) {
+  if (room.hostId !== goneSocketId) return;
+  const next = room.seats.find((s) => s.socketId);
+  if (next?.socketId) {
+    room.hostId = next.socketId;
+    room.hostOwnerHash = next.ownerHash;
+    if (room.state === 'finished') io.to(room.code).emit('host-change', { code: room.code, hostId: room.hostId });
+    return;
+  }
+  if (room.state === 'finished') { retireWhenEmpty(room); return; }
+  // Racing with nobody connected: AI takeover runs the race out and the
+  // finish path retires the room (via grace).
 }
 
 io.on('connection', (socket) => {
@@ -1093,12 +1186,11 @@ io.on('connection', (socket) => {
     socket.leave(room.code);
     const seat = room.seats.find((s) => s.socketId === socket.id);
     if (seat) { seat.socketId = null; seat.ready = true; }
-    if (room.state === 'lobby' && room.seats.every((s) => !s.socketId)) { closeRoom(room); return; }
-    if (room.hostId === socket.id) {
-      const nextSeat = room.seats.find((s) => s.socketId);
-      if (nextSeat?.socketId) { room.hostId = nextSeat.socketId; room.hostOwnerHash = nextSeat.ownerHash; }
-      else if (room.state === 'finished') { closeRoom(room); return; }
-    }
+    // Intentional switch (create/join another room): an abandoned lobby or
+    // finished room with nobody left closes immediately — no grace, the
+    // owner chose to leave. Grace is for involuntary drops (disconnect).
+    if ((room.state === 'lobby' || room.state === 'finished') && room.seats.every((s) => !s.socketId)) { closeRoom(room); return; }
+    migrateHostIfNeeded(room, socket.id);
     emitLobby(room);
   };
 
@@ -1124,7 +1216,7 @@ io.on('connection', (socket) => {
       track, laps, weather, pitRule,
       state: 'lobby', public: false, results: null,
       sim: null, drivers: new Map(), inputs: new Map(), inputAt: new Map(), progress: new Map(), laneEdges: new Set(),
-      timer: null, startedAt: 0,
+      timer: null, graceTimer: null, rematchPending: false, startedAt: 0,
     };
     detachFromCurrentRoom(); // a second create-room releases the first lobby instead of orphaning it
     rooms.set(room.code, room);
@@ -1219,7 +1311,25 @@ io.on('connection', (socket) => {
     const room = rooms.get(code);
     if (!room) { socket.emit('error-msg', INVALID_CODE_MSG); return; }
     const ownerHash = (socket.data.ownerHash as string | null) ?? null;
-    const seat = findResumableSeat(room, ownerHash, true);
+    // Optional seat discriminator (Phase 2): validate types when present. A
+    // multi-seat owner sends the slot/carId it intends to resume; a malformed
+    // value is rejected outright rather than silently ignored.
+    let match: { slot?: number; carId?: string } | undefined;
+    if (payload.slot !== undefined || payload.carId !== undefined) {
+      const slotOk = payload.slot === undefined
+        || (typeof payload.slot === 'number' && Number.isInteger(payload.slot) && payload.slot >= 0 && payload.slot < MAX_PLAYERS);
+      const carOk = payload.carId === undefined
+        || (typeof payload.carId === 'string' && payload.carId.length > 0 && payload.carId.length <= 64);
+      if (!slotOk || !carOk) { socket.emit('error-msg', 'Invalid rejoin request.'); return; }
+      match = {};
+      if (typeof payload.slot === 'number') match.slot = payload.slot;
+      if (typeof payload.carId === 'string') match.carId = payload.carId;
+    }
+    const spectator = payload.spectator === true;
+    // A spectating rejoin must NEVER take over a driven seat (Phase 2): it
+    // spectates, leaving any live seat — e.g. the same owner's driving tab —
+    // untouched. Only a driver rejoin (spectator absent/false) may reclaim.
+    const seat = spectator ? undefined : findResumableSeat(room, ownerHash, true, match);
     if (seat) {
       if (myRoom && myRoom !== room) detachFromCurrentRoom();
       myRoom = room;
@@ -1228,11 +1338,12 @@ io.on('connection', (socket) => {
       if (room.sim || room.state === 'finished') emitLobby(room);
       return;
     }
-    if (payload.spectator === true) {
+    if (spectator) {
       if (myRoom && myRoom !== room) detachFromCurrentRoom();
       myRoom = room;
+      cancelRoomGrace(room); // a watcher is present: keep the room alive
       socket.join(room.code);
-      socket.emit('room-rejoined', { code: room.code, playerId: socket.id, mySlot: -1, myCarId: null, spectating: true });
+      socket.emit('room-rejoined', { code: room.code, playerId: socket.id, mySlot: -1, myCarId: null, spectating: true, hostId: room.hostId });
       if (room.state === 'finished') {
         const replay = retainedResultsPayload(room);
         if (replay) socket.emit('race-finished', replay);
@@ -1240,10 +1351,14 @@ io.on('connection', (socket) => {
         const snap = snapshotPayload(room);
         if (snap) socket.emit('snapshot', snap);
       } else {
+        // Lobby-state spectator: replay a pending rematch reset so a client
+        // on the results screen transitions, then give it the room context.
+        if (room.rematchPending) socket.emit('rematch-reset', { code: room.code });
         socket.emit('lobby', publicRoom(room, socket.id));
       }
       return;
     }
+    if (match) { socket.emit('error-msg', 'Rejoin failed: that seat is not yours to resume in this room.'); return; }
     socket.emit('error-msg', ownerHash
       ? 'Rejoin failed: no disconnected seat for this client in that room.'
       : 'Rejoin failed: reconnect needs a client identity — your seat cannot be resumed anonymously.');
@@ -1275,7 +1390,7 @@ io.on('connection', (socket) => {
         laps, weather, pitRule,
         state: 'lobby', public: true, results: null,
         sim: null, drivers: new Map(), inputs: new Map(), inputAt: new Map(), progress: new Map(), laneEdges: new Set(),
-        timer: null, startedAt: 0,
+        timer: null, graceTimer: null, rematchPending: false, startedAt: 0,
       };
       rooms.set(room.code, room);
       created = true;
@@ -1515,6 +1630,8 @@ io.on('connection', (socket) => {
     myRoom.sim = null;
     myRoom.results = null;
     myRoom.state = 'lobby';
+    myRoom.rematchPending = true; // replayed to clients that rejoin while offline (Phase 2)
+    cancelRoomGrace(myRoom);
     myRoom.drivers.clear();
     myRoom.inputs.clear();
     myRoom.inputAt.clear();
@@ -1541,7 +1658,11 @@ io.on('connection', (socket) => {
   // the current lobby state instead of joining as a new seat.
   safe('request-lobby', () => {
     if (!myRoom) return;
-    if (myRoom.seats.some((s) => s.socketId === socket.id)) emitLobby(myRoom);
+    if (myRoom.seats.some((s) => s.socketId === socket.id)) { emitLobby(myRoom); return; }
+    // Seatless member (spectator) in a LOBBY-state room: give it the room
+    // context so a rematch/rejoin lands in the lobby, not the create/join UI
+    // (Phase 2). Mid-race/finished spectators still get nothing here (S7).
+    if (myRoom.state === 'lobby') socket.emit('lobby', publicRoom(myRoom, socket.id));
   });
 
   safe('disconnect', () => {
@@ -1550,27 +1671,22 @@ io.on('connection', (socket) => {
     const seat = myRoom.seats.find((s) => s.socketId === socket.id);
     if (seat) {
       seat.socketId = null;
-      // Keep isAI=false on a human seat: the seat stays resumable by its
-      // ownerHash (rejoin-room / join-room), the lobby shows "AI
-      // takeover", and the race timer drives the car with AI while
-      // socketless (genuinely absent seats stay AI-driven indefinitely).
-      seat.ready = true;
+      // Keep isAI=false on a human seat: it stays resumable by ownerHash
+      // (rejoin-room / join-room), the lobby shows "AI takeover", and the
+      // race timer AI-drives the car while socketless. ready is left as the
+      // player set it so a same-seat lobby resume preserves it (Phase 2);
+      // the disconnected display ignores ready anyway.
     }
-    // Empty lobby (whoever left last): retire the room, host or not.
-    if (myRoom.state === 'lobby' && myRoom.seats.every((s) => !s.socketId)) {
-      closeRoom(myRoom);
+    // Involuntary drop of the last seated socket in a lobby/finished room:
+    // retain for a grace window instead of closing instantly, so the dropped
+    // owner can still rejoin their seat (Phase 2 — solo-host lobby rejoin).
+    if ((myRoom.state === 'lobby' || myRoom.state === 'finished') && myRoom.seats.every((s) => !s.socketId)) {
+      retireWhenEmpty(myRoom);
       return;
     }
-    // Host migration: next connected human inherits host rights (hostId
-    // and its owner entitlement move together; a seat that later rejoins
-    // only regains host rights if no transfer happened while it was away).
-    if (myRoom.hostId === socket.id) {
-      const next = myRoom.seats.find((s) => s.socketId);
-      if (next?.socketId) { myRoom.hostId = next.socketId; myRoom.hostOwnerHash = next.ownerHash; }
-      else if (myRoom.state === 'finished') { closeRoom(myRoom); return; }
-      // Racing with nobody connected: AI takeover runs the race out and
-      // the finish path closes the room.
-    }
+    // Host migration: next connected human inherits host rights; in finished
+    // state the new host is broadcast so its Rematch button works (Phase 2).
+    migrateHostIfNeeded(myRoom, socket.id);
     emitLobby(myRoom);
   });
 });

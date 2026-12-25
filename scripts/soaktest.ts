@@ -49,6 +49,9 @@ const child = spawn(join(root, 'node_modules', '.bin', 'tsx'), [join(root, 'serv
     APEX_MAX_TRACKS_PER_OWNER: '1000',
     APEX_IP_PUBLISH_PER_MIN: '10000', APEX_IP_ROOM_PER_MIN: '10000',
     APEX_IP_REPORT_PER_MIN: '10000', APEX_IP_RATE_PER_MIN: '10000', APEX_IP_REJOIN_PER_MIN: '10000',
+    // Phase 2 grace would keep empty lobby/finished rooms ~60s; the soak
+    // asserts instant retirement, so collapse the grace window here.
+    APEX_ROOM_GRACE_MS: '1',
   },
 });
 const sockets: Socket[] = [];

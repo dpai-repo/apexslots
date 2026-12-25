@@ -260,6 +260,7 @@ Default caps (all env-overridable, invalid values fail loudly at boot):
 |---|---|---|
 | `APEX_MAX_SOCKETS_PER_IP` | 24 | Concurrent sockets per client-IP identity |
 | `APEX_IP_PUBLISH_PER_MIN` / `APEX_IP_REPORT_PER_MIN` / `APEX_IP_RATE_PER_MIN` / `APEX_IP_ROOM_PER_MIN` / `APEX_IP_REJOIN_PER_MIN` | 30 each | Per-IP attempts per minute, per kind (rejoin also has a strict per-socket 10/min layer) |
+| `APEX_ROOM_GRACE_MS` | 60000 | Grace window (ms) before an empty **lobby/finished** room retires after its last seated socket drops, so a dropped solo host can still rejoin their seat. Join/rejoin/start cancels it; grace rooms count against `APEX_MAX_ROOMS`. Intentional room switches close immediately (no grace) |
 
 These defaults are deliberately not higher: a legitimate client holds one
 socket per tab, so 24 covers a large household or shared NAT plus stray

@@ -955,6 +955,161 @@ check('host rematch fan-out: rematch-reset reaches host, guest and spectator',
   JSON.stringify([fReset, gReset2, hReset, fAck]));
 check('host rematch resets room to lobby', !!fLobby && fLobby.code === finCreated!.code && fLobby.seats.length === 2);
 
+// ── Phase 2: online edge correctness ──
+// Rejoin is ack-gated (a rejected rejoin sends error-msg and NO room-rejoined,
+// so the client stays frozen/bannered — see the wrong-owner case above and the
+// wrong-seat case below). Lobby grace keeps a dropped solo host's room alive;
+// rematch missed while offline is replayed on rejoin; a migrated host is
+// broadcast in finished state; a spectator rejoin never kicks a driven seat;
+// and an optional slot/carId discriminator resumes the intended car.
+{
+  // A) Lobby grace: solo host drops, room retained, owner rejoins own seat.
+  const solo = await connect('p2-solo-host');
+  solo.emit('create-room', { name: 'P2Solo', levels: [0, 0, 0, 0] });
+  const soloCreated = await once(solo, 'room-created') as { code: string } | null;
+  check('p2: solo lobby created', !!soloCreated?.code);
+  solo.disconnect();
+  await wait(600); // well within the grace window
+  const solo2 = await connect('p2-solo-host');
+  const soloRejP = once(solo2, 'room-rejoined', 4000);
+  solo2.emit('rejoin-room', { code: soloCreated!.code });
+  const soloRej = await soloRejP as { mySlot: number; spectating: boolean } | null;
+  check('p2: lobby grace retains room — solo host rejoins own seat after drop',
+    soloRej?.mySlot === 0 && soloRej?.spectating === false, JSON.stringify(soloRej));
+  solo2.disconnect();
+  await wait(200);
+}
+{
+  // B) Spectator no-kick: a same-token spectator rejoin must never live-take
+  //    over the owner's driven seat.
+  const OWNER = 'p2-shared-token';
+  const driver = await connect(OWNER);
+  let driverDropped = false;
+  driver.on('disconnect', () => { driverDropped = true; });
+  driver.emit('create-room', { name: 'P2Drive', levels: [2, 2, 2, 2], laps: 2 });
+  const dCreated = await once(driver, 'room-created') as { code: string } | null;
+  const dStartP = once(driver, 'race-start', 6000);
+  driver.emit('add-bots', 4);
+  driver.emit('start-race');
+  const dStart = await dStartP as { mySlot: number; myCarId: string } | null;
+  check('p2: driver racing in slot 0', dStart?.mySlot === 0 && !!dStart?.myCarId, JSON.stringify(dStart));
+  const spec = await connect(OWNER);
+  const specStartP = once(spec, 'race-start', 5000);
+  spec.emit('join-room', { code: dCreated!.code, name: 'P2Spec', levels: [0, 0, 0, 0] });
+  const specStart = await specStartP as { mySlot: number } | null;
+  check('p2: same-token mid-race joiner spectates (no live seat steal)', specStart?.mySlot === -1, JSON.stringify(specStart));
+  spec.disconnect();
+  await wait(400);
+  const spec2 = await connect(OWNER);
+  const specRejP = once(spec2, 'room-rejoined', 5000);
+  spec2.emit('rejoin-room', { code: dCreated!.code, spectator: true });
+  const specRej = await specRejP as { spectating: boolean; mySlot: number } | null;
+  await wait(400);
+  check('p2: spectator rejoin spectates, never live-takes-over the driven seat',
+    specRej?.spectating === true && specRej?.mySlot === -1 && !driverDropped && driver.connected,
+    JSON.stringify({ specRej, driverDropped, driverConnected: driver.connected }));
+  driver.disconnect(); spec2.disconnect();
+  await wait(200);
+}
+{
+  // C) Wrong-seat rejection + correct discriminator (multi-seat owner).
+  const OWNER = 'p2-multiseat';
+  const s0 = await connect(OWNER);
+  s0.emit('create-room', { name: 'P2Multi', levels: [2, 2, 2, 2], laps: 2 });
+  const mCreated = await once(s0, 'room-created') as { code: string } | null;
+  const s1 = await connect(OWNER); // same owner, second live seat
+  const s1JoinedP = once(s1, 'room-joined', 4000);
+  s1.emit('join-room', { code: mCreated!.code, name: 'P2Second', levels: [2, 2, 2, 2] });
+  await s1JoinedP;
+  const mStartP = once(s0, 'race-start', 6000);
+  s0.emit('start-race');
+  const mStart = await mStartP as { carIds: string[] } | null;
+  const car0 = mStart?.carIds[0], car1 = mStart?.carIds[1];
+  check('p2: multi-seat owner has two distinct cars', !!car0 && !!car1 && car0 !== car1, JSON.stringify(mStart?.carIds));
+  s1.disconnect(); // seat 1 becomes resumable
+  await wait(400);
+  const w1 = await connect(OWNER);
+  const w1Events: Array<{ e: string; v: unknown }> = [];
+  for (const n of ['error-msg', 'room-rejoined']) w1.on(n, (v: unknown) => w1Events.push({ e: n, v }));
+  w1.emit('rejoin-room', { code: mCreated!.code, carId: 'bogus-car-id' });
+  await wait(700);
+  check('p2: wrong-carId rejoin rejected (not yours to resume), no binding/ack',
+    w1Events.some((x) => x.e === 'error-msg' && /not yours to resume/.test(String(x.v)))
+    && !w1Events.some((x) => x.e === 'room-rejoined'), JSON.stringify(w1Events));
+  w1.disconnect();
+  const w2 = await connect(OWNER);
+  const w2ErrP = once(w2, 'error-msg', 3000);
+  const w2RejP = once(w2, 'room-rejoined', 1200);
+  w2.emit('rejoin-room', { code: mCreated!.code, slot: 0, carId: car1 }); // slot0 owns car0, not car1
+  const [w2Err, w2Rej] = await Promise.all([w2ErrP, w2RejP]);
+  check('p2: mismatched slot/carId rejoin rejected, no binding/ack',
+    typeof w2Err === 'string' && /not yours to resume/.test(w2Err) && w2Rej === null, JSON.stringify([w2Err, w2Rej]));
+  w2.disconnect();
+  const ok = await connect(OWNER);
+  const okRejP = once(ok, 'room-rejoined', 5000);
+  ok.emit('rejoin-room', { code: mCreated!.code, slot: 1, carId: car1 });
+  const okRej = await okRejP as { mySlot: number; myCarId: string } | null;
+  check('p2: correct slot/carId discriminator resumes the intended seat',
+    okRej?.mySlot === 1 && okRej?.myCarId === car1, JSON.stringify(okRej));
+  const bad = await connect(OWNER);
+  const badErrP = once(bad, 'error-msg', 3000);
+  bad.emit('rejoin-room', { code: mCreated!.code, slot: 'zero' });
+  const badErr = await badErrP;
+  check('p2: malformed slot discriminator rejected outright',
+    typeof badErr === 'string' && /Invalid rejoin request/.test(badErr), String(badErr));
+  s0.disconnect(); ok.disconnect(); bad.disconnect();
+  await wait(200);
+}
+{
+  // D/E) Migrated-host rematch + rematch-while-offline replay (one finish).
+  const H = await connect('p2-fin-host');
+  const G = await connect('p2-fin-guest');
+  H.emit('create-room', { name: 'P2Fin', levels: [2, 2, 2, 2], laps: 1 });
+  const fCreated = await once(H, 'room-created') as { code: string } | null;
+  G.emit('join-room', { code: fCreated!.code, name: 'P2Guest', levels: [2, 2, 2, 2] });
+  await once(G, 'room-joined');
+  const fStartP = once(H, 'race-start', 6000);
+  H.emit('start-race');
+  await fStartP;
+  console.log('  (p2: waiting ~35s for idle DNF finish…)');
+  const fin = await once(H, 'race-finished', 90_000) as { hostId: string } | null;
+  check('p2: finished room reached (host authoritative)', !!fin && fin.hostId === H.id, JSON.stringify(fin));
+  const S = await connect('p2-fin-spec');
+  const sStartP = once(S, 'race-start', 4000);
+  S.emit('join-room', { code: fCreated!.code, name: 'P2Spec', levels: [0, 0, 0, 0] });
+  await sStartP;
+  // E) host drops in finished state → host-change broadcast to guest+spectator.
+  const hostChangeP = once(G, 'host-change', 4000);
+  const specHostChangeP = once(S, 'host-change', 4000);
+  H.disconnect();
+  const [hc, shc] = await Promise.all([hostChangeP, specHostChangeP]) as [{ hostId: string } | null, { hostId: string } | null];
+  check('p2: host migration in finished state broadcasts new hostId to guest+spectator',
+    hc?.hostId === G.id && shc?.hostId === G.id, JSON.stringify([hc, shc]));
+  const gResetP = once(G, 'rematch-reset', 4000);
+  const sResetP = once(S, 'rematch-reset', 4000);
+  const gAckP = new Promise<unknown>((res) => G.emit('rematch', res));
+  const [gReset, sReset, gAck] = await Promise.all([gResetP, sResetP, gAckP]) as [{ code: string } | null, { code: string } | null, { ok: boolean } | null];
+  check('p2: migrated host rematch succeeds and fans out',
+    gAck?.ok === true && gReset?.code === fCreated!.code && sReset?.code === fCreated!.code, JSON.stringify([gAck, gReset, sReset]));
+  // D) H was offline during the rematch; rejoin replays rematch-reset + lobby.
+  const H2 = await connect('p2-fin-host');
+  const h2ResetP = once(H2, 'rematch-reset', 5000);
+  const h2LobbyP = once(H2, 'lobby', 5000);
+  const h2RejP = once(H2, 'room-rejoined', 5000);
+  H2.emit('rejoin-room', { code: fCreated!.code });
+  const [h2Reset, h2Lobby, h2Rej] = await Promise.all([h2ResetP, h2LobbyP, h2RejP]) as [{ code: string } | null, { code: string; seats: unknown[] } | null, { mySlot: number } | null];
+  check('p2: rematch missed while offline is replayed on rejoin (rematch-reset + lobby)',
+    h2Reset?.code === fCreated!.code && !!h2Lobby && h2Lobby.code === fCreated!.code && h2Rej?.mySlot === 0,
+    JSON.stringify([h2Reset, h2Lobby?.code, h2Rej]));
+  const sLobbyP = once(S, 'lobby', 4000);
+  S.emit('request-lobby');
+  const sLobby = await sLobbyP as { code: string; seats: Array<{ you: boolean }> } | null;
+  check('p2: seatless spectator gets room context on request-lobby (lobby state)',
+    !!sLobby && sLobby.code === fCreated!.code && sLobby.seats.every((s) => !s.you), JSON.stringify(sLobby?.code));
+  H2.disconnect(); G.disconnect(); S.disconnect();
+  await wait(200);
+}
+
 // ── Session 6: admission caps, registry-cap accounting, admin purge,
 // per-IP limits, corrupt-registry quarantine/recovery ──
 // Isolated throwaway servers (temp APEX_DATA_DIR, small env caps).

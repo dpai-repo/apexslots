@@ -46,6 +46,7 @@ export default function RaceScreen(props: Props) {
   const [rematchError, setRematchError] = useState<string | null>(null);
   const [raceKey, setRaceKey] = useState(0);
   const [cameraSignal, setCameraSignal] = useState(0);
+  const [rejoinSignal, setRejoinSignal] = useState(0);
   const [finishSignal, setFinishSignal] = useState(0);
 
   const inputRef = useRef<ExternalInput>({ throttle: 0, brake: 0, laneChange: false, reset: false });
@@ -72,9 +73,17 @@ export default function RaceScreen(props: Props) {
     const onError = (m: unknown) => {
       if (typeof m === 'string' && /rematch/i.test(m)) setRematchError(m);
     };
+    // Migrated host (Phase 2): when the host drops in finished state the
+    // server broadcasts the new hostId; update the results so the new host's
+    // Rematch button appears (the original race-finished hostId is stale).
+    const onHostChange = (p: unknown) => {
+      const hid = p && typeof p === 'object' ? (p as { hostId?: unknown }).hostId : undefined;
+      if (typeof hid === 'string') setResults((r) => (r ? { ...r, hostId: hid } : r));
+    };
     s.on('rematch-reset', onRematchReset);
     s.on('error-msg', onError);
-    return () => { s.off('rematch-reset', onRematchReset); s.off('error-msg', onError); };
+    s.on('host-change', onHostChange);
+    return () => { s.off('rematch-reset', onRematchReset); s.off('error-msg', onError); s.off('host-change', onHostChange); };
   }, [props.socket, props.mode]);
 
   // Analog trigger ramp for touch/mouse hold buttons
@@ -167,6 +176,7 @@ export default function RaceScreen(props: Props) {
         externalInput={inputRef}
         pausedRef={pausedRef}
         cameraSignal={cameraSignal}
+        rejoinSignal={rejoinSignal}
         finishSignal={finishSignal}
         muted={props.muted}
         onHud={setHud}
@@ -203,14 +213,28 @@ export default function RaceScreen(props: Props) {
         {hud && hud.penaltyTime > 0 && <div className="hud-penalty">Penalty +{hud.penaltyTime.toFixed(0)}s</div>}
       </div>
 
-      {/* connection banner (Session 4): a drop is visible, never silent */}
+      {/* connection banner (Session 4): a drop is visible, never silent.
+          Phase 2: a rejected/timed-out rejoin keeps the banner up with the
+          unfiltered error and a retry / back-to-lobby path — no solo resume. */}
       {hud && hud.connectionState !== 'connected' && (
         <div className={`conn-banner ${hud.connectionState}`} role="alert">
-          {hud.connectionState === 'offline'
-            ? '⚠ Connection lost — offline. Trying to reconnect…'
-            : '⚠ Connection lost — reconnecting…'}
-          {!props.spectator && ' Your car is being driven by AI until you rejoin.'}
-          {props.spectator && ' Spectating resumes when you reconnect.'}
+          {hud.rejoinFailed ? (
+            <>
+              <span>⚠ {hud.connectionError ?? 'Rejoin failed — your seat could not be confirmed.'}</span>
+              <span className="conn-banner-actions">
+                <button className="hud-btn" onClick={() => setRejoinSignal((s) => s + 1)}>Retry rejoin</button>
+                {props.onBackToLobby && <button className="hud-btn" onClick={props.onBackToLobby}>Back to lobby</button>}
+              </span>
+            </>
+          ) : (
+            <>
+              {hud.connectionState === 'offline'
+                ? '⚠ Connection lost — offline. Trying to reconnect…'
+                : '⚠ Connection lost — reconnecting…'}
+              {!props.spectator && ' Your car is being driven by AI until you rejoin.'}
+              {props.spectator && ' Spectating resumes when you reconnect.'}
+            </>
+          )}
         </div>
       )}
 

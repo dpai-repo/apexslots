@@ -312,6 +312,8 @@ code { background: rgba(255,255,255,0.09); padding: 1px 6px; border-radius: 6px;
   font-weight: 800; font-size: 15px; text-align: center; max-width: 92vw;
   box-shadow: 0 8px 24px rgba(0,0,0,0.5); animation: chipPulse 0.7s infinite alternate;
 }
+.conn-banner-actions { display: flex; gap: 8px; justify-content: center; margin-top: 8px; }
+.conn-banner-actions .hud-btn { font-weight: 700; font-size: 13px; padding: 6px 12px; }
 .hud-chips { position: absolute; top: 118px; left: 50%; transform: translateX(-50%); z-index: 5; display: flex; gap: 8px; }
 .chip { padding: 6px 14px; border-radius: 999px; font-weight: 900; font-size: 13px; letter-spacing: .4px; animation: chipPulse 0.7s infinite alternate; }
 .chip-lane { background: #f2b705; color: #241a00; }

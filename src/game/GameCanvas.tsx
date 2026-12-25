@@ -28,6 +28,7 @@ interface Props {
   externalInput: React.MutableRefObject<ExternalInput>;
   pausedRef: React.MutableRefObject<boolean>;
   cameraSignal: number;
+  rejoinSignal?: number; // bump to retry a failed rejoin (Phase 2)
   finishSignal?: number; // bump to end a time-trial session on demand
   muted: boolean;
   onHud: (h: HudState) => void;
@@ -41,6 +42,8 @@ export default function GameCanvas(props: Props) {
   propsRef.current = props;
   const camIdxRef = useRef(CHASE_CAMERA_INDEX); // race-start default camera: chase
   const lastCamSignal = useRef(props.cameraSignal);
+  const rejoinRetryRef = useRef<() => void>(() => {}); // set by the mount effect; retry a failed rejoin
+  const lastRejoinSignal = useRef(props.rejoinSignal ?? 0);
 
   useEffect(() => {
     if (propsRef.current.cameraSignal !== lastCamSignal.current) {
@@ -48,6 +51,14 @@ export default function GameCanvas(props: Props) {
       camIdxRef.current = nextCameraIndex(camIdxRef.current);
     }
   }, [props.cameraSignal]);
+
+  useEffect(() => {
+    const sig = propsRef.current.rejoinSignal ?? 0;
+    if (sig !== lastRejoinSignal.current) {
+      lastRejoinSignal.current = sig;
+      rejoinRetryRef.current();
+    }
+  }, [props.rejoinSignal]);
 
   // Mount-immutable props: the []-deps mount effect below captures these
   // ONCE (via propsRef.current at mount) — track, mode, laps, weather,
@@ -270,18 +281,70 @@ export default function GameCanvas(props: Props) {
     // races (no socket) always report 'connected'.
     let connectionState: HudState['connectionState'] = !p.socket || p.socket.connected ? 'connected' : 'reconnecting';
     let everConnected = !!p.socket?.connected;
+    // Rejoin acknowledgement (Phase 2): transport 'connect' alone must NOT
+    // clear the banner or unfreeze the sim — a rejected rejoin would silently
+    // resume solo prediction. We stay 'reconnecting' (frozen) until the server
+    // confirms the seat with 'room-rejoined'. A rejection ('error-msg') or an
+    // ack timeout leaves the banner up with a retry / back-to-lobby path.
+    let awaitingRejoin = false;
+    let rejoinFailed = false;
+    let connectionError: string | null = null;
+    let rejoinTimer: ReturnType<typeof setTimeout> | null = null;
+    const REJOIN_ACK_TIMEOUT_MS = 8000;
+    const clearRejoinTimer = () => { if (rejoinTimer) { clearTimeout(rejoinTimer); rejoinTimer = null; } };
+    const sendRejoin = () => {
+      if (!p.socket || !p.roomCode) return;
+      awaitingRejoin = true;
+      rejoinFailed = false;
+      connectionError = null;
+      connectionState = 'reconnecting';
+      p.socket.emit('rejoin-room', { code: p.roomCode, spectator: !!p.spectator });
+      clearRejoinTimer();
+      rejoinTimer = setTimeout(() => {
+        rejoinTimer = null;
+        if (!awaitingRejoin) return;
+        awaitingRejoin = false;
+        rejoinFailed = true;
+        connectionError = 'Rejoin timed out — the server did not confirm your seat.';
+      }, REJOIN_ACK_TIMEOUT_MS);
+    };
+    rejoinRetryRef.current = () => { if (p.socket?.connected) sendRejoin(); };
     const onConnect = () => {
       everConnected = true;
-      connectionState = 'connected';
       clearLatchedInput();
-      if (p.roomCode) p.socket?.emit('rejoin-room', { code: p.roomCode, spectator: !!p.spectator });
+      if (p.roomCode) sendRejoin(); // stay frozen until room-rejoined acks
+      else connectionState = 'connected';
+    };
+    const onRoomRejoined = () => {
+      clearRejoinTimer();
+      awaitingRejoin = false;
+      rejoinFailed = false;
+      connectionError = null;
+      connectionState = 'connected'; // acked: unfreeze the local sim
     };
     const onDisconnect = () => {
       connectionState = everConnected ? 'reconnecting' : 'offline';
       clearLatchedInput();
+      awaitingRejoin = false;
+      clearRejoinTimer();
     };
     const onConnectError = () => {
       connectionState = everConnected ? 'reconnecting' : 'offline';
+      clearLatchedInput(); // Phase 2: a connect error must not latch keys
+    };
+    // Unfiltered connection-error surface (Phase 2): a rejoin rejection used
+    // to be swallowed (RaceScreen only showed /rematch/ errors). While we are
+    // awaiting the ack, ANY server error-msg is a rejoin failure — show it and
+    // keep the banner up instead of resuming solo prediction.
+    const onErrorMsg = (m: unknown) => {
+      if (typeof m !== 'string') return;
+      if (awaitingRejoin || /rejoin|no room with that code|seat/i.test(m)) {
+        clearRejoinTimer();
+        awaitingRejoin = false;
+        rejoinFailed = true;
+        connectionError = m;
+        if (connectionState === 'connected') connectionState = 'reconnecting';
+      }
     };
     const onSnapshot = (payload: { cars: Array<Record<string, unknown>>; standings?: string[] }) => {
       if (!p.socket || !p.serverCarIds) return;
@@ -327,6 +390,17 @@ export default function GameCanvas(props: Props) {
           car.collisionCount = Number(snap.collisionCount ?? car.collisionCount);
           car.phaseTimer = Number(snap.phaseTimer ?? 0);
           car.pitDone = Boolean(snap.pitDone ?? car.pitDone);
+          // Session-3 snapshot scalars (Phase 2): mirror applySnapshotCar so
+          // the player car interpolates/steps identically after a reconnect —
+          // mid-lane-change origin, deslot auto-reset countdown, in-flight pit
+          // pass. Without these, fromLane snaps and pit timers diverge.
+          car.fromLane = (snap.fromLane as 0 | 1) ?? car.lane;
+          car.deslotTimer = Number(snap.deslotTimer ?? 0);
+          car.pitZoneIn = Boolean(snap.pitZoneIn ?? false);
+          car.pitZoneLength = Number(snap.pitZoneLength ?? 0);
+          car.pitIllegalTime = Number(snap.pitIllegalTime ?? 0);
+          car.pitPassTime = Number(snap.pitPassTime ?? 0);
+          car.pitPenalized = Boolean(snap.pitPenalized ?? false);
         } else {
           sim.applySnapshotCar(car.id, snap as unknown as ReturnType<RaceSim['snapshot']>[number]);
         }
@@ -346,6 +420,8 @@ export default function GameCanvas(props: Props) {
       p.socket.on('connect', onConnect);
       p.socket.on('disconnect', onDisconnect);
       p.socket.on('connect_error', onConnectError);
+      p.socket.on('room-rejoined', onRoomRejoined);
+      p.socket.on('error-msg', onErrorMsg);
       p.socket.on('snapshot', onSnapshot);
       p.socket.on('race-finished', onRaceFinished);
       // If we joined (spectating) a room that already finished, the replay
@@ -354,7 +430,7 @@ export default function GameCanvas(props: Props) {
     }
 
     // ── Countdown ──
-    const raceMountTime = performance.now();
+    let raceMountTime = performance.now();
     let countdown = 3;
     let lastBeepInt = 4;
     let started = false;
@@ -451,18 +527,24 @@ export default function GameCanvas(props: Props) {
       // meanwhile) instead of silently driving a divergent local race.
       const frozenOffline = !!p.socket && connectionState !== 'connected';
 
-      // Countdown
+      // Countdown — frozen while offline (Phase 2): the clock pauses (mount
+      // time slides forward by the frozen dt) and sim.start()/engine audio
+      // never fire until the rejoin is acked and the sim unfreezes.
       if (!started) {
-        const remain = 3.2 - (now - raceMountTime) / 1000;
-        countdown = Math.max(0, Math.ceil(remain));
-        const beepNow = Math.ceil(remain);
-        if (beepNow !== lastBeepInt && (beepNow === 3 || beepNow === 2 || beepNow === 1)) { audio.countBeep(beepNow); lastBeepInt = beepNow; }
-        if (remain <= 0 && !paused) {
-          started = true;
-          sim.start();
-          audio.countBeep(0);
-          audio.startEngine();
-          countdown = 0;
+        if (frozenOffline) {
+          raceMountTime += dt * 1000;
+        } else {
+          const remain = 3.2 - (now - raceMountTime) / 1000;
+          countdown = Math.max(0, Math.ceil(remain));
+          const beepNow = Math.ceil(remain);
+          if (beepNow !== lastBeepInt && (beepNow === 3 || beepNow === 2 || beepNow === 1)) { audio.countBeep(beepNow); lastBeepInt = beepNow; }
+          if (remain <= 0 && !paused) {
+            started = true;
+            sim.start();
+            audio.countBeep(0);
+            audio.startEngine();
+            countdown = 0;
+          }
         }
       }
 
@@ -815,6 +897,8 @@ export default function GameCanvas(props: Props) {
           penaltyTime: playerCar.penaltyTime,
           cameraMode: camMode,
           connectionState,
+          connectionError,
+          rejoinFailed,
           gamepadConnected: typeof navigator !== 'undefined' && typeof navigator.getGamepads === 'function'
             && navigator.getGamepads().some((g) => g !== null),
           standings: standings.map((c) => ({
@@ -841,9 +925,13 @@ export default function GameCanvas(props: Props) {
         p.socket.off('connect', onConnect);
         p.socket.off('disconnect', onDisconnect);
         p.socket.off('connect_error', onConnectError);
+        p.socket.off('room-rejoined', onRoomRejoined);
+        p.socket.off('error-msg', onErrorMsg);
         p.socket.off('snapshot', onSnapshot);
         p.socket.off('race-finished', onRaceFinished);
       }
+      clearRejoinTimer();
+      rejoinRetryRef.current = () => {};
       ro.disconnect();
       audio.stopEngine();
       // Material.dispose() does not dispose textures — collect maps
