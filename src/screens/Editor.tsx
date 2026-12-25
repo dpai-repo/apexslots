@@ -12,6 +12,7 @@ interface Props {
   initial: TrackDefinition | null;
   playerName: string;
   ownerId: string;
+  adminToken?: string;
   onExit: () => void;
   onPlay: (track: TrackDefinition) => void;
   onPublish: (track: TrackDefinition) => void;
@@ -458,7 +459,7 @@ function EditorInner(props: Props) {
     // Also publish to the community hub via the game server (the button's
     // actual promise). Ownership is the handshake identity token.
     setToast('Publishing to the Track Hub…');
-    const socket = io(SOCKET_URL, { transports: ['websocket', 'polling'], timeout: 6000, auth: { ownerId: props.ownerId } });
+    const socket = io(SOCKET_URL, { transports: ['websocket', 'polling'], timeout: 6000, auth: { ownerId: props.ownerId, adminToken: props.adminToken || undefined } });
     let settled = false;
     const done = (msg: string) => { if (settled) return; settled = true; setToast(msg); socket.disconnect(); };
     socket.on('connect', () => socket.emit('publish-track', { track: d }));

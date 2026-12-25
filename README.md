@@ -177,7 +177,8 @@ status chip in the Hub). Operators enable moderation by setting the
 deployed systemd service reads it from a root-only `EnvironmentFile` under
 `/etc/apexslots/`, installed `0600` by `scripts/deploy.sh` — the unit
 itself carries no secret); a
-client that presents that token as its handshake `ownerId` is the admin and
+client that presents that token as its handshake `adminToken` (separate from
+its personal `ownerId`) is the admin and
 gets Approve / Reject / Hide / Unhide / Purge controls in the Hub (unset env = no
 admins, everything else unaffected). Ownership is a per-install token
 presented in the socket handshake and stored server-side as a hash, never
@@ -277,29 +278,35 @@ systemd unit references it via `EnvironmentFile` and carries no secret),
 restart `apexslots.service`, and confirm the new token works as admin in
 the Track Hub while the old token no longer does.
 
-There is no in-game admin-token field: the client presents its per-install
-`ownerId` (browser `localStorage` save under key `apexslots-save-v1`) as
-the socket handshake token, and the server treats a client whose token
-hashes to `ADMIN_TOKEN` as admin. On the admin's browser profile, load the
-site once (so a save exists), back up the save JSON, then in DevTools →
-Console set the token and reload:
+There is no in-game admin-token field, and the admin token is **separate
+from `ownerId`**: `ownerId` is this profile's personal publishing/seat
+identity and must not be overwritten. The client sends an optional
+`adminToken` save field (browser `localStorage` save under key
+`apexslots-save-v1`) as its own handshake credential; the server treats a
+client whose `adminToken` hashes to `ADMIN_TOKEN` as admin (older clients
+that presented the token *as* `ownerId` are still accepted, but don't do
+that — it replaces your publishing identity). On the admin's browser
+profile, load the site once (so a save exists), back up the save JSON,
+then in DevTools → Console set only `adminToken` and reload:
 
 ```js
 const k = 'apexslots-save-v1';
 const s = JSON.parse(localStorage.getItem(k) ?? '{}');
-s.ownerId = '<ADMIN_TOKEN>'; // paste locally only — never commit/share it
+s.adminToken = '<ADMIN_TOKEN>'; // paste locally only — never commit/share it
 localStorage.setItem(k, JSON.stringify(s));
 location.reload();
 ```
 
-The token must match `^[A-Za-z0-9-]{8,128}$` or the client discards it and
-mints a fresh identity (`openssl rand -hex 32` output qualifies). Success
-is visible in the Track Hub: an admin button row (Approve / Reject / Hide /
-Unhide / Purge) appears on server tracks. Changing `ownerId` changes this
-profile's publishing identity — tracks published under the previous
-identity show as not-mine here (admins can still delete/purge them) — so
-keep the old value if you need to switch back. Test the old token in a
-separate browser profile to confirm it no longer shows admin controls.
+The token must match `^[A-Za-z0-9-]{8,128}$` or the client discards it
+(`openssl rand -hex 32` output qualifies); a malformed `ownerId` likewise
+gets replaced with a freshly minted identity. Success is visible in the
+Track Hub: an admin button row (Approve / Reject / Hide / Unhide / Purge)
+appears on server tracks, while your own tracks stay `mine` under your
+unchanged `ownerId`. If an older client already overwrote `ownerId` with
+the token, restore your original `ownerId` value from the pre-change
+backup into `ownerId` and move the token into `adminToken` as above.
+Test the old token in a separate browser profile to confirm it no longer
+shows admin controls.
 
 ## Development
 

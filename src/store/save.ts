@@ -9,7 +9,8 @@ export interface GhostLap {
 }
 
 export interface SaveData {
-  ownerId: string; // per-install SECRET token for published-track ownership: sent in socket handshake auth, stored server-side only as a hash, never broadcast
+  ownerId: string; // per-install SECRET token for published-track ownership + seat resume: sent in socket handshake auth, stored server-side only as a hash, never broadcast
+  adminToken: string; // OPTIONAL separate admin credential (handshake `adminToken`), independent of ownerId; '' = not an admin on this profile
   name: string;
   credits: number;
   upgrades: { top: number; acc: number; grip: number; lane: number }; // 0..10 each
@@ -32,6 +33,7 @@ export const MAX_DRIVER_NAME = 16; // single driver-name limit: save load, Garag
 export function defaultSave(): SaveData {
   return {
     ownerId: '',
+    adminToken: '',
     name: 'Rookie',
     credits: 250,
     upgrades: { top: 0, acc: 0, grip: 0, lane: 0 },
@@ -99,6 +101,7 @@ export function loadSave(): SaveData {
     const races = finiteNum(parsed.races, 0);
     const merged: SaveData = {
       ownerId: typeof parsed.ownerId === 'string' && /^[A-Za-z0-9-]{8,128}$/.test(parsed.ownerId) ? parsed.ownerId : '',
+      adminToken: typeof parsed.adminToken === 'string' && /^[A-Za-z0-9-]{8,128}$/.test(parsed.adminToken) ? parsed.adminToken : '',
       name: typeof parsed.name === 'string' && parsed.name.trim() ? parsed.name.slice(0, MAX_DRIVER_NAME) : d.name,
       credits: finiteNum(parsed.credits, d.credits),
       upgrades: {

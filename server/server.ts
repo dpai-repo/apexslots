@@ -375,8 +375,12 @@ function tokenHash(v: unknown): string | null {
   if (typeof v !== 'string' || v.length < 8 || v.length > 128) return null;
   return createHash('sha256').update(v).digest('hex');
 }
-// Admin identity: a client whose handshake ownerId hashes to the same value
-// as ADMIN_TOKEN (server env) is an admin. Unset/short env → null → no admins.
+// Admin identity: a client presenting ADMIN_TOKEN (server env) is an admin.
+// The credential is INDEPENDENT of ownerId (the per-install publishing/seat
+// identity): clients send it as the separate handshake `adminToken` auth
+// field, so admin rights never overwrite the owner's personal identity.
+// Legacy clients that present the token AS ownerId are still accepted.
+// Unset/short env → null → no admins.
 const ADMIN_HASH = tokenHash(process.env.ADMIN_TOKEN);
 function isAdminHash(ownerHash: string | null): boolean {
   return !!ownerHash && !!ADMIN_HASH && ownerHash === ADMIN_HASH;
@@ -1045,8 +1049,9 @@ function closeRoom(room: Room) {
 
 io.on('connection', (socket) => {
   let myRoom: Room | null = null;
-  socket.data.ownerHash = tokenHash((socket.handshake.auth as { ownerId?: unknown } | undefined)?.ownerId);
-  socket.data.isAdmin = isAdminHash(socket.data.ownerHash);
+  const handshakeAuth = socket.handshake.auth as { ownerId?: unknown; adminToken?: unknown } | undefined;
+  socket.data.ownerHash = tokenHash(handshakeAuth?.ownerId);
+  socket.data.isAdmin = isAdminHash(socket.data.ownerHash) || isAdminHash(tokenHash(handshakeAuth?.adminToken));
   const myIp: string = typeof socket.data.clientIp === 'string' ? socket.data.clientIp : clientIpOf(socket);
   socket.data.clientIp = myIp;
   let ipCounted = false;
@@ -1346,7 +1351,7 @@ io.on('connection', (socket) => {
       // (TOTAL) and per-owner slots, never the approved library cap — that
       // cap is enforced at approval time, so pending junk cannot deadlock
       // publishing, and an admin purge always frees room again.
-      const isAdminCaller = isAdminHash(ownerHash);
+      const isAdminCaller = socket.data.isAdmin === true;
       if (!isAdminCaller) {
         let ownerCount = 0;
         for (const e of registry.values()) if (e.ownerHash === ownerHash) ownerCount++;
@@ -1362,7 +1367,7 @@ io.on('connection', (socket) => {
       socket.emit('publish-result', { ok: false, error: v.issues[0] ?? 'Track failed validation.' });
       return;
     }
-    const entry = registerTrack(def, ownerHash, isAdminHash(ownerHash));
+    const entry = registerTrack(def, ownerHash, socket.data.isAdmin === true);
     socket.emit('publish-result', { ok: true, id: def.id, status: entry.status, version: entry.version });
     broadcastTracks();
   });
@@ -1373,7 +1378,7 @@ io.on('connection', (socket) => {
     if (!entry) return;
     const ownerHash = (socket.data.ownerHash as string | null) ?? null;
     // Owners delete their own; admins may delete anyone's (purge path).
-    if (!ownerHash || (entry.ownerHash !== ownerHash && !isAdminHash(ownerHash))) {
+    if (socket.data.isAdmin !== true && (!ownerHash || entry.ownerHash !== ownerHash)) {
       socket.emit('error-msg', 'You can only delete your own published tracks.');
       return;
     }
@@ -1398,7 +1403,7 @@ io.on('connection', (socket) => {
     if (!ownerHash) { fail('Connect with a client identity to rate tracks.'); return; }
     const entry = typeof payload.id === 'string' ? registry.get(payload.id) : undefined;
     if (!entry) { fail('Unknown track.'); return; }
-    if (!(isAdminHash(ownerHash) || entry.status === 'approved' || entry.ownerHash === ownerHash)) {
+    if (!(socket.data.isAdmin === true || entry.status === 'approved' || entry.ownerHash === ownerHash)) {
       fail('That track is not available to rate.'); return;
     }
     if (typeof payload.stars !== 'number' || !Number.isFinite(payload.stars)) { fail('Stars must be a number from 1 to 5.'); return; }
@@ -1422,8 +1427,7 @@ io.on('connection', (socket) => {
   safe('moderate-track', (raw: unknown) => {
     const payload = isRecord(raw) ? raw : {};
     const fail = (error: string) => socket.emit('moderate-result', { ok: false, error });
-    const ownerHash = (socket.data.ownerHash as string | null) ?? null;
-    if (!isAdminHash(ownerHash)) { fail('Admin access required.'); return; }
+    if (socket.data.isAdmin !== true) { fail('Admin access required.'); return; }
     const action = payload.action;
     if (action !== 'approve' && action !== 'reject' && action !== 'hide' && action !== 'unhide' && action !== 'purge') {
       fail('Invalid moderation action.'); return;

@@ -1221,6 +1221,12 @@ check('host rematch resets room to lobby', !!fLobby && fLobby.code === finCreate
     s.on('connect_error', reject);
     setTimeout(() => reject(new Error('proxy connect timeout')), 8000);
   });
+  const connectAuth = (sUrl: string, auth: Record<string, string>): Promise<Socket> => new Promise((resolve, reject) => {
+    const s = io(sUrl, { transports: ['websocket'], timeout: 6000, auth });
+    s.on('connect', () => resolve(s));
+    s.on('connect_error', reject);
+    setTimeout(() => reject(new Error('auth connect timeout')), 8000);
+  });
   const connectRejected = async (sUrl: string, headers: Record<string, string>, ownerId: string): Promise<boolean> => {
     try { const s = await connectProxy(sUrl, headers, ownerId); s.disconnect(); return false; }
     catch { return true; }
@@ -1378,6 +1384,35 @@ check('host rematch resets room to lobby', !!fLobby && fLobby.code === finCreate
         check('p1: fresh socket under the per-IP rejoin budget is processed (socket layer was binding)',
           freshErr === 'No room with that code.', String(freshErr));
         rs2.disconnect();
+
+        // Separate admin credential: adminToken grants admin rights WITHOUT
+        // replacing the personal ownerId identity (publishes stay `mine`
+        // under the personal ownerHash); a wrong adminToken is not admin.
+        const sepAdm = await connectAuth(srv.sUrl, { ownerId: 'p1-sep-owner', adminToken: 'p1f-admin-token' });
+        let sepList: S6Entry[] = [];
+        sepAdm.on('published-tracks', (l: S6Entry[]) => { sepList = Array.isArray(l) ? l : []; });
+        await wait(400);
+        const sepPub = await emitResS6(sepAdm, 'publish-track',
+          { track: { ...baseS6, id: `p1-sep-${stamp}`, name: 'P1 Sep Admin' } }, 'publish-result');
+        check('p1: separate adminToken publishes straight to approved (ownerId identity kept)',
+          sepPub?.ok === true && sepPub?.status === 'approved'
+          && await waitForS6(() => sepList.some((e) => e.def.id === `p1-sep-${stamp}` && e.mine === true && e.isAdmin === true)),
+          JSON.stringify(sepPub));
+        const sepOwner = await connectS6(srv.sUrl, 'p1-sep-normal');
+        await emitResS6(sepOwner, 'publish-track',
+          { track: { ...baseS6, id: `p1-sep-pending-${stamp}`, name: 'P1 Sep Pending' } }, 'publish-result');
+        const sepMod = await emitResS6(sepAdm, 'moderate-track', { id: `p1-sep-pending-${stamp}`, action: 'approve' }, 'moderate-result');
+        check('p1: separate adminToken can moderate another owner\'s pending track', sepMod?.ok === true, JSON.stringify(sepMod));
+        sepOwner.disconnect();
+        sepAdm.disconnect();
+        await wait(300);
+        const wrongAdm = await connectAuth(srv.sUrl, { ownerId: 'p1-wrong-owner', adminToken: 'wrong-token-123' });
+        const wrongPub = await emitResS6(wrongAdm, 'publish-track',
+          { track: { ...baseS6, id: `p1-wrong-${stamp}`, name: 'P1 Wrong Admin' } }, 'publish-result');
+        const wrongMod = await emitResS6(wrongAdm, 'moderate-track', { id: `p1-sep-pending-${stamp}`, action: 'reject' }, 'moderate-result');
+        check('p1: wrong adminToken is not admin (publish pending, moderation rejected)',
+          wrongPub?.ok === true && wrongPub?.status === 'pending' && wrongMod?.ok === false, JSON.stringify([wrongPub, wrongMod]));
+        wrongAdm.disconnect();
       }
     } finally {
       await dropAll(heldF);

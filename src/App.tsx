@@ -374,6 +374,7 @@ export default function App() {
           initial={screen.track}
           playerName={save.name}
           ownerId={save.ownerId}
+          adminToken={save.adminToken}
           onExit={() => setScreen({ name: 'hub' })}
           onPlay={(track) => startLocalRace(track, 'custom', 3, 'dry', false, 4)}
           onPublish={publishTrack}

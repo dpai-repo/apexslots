@@ -57,7 +57,7 @@ export default function Lobby(props: Props) {
   const codeRef = useRef<string>(''); // room code mirror for reconnect rejoin (handlers close over refs, not state)
 
   useEffect(() => {
-    const socket = props.existingSocket ?? io(SOCKET_URL, { transports: ['websocket', 'polling'], timeout: 6000, auth: { ownerId: props.save.ownerId } });
+    const socket = props.existingSocket ?? io(SOCKET_URL, { transports: ['websocket', 'polling'], timeout: 6000, auth: { ownerId: props.save.ownerId, adminToken: props.save.adminToken || undefined } });
     socketRef.current = socket;
     if (props.existingSocket) {
       setStatus(socket.connected ? 'online' : 'connecting');

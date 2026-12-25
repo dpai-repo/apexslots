@@ -79,7 +79,7 @@ export default function TrackHub(props: Props) {
   const socketRef = useRef<Socket | null>(null);
 
   useEffect(() => {
-    const socket = io(SOCKET_URL, { transports: ['websocket', 'polling'], auth: { ownerId: props.save.ownerId } });
+    const socket = io(SOCKET_URL, { transports: ['websocket', 'polling'], auth: { ownerId: props.save.ownerId, adminToken: props.save.adminToken || undefined } });
     socketRef.current = socket;
     socket.on('published-tracks', (list: ServerTrack[]) => setServerTracks(Array.isArray(list) ? list : []));
     socket.on('publish-result', (r: { ok: boolean; status?: string; error?: string }) => {
