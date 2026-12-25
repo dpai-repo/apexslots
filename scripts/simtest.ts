@@ -11,7 +11,7 @@ import { applyGamepadDeadzone, GAMEPAD_DEADZONE } from '../src/game/gamepad.js';
 import { AUDIO_PRESETS, ACTIVE_AUDIO_PRESET } from '../src/game/audioPresets.js';
 import type { RaceResultRow } from '../src/game/types.js';
 import { GP_ROUNDS, GP_PURSE, createChampionship, applyRoundResult, championshipStandings, sanitizeChampionship, pointsForPosition, purseForPosition, playerChampionshipPosition, PLAYER_ENTRANT_ID } from '../shared/championship.js';
-import { loadSave, persistSave, defaultSave } from '../src/store/save.js';
+import { loadSave, persistSave, defaultSave, pruneStep, adoptPersistResult, mintOwnerId, SAVE_FAILURE_TOAST, MAX_DRIVER_NAME } from '../src/store/save.js';
 import { AiDriver } from '../shared/ai.js';
 
 let failures = 0;
@@ -866,13 +866,16 @@ for (const t of [...officialTracks(), ...templateTracks()]) {
   check('loadSave truncates driver name to 16 chars', loadSave().name === 'ABCDEFGHIJKLMNOP');
 }
 
-// Session 2 save resilience: persistSave reports failure to callers and
-// prunes oldest ghosts/custom tracks over quota (storage copy only);
-// loadSave mints ownerId only when that mint actually persists.
+// Session 2 save resilience (contract upgraded in Phase 3): persistSave
+// reports success/failure AND exactly what reached storage, pruning ghosts
+// then custom tracks over quota without mutating the caller; loadSave mints
+// an ownerId candidate on every identity-less path and retains it in memory
+// until the first successful persist.
 {
-  const ghost = (id: string, pad: number) => ({
+  const ghost = (id: string, pad: number, updated?: number) => ({
     trackId: id, lapTime: 10,
     samples: Array.from({ length: pad }, (_, i) => ({ t: i, s: i, lateral: 0 })),
+    ...(updated !== undefined ? { updated } : {}),
   });
   let stored2: string | null = null;
   let quota = Number.POSITIVE_INFINITY;
@@ -885,34 +888,44 @@ for (const t of [...officialTracks(), ...templateTracks()]) {
     },
   };
 
-  check('persistSave returns true on success', persistSave(defaultSave()) === true && typeof stored2 === 'string');
+  const base = defaultSave();
+  const okRes = persistSave(base);
+  check('persistSave reports ok, same save ref when unpruned, empty reports',
+    okRes.ok && okRes.save === base && okRes.prunedGhosts.length === 0 && okRes.prunedTracks.length === 0 && typeof stored2 === 'string');
 
   const save = { ...defaultSave(), bestLaps: { old1: ghost('old1', 2000), old2: ghost('old2', 2000), new1: ghost('new1', 10) } };
   const before = JSON.stringify(save);
   quota = Math.floor(before.length * 0.4);
-  check('persistSave prunes oldest ghosts over quota and succeeds', persistSave(save) === true);
+  const res = persistSave(save);
   const prunedGhosts = JSON.parse(stored2 ?? '{}').bestLaps as Record<string, unknown>;
-  check('persistSave pruning dropped oldest ghosts, kept newest, caller unmutated',
-    !('old1' in prunedGhosts) && !('old2' in prunedGhosts) && 'new1' in prunedGhosts && JSON.stringify(save) === before,
-    `stored=${Object.keys(prunedGhosts).join(',')}`);
+  check('persistSave prunes ghosts over quota, reports drops, caller unmutated',
+    res.ok && res.prunedGhosts.includes('old1') && res.prunedGhosts.includes('old2')
+    && !('old1' in prunedGhosts) && !('old2' in prunedGhosts) && 'new1' in prunedGhosts
+    && JSON.stringify(save) === before,
+    `stored=${Object.keys(prunedGhosts).join(',')} pruned=${res.prunedGhosts.join(',')}`);
+  check('persistSave result save equals storage exactly (adoption-safe)', JSON.stringify(res.save) === stored2);
 
   const ct = (id: string) => ({ ...starterTrack(), id });
   const save2 = { ...defaultSave(), bestLaps: { g1: ghost('g1', 500) }, customTracks: [ct('ct1'), ct('ct2'), ct('ct3'), ct('ct4')] };
   quota = JSON.stringify({ ...save2, bestLaps: {}, customTracks: save2.customTracks.slice(0, 2) }).length;
-  check('persistSave prunes oldest custom tracks once ghosts are gone', persistSave(save2) === true);
+  const res2 = persistSave(save2);
   const prunedTracks = JSON.parse(stored2 ?? '{}').customTracks as Array<{ id: string }>;
-  check('persistSave kept newest custom tracks in storage copy',
-    prunedTracks.map((t) => t.id).join(',') === 'ct1,ct2' && save2.customTracks.length === 4,
-    `stored=${prunedTracks.map((t) => t.id).join(',')}`);
+  check('persistSave prunes ghosts then oldest custom tracks, reports both',
+    res2.ok && res2.prunedGhosts.join(',') === 'g1'
+    && res2.prunedTracks.includes('ct3') && res2.prunedTracks.includes('ct4')
+    && prunedTracks.map((t) => t.id).join(',') === 'ct1,ct2' && save2.customTracks.length === 4,
+    `stored=${prunedTracks.map((t) => t.id).join(',')} prunedTracks=${res2.prunedTracks.join(',')}`);
+  check('persistSave track-prune result equals storage exactly', JSON.stringify(res2.save) === stored2);
 
   blocked = true;
-  check('persistSave returns false when storage blocked (after pruning)', persistSave(save2) === false);
+  const blockedRes = persistSave(save2);
+  check('persistSave reports failure when storage blocked (after pruning)', !blockedRes.ok && blockedRes.prunedGhosts.length > 0);
   blocked = false;
   quota = Number.POSITIVE_INFINITY;
 
   stored2 = JSON.stringify({ ...defaultSave(), ownerId: '', credits: 42 });
   const minted = loadSave();
-  check('loadSave mints ownerId only via a successful persist (randomUUID)',
+  check('loadSave mints ownerId via a successful persist (randomUUID)',
     /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(minted.ownerId)
     && (JSON.parse(stored2).ownerId === minted.ownerId),
     `ownerId=${minted.ownerId}`);
@@ -920,9 +933,143 @@ for (const t of [...officialTracks(), ...templateTracks()]) {
   check('loadSave keeps a legacy ownerId untouched', loadSave().ownerId === 'owner-legacy123');
   blocked = true;
   stored2 = JSON.stringify({ ...defaultSave(), ownerId: '', credits: 43 });
-  const unminted = loadSave();
-  check('loadSave does not mint ownerId when persist fails', unminted.ownerId === '' && unminted.credits === 43);
+  const kept = loadSave();
+  check('loadSave retains in-memory ownerId candidate when persist fails (Phase 3)',
+    /^[A-Za-z0-9-]{8,128}$/.test(kept.ownerId) && kept.credits === 43 && JSON.parse(stored2).ownerId === '',
+    `ownerId=${kept.ownerId}`);
   blocked = false;
+}
+
+// Phase 3 — pruning recency + adoption policy, ownerId candidate paths
+// (fresh install / getItem-throws / retained-until-persist), mint sources,
+// ghost recency stamps, and the unified driver-name limit.
+{
+  let stored: string | null = null;
+  let quota = Number.POSITIVE_INFINITY;
+  let getThrows = false;
+  (globalThis as { localStorage?: unknown }).localStorage = {
+    getItem: () => { if (getThrows) throw new Error('SecurityError'); return stored; },
+    setItem: (_k: string, v: string) => {
+      if (v.length > quota) throw new Error('QuotaExceededError');
+      stored = v;
+    },
+  };
+  const ghost = (id: string, pad: number, updated?: number) => ({
+    trackId: id, lapTime: 10,
+    samples: Array.from({ length: pad }, (_, i) => ({ t: i, s: i, lateral: 0 })),
+    ...(updated !== undefined ? { updated } : {}),
+  });
+  const ct = (id: string) => ({ ...starterTrack(), id });
+
+  // ── pruneStep: recency, not insertion order; missing stamp = oldest ──
+  const save = { ...defaultSave(), bestLaps: {
+    insertedFirst: ghost('insertedFirst', 10, 5000), // newest, but inserted first
+    noStamp: ghost('noStamp', 10),                   // legacy ghost: oldest
+    middle: ghost('middle', 10, 1000),
+    oldestStamped: ghost('oldestStamped', 10, 500),
+  } };
+  const step1 = pruneStep(save)!;
+  check('pruneStep drops missing-timestamp ghost first (missing = oldest)', step1.prunedGhosts.join(',') === 'noStamp');
+  const step2 = pruneStep(step1.save)!;
+  check('pruneStep then drops least-recent ghost, not insertion order', step2.prunedGhosts.join(',') === 'oldestStamped');
+  const step3 = pruneStep(step2.save)!;
+  const step4 = pruneStep(step3.save)!;
+  check('pruneStep recency order continues to the newest ghost',
+    step3.prunedGhosts.join(',') === 'middle' && step4.prunedGhosts.join(',') === 'insertedFirst'
+    && Object.keys(step4.save.bestLaps).length === 0);
+  check('pruneStep never mutates its input', Object.keys(save.bestLaps).length === 4);
+  const trackSave = { ...defaultSave(), customTracks: [ct('a'), ct('b'), ct('c'), ct('d')] };
+  const tstep = pruneStep(trackSave)!;
+  check('pruneStep drops oldest (tail) custom track once ghosts are gone',
+    tstep.prunedTracks.join(',') === 'd' && tstep.save.customTracks.length === 3 && tstep.prunedGhosts.length === 0);
+  check('pruneStep returns null when nothing is left to prune', pruneStep(defaultSave()) === null);
+
+  // ── persistSave end-to-end recency under quota ──
+  const rSave = { ...defaultSave(), bestLaps: {
+    a: ghost('a', 400, 100), b: ghost('b', 400, 400), c: ghost('c', 400, 200), d: ghost('d', 400, 300),
+  } };
+  quota = JSON.stringify({ ...rSave, bestLaps: { b: rSave.bestLaps.b, d: rSave.bestLaps.d } }).length;
+  const rRes = persistSave(rSave);
+  check('persistSave prunes by recency end-to-end; result == storage (UI-adoptable)',
+    rRes.ok && [...rRes.prunedGhosts].sort().join(',') === 'a,c' && JSON.stringify(rRes.save) === stored
+    && Object.keys(JSON.parse(stored ?? '{}').bestLaps).sort().join(',') === 'b,d',
+    `pruned=${rRes.prunedGhosts.join(',')}`);
+  quota = Number.POSITIVE_INFINITY;
+
+  // ── adoptPersistResult: the pure UI adoption policy ──
+  const next = { ...defaultSave(), credits: 999, bestLaps: { g: ghost('g', 10) }, customTracks: [ct('t1')] };
+  const clean = adoptPersistResult(next, { ok: true, save: next, prunedGhosts: [], prunedTracks: [] });
+  check('adopt: clean success keeps the save, no toast', clean.save === next && clean.toast === null);
+  const gPruned = { ...next, bestLaps: {} };
+  const gAdopt = adoptPersistResult(next, { ok: true, save: gPruned, prunedGhosts: ['g'], prunedTracks: [] });
+  check('adopt: ghost pruning adopted + toasted as regenerable',
+    gAdopt.save === gPruned && !!gAdopt.toast && /ghost/.test(gAdopt.toast) && !/custom track/.test(gAdopt.toast));
+  const tPruned = { ...next, customTracks: [] };
+  const tAdopt = adoptPersistResult(next, { ok: true, save: tPruned, prunedGhosts: ['g'], prunedTracks: ['t1'] });
+  check('adopt: custom-track loss adopted + distinctly toasted (not regenerable)',
+    tAdopt.save === tPruned && !!tAdopt.toast && /custom track/.test(tAdopt.toast) && /NOT regenerable/.test(tAdopt.toast));
+  const fail = adoptPersistResult(next, { ok: false, save: tPruned, prunedGhosts: ['g'], prunedTracks: ['t1'] });
+  check('adopt: failure keeps the in-memory save + failure toast', fail.save === next && fail.toast === SAVE_FAILURE_TOAST);
+
+  // ── ownerId candidate paths ──
+  stored = null; // fresh install
+  const fresh = loadSave();
+  check('loadSave mints ownerId on fresh install and persists it',
+    /^[A-Za-z0-9-]{8,128}$/.test(fresh.ownerId) && !!stored && JSON.parse(stored).ownerId === fresh.ownerId,
+    `ownerId=${fresh.ownerId}`);
+  getThrows = true; // storage read blocked
+  const blockedLoad = loadSave();
+  check('loadSave mints a working ownerId when getItem throws',
+    /^[A-Za-z0-9-]{8,128}$/.test(blockedLoad.ownerId) && blockedLoad.credits === 250);
+  getThrows = false;
+  stored = JSON.stringify({ ...defaultSave(), ownerId: '', credits: 7 });
+  quota = 0; // nothing fits: the mint persist must fail
+  const retained = loadSave();
+  check('loadSave retains candidate in memory when persist fails, storage untouched',
+    /^[A-Za-z0-9-]{8,128}$/.test(retained.ownerId) && retained.credits === 7 && JSON.parse(stored).ownerId === '');
+  quota = Number.POSITIVE_INFINITY;
+  const persisted = persistSave(retained);
+  check('retained candidate is fixed by the first successful persist',
+    persisted.ok && JSON.parse(stored ?? '{}').ownerId === retained.ownerId);
+
+  // ── mintOwnerId sources: randomUUID / getRandomValues / ephemeral ──
+  const id1 = mintOwnerId();
+  const id2 = mintOwnerId();
+  check('mintOwnerId fits the ownerId regex and is unique per call',
+    /^[A-Za-z0-9-]{8,128}$/.test(id1) && /^[A-Za-z0-9-]{8,128}$/.test(id2) && id1 !== id2);
+  const realCrypto = globalThis.crypto;
+  try {
+    // Insecure context: no randomUUID, but getRandomValues exists.
+    Object.defineProperty(globalThis, 'crypto', { configurable: true, value: { getRandomValues: (a: Uint8Array) => { a.fill(0xab); return a; } } });
+    const hexId = mintOwnerId();
+    check('mintOwnerId uses getRandomValues hex when randomUUID is unavailable',
+      hexId === 'ab'.repeat(16) && /^[A-Za-z0-9-]{8,128}$/.test(hexId), hexId);
+    // No crypto at all: ephemeral candidate, still regex-valid.
+    Object.defineProperty(globalThis, 'crypto', { configurable: true, value: undefined });
+    const ephemeral = mintOwnerId();
+    check('mintOwnerId falls back to an ephemeral candidate without crypto',
+      /^owner-/.test(ephemeral) && /^[A-Za-z0-9-]{8,128}$/.test(ephemeral), ephemeral);
+  } finally {
+    Object.defineProperty(globalThis, 'crypto', { configurable: true, value: realCrypto });
+  }
+
+  // ── ghost recency stamp survives load; invalid stamps dropped ──
+  stored = JSON.stringify({ ...defaultSave(), ownerId: 'owner-legacy123', bestLaps: {
+    stamped: { trackId: 'stamped', lapTime: 12, samples: [{ t: 0, s: 0, lateral: 0 }], updated: 12345 },
+    junkStamp: { trackId: 'junkStamp', lapTime: 12, samples: [], updated: 'nope' },
+  } });
+  const loaded = loadSave();
+  check('loadSave keeps a valid ghost updated stamp, drops invalid ones',
+    loaded.bestLaps.stamped.updated === 12345 && loaded.bestLaps.junkStamp.updated === undefined);
+
+  // ── unified driver-name limit (shared home, re-exported by save.ts) ──
+  const longName = 'A'.repeat(40);
+  const champ = createChampionship({ name: longName, color: '#e3402e', body: 'studio-gt', levels: [0, 0, 0, 0] }, 5);
+  check('createChampionship slices the player name to MAX_DRIVER_NAME',
+    champ.roster.find((e) => e.id === PLAYER_ENTRANT_ID)!.name.length === MAX_DRIVER_NAME);
+  const sanitized = sanitizeChampionship({ ...champ, roster: champ.roster.map((e) => (e.id === PLAYER_ENTRANT_ID ? { ...e, name: longName } : e)) });
+  check('sanitizeChampionship slices roster names to MAX_DRIVER_NAME',
+    !!sanitized && sanitized.roster.every((e) => e.name.length <= MAX_DRIVER_NAME));
 }
 
 // Session 3 — shared-core fidelity: snapshot scalars, crawl-speed lap

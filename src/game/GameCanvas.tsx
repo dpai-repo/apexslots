@@ -27,6 +27,7 @@ interface Props {
   spectator?: boolean;
   externalInput: React.MutableRefObject<ExternalInput>;
   pausedRef: React.MutableRefObject<boolean>;
+  onClearHeldInput?: () => void; // release touch/mouse holds (RaceScreen heldRef) whenever latched input is cleared
   cameraSignal: number;
   rejoinSignal?: number; // bump to retry a failed rejoin (Phase 2)
   finishSignal?: number; // bump to end a time-trial session on demand
@@ -67,7 +68,7 @@ export default function GameCanvas(props: Props) {
   // requires remounting this component (RaceScreen does so via raceKey on
   // restart); adding them here would recreate the renderer at HUD rate.
   // Read live through propsRef instead: pausedRef, cameraSignal (its own
-  // effect above), onHud/onFinish/onGhostLap.
+  // effect above), onHud/onFinish/onGhostLap, onClearHeldInput.
   useEffect(() => {
     const p = propsRef.current;
     const mount = mountRef.current;
@@ -205,17 +206,38 @@ export default function GameCanvas(props: Props) {
       pendingReset = false;
       laneForSim = false;
       laneForNet = false;
+      // Phase 3: external/touch lane/reset edges obey the same rule — a tap
+      // queued before/during pause, blur or a drop must not fire stale later.
+      const ext = p.externalInput.current;
+      ext.laneChange = false;
+      ext.reset = false;
     };
     // Focus loss (Alt-Tab, click away): the keyup for a held key never
     // arrives, so `keys` would latch throttle/brake on and any queued
-    // lane/reset edge would fire stale on refocus. Clear both.
+    // lane/reset edge would fire stale on refocus. Clear both. Phase 3:
+    // touch/external input and gamepad edges obey the SAME rules — analog
+    // holds go neutral (the RaceScreen ramp would otherwise keep feeding
+    // throttle), held touch buttons release via the pointer-cancel path,
+    // and pad edges resync so a held button doesn't re-fire as a fresh press.
     const clearLatchedInput = () => {
       keys.clear();
       clearPendingQueues();
+      const ext = p.externalInput.current;
+      ext.throttle = 0;
+      ext.brake = 0;
+      resyncPadButtons();
+      propsRef.current.onClearHeldInput?.();
     };
     const onBlur = () => clearLatchedInput();
-    const onVisibilityChange = () => { if (document.hidden) clearLatchedInput(); };
+    const onVisibilityChange = () => {
+      if (document.hidden) clearLatchedInput();
+      else resyncPadButtons(); // back from hidden: held pad buttons must not re-fire
+    };
+    // A pad button pressed while the window is unfocused must not edge-fire
+    // on refocus either — resync to whatever is held right now.
+    const onFocus = () => resyncPadButtons();
     window.addEventListener('blur', onBlur);
+    window.addEventListener('focus', onFocus);
     document.addEventListener('visibilitychange', onVisibilityChange);
     // Gamepad (standard mapping, first non-null pad): RT(7)→analog throttle,
     // LT(6)→analog brake, A/Cross(0)→lane edge, B/Circle(1)→reset edge,
@@ -224,6 +246,21 @@ export default function GameCanvas(props: Props) {
     // pendingLane/pendingReset queues as the keyboard — no second path.
     let prevPadId: string | null = null;
     const prevPadButtons = [false, false, false]; // A, B, X pressed at last poll
+    // Phase 3: resync edges to the pad's CURRENT state on blur/pause/resume.
+    // A button held through the hidden/paused period counts as already
+    // pressed, so it must not re-fire as a fresh press when polling resumes.
+    const resyncPadButtons = () => {
+      const pads = typeof navigator !== 'undefined' && typeof navigator.getGamepads === 'function'
+        ? navigator.getGamepads()
+        : [];
+      let pad: Gamepad | null = null;
+      for (const gp of pads) { if (gp) { pad = gp; break; } }
+      if (!pad) { prevPadId = null; prevPadButtons.fill(false); return; }
+      prevPadId = pad.id;
+      prevPadButtons[0] = pad.buttons[0]?.pressed ?? false;
+      prevPadButtons[1] = pad.buttons[1]?.pressed ?? false;
+      prevPadButtons[2] = pad.buttons[2]?.pressed ?? false;
+    };
     const pollGamepad = () => {
       const pads = typeof navigator !== 'undefined' && typeof navigator.getGamepads === 'function'
         ? navigator.getGamepads()
@@ -563,6 +600,11 @@ export default function GameCanvas(props: Props) {
       // While dropped, queued lane/reset edges must not fire stale on reconnect.
       if (frozenOffline) clearPendingQueues();
 
+      // Phase 3: pause entry clears ALL latched input (keyboard, touch holds,
+      // queued edges, gamepad edges) — the same rules as blur. Resume resyncs
+      // pad edges so a button held through the pause doesn't fire fresh.
+      if (paused && !wasPaused) clearLatchedInput();
+      if (!paused && wasPaused) resyncPadButtons();
       // On entering pause, tell the server once to go neutral (it also
       // lease-expires stale input after 150ms — this covers the clean case).
       if (paused && !wasPaused && p.socket?.connected && !p.spectator) {
@@ -920,6 +962,7 @@ export default function GameCanvas(props: Props) {
       window.removeEventListener('keydown', downHandler);
       window.removeEventListener('keyup', upHandler);
       window.removeEventListener('blur', onBlur);
+      window.removeEventListener('focus', onFocus);
       document.removeEventListener('visibilitychange', onVisibilityChange);
       if (p.socket) {
         p.socket.off('connect', onConnect);

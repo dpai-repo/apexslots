@@ -3,7 +3,7 @@ import type { Socket } from 'socket.io-client';
 import { TrackDefinition, officialTracks } from '../shared/trackModel.js';
 import { statsForLevels, statsForLoadout, CarStats } from '../shared/sim.js';
 import { GP_ROUNDS, createChampionship, applyRoundResult, isChampionshipComplete } from '../shared/championship.js';
-import { loadSave, persistSave, SaveData } from './store/save.js';
+import { loadSave, persistSave, adoptPersistResult, SaveData } from './store/save.js';
 import { BODIES } from './game/bodies.js';
 import { RacerSetup, RaceMode, Weather, RaceResults } from './game/types.js';
 import { audio } from './game/audio.js';
@@ -69,17 +69,24 @@ export default function App() {
   // failure toast (a setState updater would not be).
   const saveRef = useRef(save);
   saveRef.current = save;
-  const [saveToast, setSaveToast] = useState(false);
+  const [saveToast, setSaveToast] = useState<{ text: string } | null>(null);
   useEffect(() => {
     if (!saveToast) return;
-    const t = setTimeout(() => setSaveToast(false), 6000);
+    const t = setTimeout(() => setSaveToast(null), 6000);
     return () => clearTimeout(t);
   }, [saveToast]);
 
   const persistWithToast = (next: SaveData) => {
-    saveRef.current = next;
-    setSave(next);
-    setSaveToast(!persistSave(next));
+    const res = persistSave(next);
+    // Phase 3: adopt EXACTLY what reached storage. Quota pruning must never
+    // leave the UI showing ghosts/tracks the persisted save no longer has;
+    // any pruning is toasted (custom-track loss distinctly — not regenerable).
+    const adopted = adoptPersistResult(next, res);
+    saveRef.current = adopted.save;
+    setSave(adopted.save);
+    // Fresh object per show: a repeat failure re-runs the effect above, so
+    // the toast timer resets instead of expiring mid-repeat.
+    setSaveToast(adopted.toast ? { text: adopted.toast } : null);
   };
 
   const updateSave = (next: SaveData) => persistWithToast(next);
@@ -227,18 +234,33 @@ export default function App() {
         return bonus;
       }
       const preview = applyRoundResult(champNow, roundIndex, mapped);
-      if (!preview.applied) return 0;
+      if (!preview.applied) {
+        // Phase 3: a round that cannot apply must not silently discard the
+        // per-race bonus — same treatment as the unmapped-rows path above.
+        console.warn(`[gp] round ${roundIndex}: round result did not apply to championship state; awarding per-race bonus only`);
+        applySave((prev) => ({ ...prev, credits: prev.credits + bonus, races: prev.races + 1, wins: prev.wins + (won ? 1 : 0) }));
+        return bonus;
+      }
+      // Credit EXACTLY what the state update actually applies (Phase 3): the
+      // inner re-check against the latest save can diverge from the preview
+      // (championship abandoned/advanced in between). The returned — and
+      // displayed — reward must never promise a purse that wasn't granted,
+      // nor silently drop the bonus when the round fails to apply.
+      let earned = bonus;
       applySave((prev) => {
-        if (!prev.championship) return { ...prev, credits: prev.credits + bonus, races: prev.races + 1, wins: prev.wins + (won ? 1 : 0) };
-        const res = applyRoundResult(prev.championship, roundIndex, mapped);
-        if (!res.applied) return prev;
+        const res = prev.championship ? applyRoundResult(prev.championship, roundIndex, mapped) : null;
+        if (!res?.applied) {
+          console.warn(`[gp] round ${roundIndex}: latest championship state diverged from preview; awarding per-race bonus only`);
+          return { ...prev, credits: prev.credits + bonus, races: prev.races + 1, wins: prev.wins + (won ? 1 : 0) };
+        }
+        earned = bonus + res.purseAwarded;
         return {
           ...prev, championship: res.state,
-          credits: prev.credits + bonus + res.purseAwarded,
+          credits: prev.credits + earned,
           races: prev.races + 1, wins: prev.wins + (won ? 1 : 0),
         };
       });
-      return bonus + preview.purseAwarded;
+      return earned;
     }
     const base = POSITION_REWARDS[Math.min(5, results.playerPosition - 1)] ?? 30;
     let reward = base;
@@ -258,7 +280,9 @@ export default function App() {
     applySave((prev) => {
       const prevBest = prev.bestLaps[g.trackId];
       if (prevBest && g.lapTime >= prevBest.lapTime) return prev;
-      return { ...prev, bestLaps: { ...prev.bestLaps, [g.trackId]: g } };
+      // Recency stamp: quota pruning drops least-recently-updated ghosts
+      // first (Phase 3), not insertion order.
+      return { ...prev, bestLaps: { ...prev.bestLaps, [g.trackId]: { ...g, updated: Date.now() } } };
     });
   };
 
@@ -295,7 +319,7 @@ export default function App() {
   };
 
   const saveToastEl = saveToast ? (
-    <div className="toast">⚠ Couldn't save — browser storage is full or blocked. Progress since the last successful save may be lost on reload.</div>
+    <div className="toast">{saveToast.text}</div>
   ) : null;
 
   // ── Screens ──

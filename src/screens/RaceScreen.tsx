@@ -175,6 +175,9 @@ export default function RaceScreen(props: Props) {
         spectator={props.spectator}
         externalInput={inputRef}
         pausedRef={pausedRef}
+        // Release touch/mouse holds exactly like pointer-cancel when the
+        // canvas clears latched input (blur / hidden / pause / drop).
+        onClearHeldInput={() => { heldRef.current.throttle = false; heldRef.current.brake = false; }}
         cameraSignal={cameraSignal}
         rejoinSignal={rejoinSignal}
         finishSignal={finishSignal}

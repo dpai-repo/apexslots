@@ -51,6 +51,12 @@ export interface GpRound {
   weather: GpWeather;
 }
 
+// Single driver-name limit for EVERY name consumer: save load, Garage input,
+// GP roster creation/sanitising and the server's cleanName. Shared home here
+// (dependency-free) so src/store/save.ts can re-export it without an import
+// cycle — save.ts already imports this module, not the other way round.
+export const MAX_DRIVER_NAME = 16;
+
 export const GP_POINTS = [10, 8, 6, 4, 2, 1]; // per round, by finishing position
 export const GP_PURSE = [500, 250, 125]; // final championship position 1..3 (4th+ pays 0)
 export const GP_ROUND_LAPS = 3;
@@ -108,7 +114,7 @@ export function createChampionship(player: ChampionshipPlayerInput, seed: number
     }
     return out;
   };
-  const playerName = player.name.trim() ? player.name.trim().slice(0, 32) : 'Rookie';
+  const playerName = player.name.trim() ? player.name.trim().slice(0, MAX_DRIVER_NAME) : 'Rookie';
   const playerColor = /^#[0-9a-fA-F]{6}$/.test(player.color) ? player.color : '#e3402e';
   const names = shuffle(AI_NAME_POOL.filter((n) => n !== playerName)).slice(0, 5);
   const colors = shuffle(AI_COLOR_POOL.filter((c) => c !== playerColor)).slice(0, 5);
@@ -290,7 +296,7 @@ export function sanitizeChampionship(raw: unknown): ChampionshipState | null {
     ids.add(e.id);
     names.add(e.name);
     roster.push({
-      id: e.id, name: e.name.slice(0, 32), color: e.color,
+      id: e.id, name: e.name.slice(0, MAX_DRIVER_NAME), color: e.color,
       body: typeof e.body === 'string' && isKnownBody(e.body) ? e.body : 'studio-gt',
       levels,
     });
