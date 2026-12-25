@@ -155,3 +155,56 @@ the old one no longer does. Set **`adminToken`**, never `ownerId`
 - Editor latency spot-check: `npx tsx scripts/bench-editor-latency.ts`
 - Boot bench (parse+sanitize + full-validation at the 2000-track cap):
       `npm run bench:boot` (or `npx tsx scripts/bench-boot.ts`)
+
+---
+
+## Phase 8 manual reconnect attestation (two-tab network-kill + spectator-reconnect)
+
+| Date (UTC) | Host | Operator | Client | Server |
+|---|---|---|---|---|
+| 2026-12-25 | dev host (loopback) | opencode (Phase 8) | Chrome ×2 tabs via `browse`, Vite dev `:5173` | `npm run server` `:3001`, `/health` `lock:"flock"` |
+
+**Setup.** Two tabs of the same browser profile (so both share one `ownerId` —
+this also exercises the same-owner multi-seat discriminator). Tab A hosts;
+tab B joins as driver or spectator. Rooms raced: `JMNCHY`, `294KPE`, `UN74WB`.
+
+**Network-kill method (finding).** CDP offline emulation (`browse.emulate
+offline:true`) sets `navigator.onLine=false` but does **not** sever an already
+established socket.io WebSocket — the tab kept receiving broadcasts. A faithful
+drop therefore closes the tab's socket.io WebSocket directly (captured in the
+page's main world via a `WebSocket.prototype.send` hook), optionally combined
+with offline emulation to block the auto-reconnect and sustain the drop.
+Restore = `offline:false`; socket.io auto-reconnects and `rejoin-room` fires.
+
+**Observed (all passed):**
+
+1. **Driver drop + auto-reconnect (ack-gate).** Closed B's WebSocket mid-race →
+   socket.io reconnected (~1–2 s), `room-rejoined` ack cleared the banner, and
+   B resumed its seat (pedals back, old WS `CLOSED`, new WS `OPEN`).
+2. **Sustained driver kill.** WS close + offline → banner held at
+   "⚠ Connection lost — reconnecting… Your car is being driven by AI until you
+   rejoin." (no solo resume; frozen prediction).
+3. **Driver revival spanning rematch+start (stale-carId recovery, Part A2).**
+   B killed mid-race; the race finished, A rematched and started a NEW race
+   while B stayed offline. On restore, B reconnected sending its old `carId`
+   (prior generation, `serverFinished=false`), was rejected, recovered by slot,
+   and revived into the new race — banner cleared, racing the fresh generation,
+   not stranded on stale results.
+4. **Spectator-reconnect (Part A1).** B spectating mid-race, killed → banner
+   "⚠ Connection lost — reconnecting… Spectating resumes when you reconnect."
+   On restore, B reconnected and resumed spectating the live race (the spectator
+   rejoin now carries the `race-start` revival signal; standings showed live
+   FIN/L1 state, new WS open).
+5. **Rematch fan-out.** A seatless spectator received `rematch-reset` and
+   auto-transitioned to the spectating lobby.
+
+**Covered by automated tests instead of a browser trigger:** the Lobby
+rejected-rejoin Retry/Leave affordance and the "still connected elsewhere" vs
+"not yours to resume" wording (Part B) depend on the timing-sensitive half-open
+window; they are locked by `sectest` p8 B and `clienttest` (wiring + pure
+logic). The stale-carId rejection contract and spectator racing/finished
+revival are locked by `sectest` p8 A.
+
+**Suites at attestation:** `typecheck` ✓ · `test:sim` 295 ✓ · `test:client` 41 ✓
+· `build` ✓ · `test:server` 316 ✓ · `socktest` ✓ · `test:soak` ✓. Screenshot of
+the reconnected spectator retained in the session's browser-files folder.
