@@ -235,7 +235,7 @@ function clientIpOf(socket: Socket): string {
   return aggregateIp(socketIp);
 }
 const socketsByIp = new Map<string, number>();
-interface IpBuckets { publish: number[]; report: number[]; rate: number[]; room: number[]; rejoin: number[] }
+interface IpBuckets { publish: number[]; report: number[]; rate: number[]; room: number[]; rejoin: number[]; join: number[] }
 const bucketsByIp = new Map<string, IpBuckets>();
 const IP_LIMITS: Record<keyof IpBuckets, number> = {
   publish: envCap('APEX_IP_PUBLISH_PER_MIN', 30),
@@ -243,6 +243,14 @@ const IP_LIMITS: Record<keyof IpBuckets, number> = {
   rate: envCap('APEX_IP_RATE_PER_MIN', 30),
   room: envCap('APEX_IP_ROOM_PER_MIN', 30),
   rejoin: envCap('APEX_IP_REJOIN_PER_MIN', 30),
+  // Plain (non-resume) joins — new lobby seat or spectator. Deliberately more
+  // generous than the rejoin bucket (Phase 6): joining a room is a normal,
+  // human-paced action (a handful per minute even for a busy household/NAT),
+  // so this bound only stops spectator floods / room-code probing, never a
+  // legitimate join. Seat-RESUME attempts via join-room are throttled by the
+  // stricter shared 'rejoin' bucket instead (SECURITY-1), because each one is
+  // a (code × owner) guess. Operators behind a large NAT raise it like the rest.
+  join: envCap('APEX_IP_JOIN_PER_MIN', 60),
 };
 let lastBucketSweep = 0;
 function sweepIpBuckets(now: number) {
@@ -262,7 +270,7 @@ function ipBucketAllow(ip: string, kind: keyof IpBuckets): boolean {
   const now = Date.now();
   sweepIpBuckets(now);
   let b = bucketsByIp.get(ip);
-  if (!b) { b = { publish: [], report: [], rate: [], room: [], rejoin: [] }; bucketsByIp.set(ip, b); }
+  if (!b) { b = { publish: [], report: [], rate: [], room: [], rejoin: [], join: [] }; bucketsByIp.set(ip, b); }
   const arr = b[kind];
   while (arr.length && now - arr[0] > 60_000) arr.shift();
   if (arr.length >= IP_LIMITS[kind]) return false;
@@ -1528,10 +1536,26 @@ io.on('connection', (socket) => {
     if (!code) { socket.emit('error-msg', INVALID_CODE_MSG); return; }
     const room = rooms.get(code);
     if (!room) { socket.emit('error-msg', INVALID_CODE_MSG); return; }
+    // SECURITY-1 (Phase 6): the seat-resume attempt below is a guess at
+    // (room code × seat owner token) exactly like rejoin-room, so it must be
+    // throttled identically — otherwise join-room is an unthrottled bypass of
+    // the rejoin anti-token-guessing gate. EVERY identified attempt counts
+    // (a wrong guess must not be free), sharing the SAME per-socket 10/min
+    // rejoinTimes + per-IP 'rejoin' bucket as rejoin-room so alternating the
+    // two handlers cannot double the allowance. Anonymous joins carry no
+    // ownerHash, cannot resume a seat, and skip this layer (bounded by 'join').
+    const joinOwnerHash = (socket.data.ownerHash as string | null) ?? null;
+    if (joinOwnerHash) {
+      const now = Date.now();
+      while (rejoinTimes.length && now - rejoinTimes[0] > 60_000) rejoinTimes.shift();
+      if (rejoinTimes.length >= 10) { socket.emit('error-msg', 'Rejoining too fast — try again shortly.'); return; }
+      rejoinTimes.push(now);
+      if (!ipBucketAllow(myIp, 'rejoin')) { socket.emit('error-msg', 'Rejoining too fast — try again shortly.'); return; }
+    }
     // Seat-bound resume first (Session 4): a returning client whose
     // handshake ownerId owns a disconnected seat in this room reclaims
     // THAT seat (same slot/car) instead of spectating or taking a new one.
-    const resumable = findResumableSeat(room, (socket.data.ownerHash as string | null) ?? null, false);
+    const resumable = findResumableSeat(room, joinOwnerHash, false);
     if (resumable) {
       if (myRoom && myRoom !== room) detachFromCurrentRoom();
       myRoom = room;
@@ -1540,6 +1564,10 @@ io.on('connection', (socket) => {
       if (room.sim || room.state === 'finished') emitLobby(room);
       return;
     }
+    // Plain join (new seat / spectator): a generous per-IP bound that does not
+    // throttle human-paced joins but caps spectator floods and the observable
+    // wrong-guess-spectates oracle (Phase 6). Anonymous joins hit only this.
+    if (!ipBucketAllow(myIp, 'join')) { socket.emit('error-msg', 'Joining too fast — try again shortly.'); return; }
     // Finished room: replay the retained authoritative results immediately
     // instead of trapping the spectator on a dead race screen.
     if (room.state === 'finished') {

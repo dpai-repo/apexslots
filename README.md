@@ -260,6 +260,7 @@ Default caps (all env-overridable, invalid values fail loudly at boot):
 |---|---|---|
 | `APEX_MAX_SOCKETS_PER_IP` | 24 | Concurrent sockets per client-IP identity |
 | `APEX_IP_PUBLISH_PER_MIN` / `APEX_IP_REPORT_PER_MIN` / `APEX_IP_RATE_PER_MIN` / `APEX_IP_ROOM_PER_MIN` / `APEX_IP_REJOIN_PER_MIN` | 30 each | Per-IP attempts per minute, per kind (rejoin also has a strict per-socket 10/min layer) |
+| `APEX_IP_JOIN_PER_MIN` | 60 | Per-IP **plain** (non-resume) joins per minute — new lobby seat or spectator. Deliberately generous so human-paced joins are never throttled; it only caps spectator floods / room-code probing. Seat-**resume** attempts via `join-room` are throttled by the stricter shared `rejoin` bucket instead (see below) |
 | `APEX_ROOM_GRACE_MS` | 60000 | Grace window (ms) before an empty **lobby/finished** room retires after its last seated socket drops, so a dropped solo host can still rejoin their seat. Join/rejoin/start cancels it; grace rooms count against `APEX_MAX_ROOMS`. Intentional room switches close immediately (no grace) |
 
 These defaults are deliberately not higher: a legitimate client holds one
@@ -272,6 +273,16 @@ deployment — accepting the weaker per-IP abuse bound. `APEX_TRUST_PROXY`
 must only be enabled when the game server is reachable solely through the
 local loopback proxy (`scripts/deploy.sh` binds it that way); enabling it
 on a publicly bound server lets direct clients forge forwarded headers.
+
+**Seat-resume guessing is throttled on both paths (SECURITY-1).** A seat is
+bound to the handshake `ownerId`, so reclaiming a disconnected seat is a guess
+at (room code × owner token). Both `rejoin-room` and the seat-resume branch of
+`join-room` consume the **same** per-socket 10/min + per-IP `rejoin` budget on
+**every** identified attempt (a wrong guess is never free), so alternating the
+two handlers cannot double the allowance. Plain joins that do not resume a seat
+(new lobby seat / spectator) instead consume the generous per-IP `join` bucket
+above; anonymous joins (no `ownerId`, cannot resume) hit only `join`. This keeps
+human-paced joins unthrottled while closing the token-guessing/seat-steal bypass.
 
 Admin-token rotation is an operator step on the host: replace
 `ADMIN_TOKEN` in `/etc/apexslots/apexslots.env` (`0600`, root-only; the

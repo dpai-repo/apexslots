@@ -1872,6 +1872,159 @@ check('host rematch resets room to lobby', !!fLobby && fLobby.code === finCreate
   }
 }
 
+// ── Phase 6: online protocol security & edges ──
+// A) SECURITY-1 join-room resume throttle (isolated servers, tiny caps).
+{
+  const rootP6 = join(dirname(fileURLToPath(import.meta.url)), '..');
+  const spawnP6 = async (extra: Record<string, string>) => {
+    const dir = mkdtempSync(join(tmpdir(), 'apexslots-p6-'));
+    const port = 20000 + Math.floor(Math.random() * 20000);
+    const sUrl = `http://127.0.0.1:${port}`;
+    const child = spawn(join(rootP6, 'node_modules', '.bin', 'tsx'), [join(rootP6, 'server', 'server.ts')],
+      { cwd: rootP6, env: { ...process.env, PORT: String(port), APEX_DATA_DIR: dir, ...extra }, stdio: 'ignore' });
+    let up = false;
+    for (let i = 0; i < 50 && !up; i++) {
+      try { up = (await fetch(new URL('/health', sUrl))).ok; } catch { /* not up yet */ }
+      if (!up) await wait(200);
+    }
+    return { dir, sUrl, child, up };
+  };
+  const connectP6 = (sUrl: string, ownerId: string | null): Promise<Socket> => new Promise((resolve, reject) => {
+    const s = io(sUrl, { transports: ['websocket'], timeout: 6000, auth: ownerId ? { ownerId } : undefined });
+    s.on('connect', () => resolve(s));
+    s.on('connect_error', reject);
+    setTimeout(() => reject(new Error('p6 connect timeout')), 8000);
+  });
+  const killP6 = async (child: ReturnType<typeof spawn>) => {
+    try { child.kill('SIGTERM'); } catch { /* gone */ }
+    await wait(700);
+    try { if (child.exitCode === null) child.kill('SIGKILL'); } catch { /* gone */ }
+  };
+
+  // A1) Per-IP layer: rotating ownerId guesses via join-room against a known
+  //     code are throttled by the SAME shared 'rejoin' budget as rejoin-room.
+  {
+    const srv = await spawnP6({ ADMIN_TOKEN: 'p6a-admin-token', APEX_IP_REJOIN_PER_MIN: '3', APEX_IP_JOIN_PER_MIN: '1000' });
+    check('p6 server A1 (join-resume per-IP throttle) starts', srv.up);
+    try {
+      if (srv.up) {
+        const host = await connectP6(srv.sUrl, 'p6-secret-owner');
+        host.emit('create-room', { name: 'P6Host', levels: [0, 0, 0, 0], laps: 2 });
+        const created = await once(host, 'room-created') as { code: string } | null;
+        const code = created!.code;
+        host.emit('add-bots', 4);
+        const hsP = once(host, 'race-start', 6000);
+        host.emit('start-race');
+        const hs = await hsP as { mySlot: number; myCarId: string } | null;
+        const secretCar = hs!.myCarId;
+        host.disconnect(); // seat 0 becomes a disconnected, resumable seat
+        await wait(500);
+        let spectated = 0, throttled = 0, stolen = 0;
+        for (let i = 0; i < 5; i++) {
+          const atk = await connectP6(srv.sUrl, `p6-guess-${i}`);
+          const evs: Array<{ e: string; v: any }> = [];
+          for (const n of ['room-joined', 'race-start', 'room-rejoined', 'error-msg']) atk.on(n, (v: unknown) => evs.push({ e: n, v }));
+          atk.emit('join-room', { code, name: 'Atk', levels: [0, 0, 0, 0] });
+          await wait(500);
+          if (evs.some((x) => x.e === 'error-msg' && /Rejoining too fast/.test(String(x.v)))) throttled++;
+          else if (evs.some((x) => x.e === 'race-start' && x.v?.mySlot === -1)) spectated++;
+          if (evs.some((x) => (x.e === 'race-start' || x.e === 'room-rejoined') && (x.v?.mySlot === 0 || x.v?.myCarId === secretCar))) stolen++;
+          atk.disconnect();
+          await wait(150);
+        }
+        check('p6 A1: wrong ownerId guesses via join-room spectate within the rejoin budget', spectated === 3, `spectated=${spectated}`);
+        check('p6 A1: join-room resume guesses throttled exactly like rejoin-room (beyond budget blocked)', throttled === 2, `throttled=${throttled}`);
+        check('p6 A1: no rotating guess stole the disconnected seat', stolen === 0, `stolen=${stolen}`);
+        const rj = await connectP6(srv.sUrl, 'p6-guess-rj');
+        const rjErrP = once(rj, 'error-msg', 3000);
+        rj.emit('rejoin-room', { code });
+        const rjErr = await rjErrP;
+        check('p6 A1: shared per-IP rejoin budget also throttles rejoin-room after join-room guesses',
+          typeof rjErr === 'string' && /Rejoining too fast/.test(rjErr), String(rjErr));
+        rj.disconnect();
+      }
+    } finally {
+      await killP6(srv.child);
+      rmSync(srv.dir, { recursive: true, force: true });
+    }
+  }
+
+  // A2) Per-socket layer: one socket looping join-room is throttled at 10/min
+  //     even when the per-IP budget is large.
+  {
+    const srv = await spawnP6({ ADMIN_TOKEN: 'p6a2-admin-token', APEX_IP_REJOIN_PER_MIN: '1000', APEX_IP_JOIN_PER_MIN: '1000' });
+    check('p6 server A2 (join-resume per-socket throttle) starts', srv.up);
+    try {
+      if (srv.up) {
+        const host = await connectP6(srv.sUrl, 'p6a2-host');
+        host.emit('create-room', { name: 'P6A2', levels: [0, 0, 0, 0], laps: 2 });
+        const created = await once(host, 'room-created') as { code: string } | null;
+        host.emit('add-bots', 4);
+        const hsP = once(host, 'race-start', 6000);
+        host.emit('start-race');
+        await hsP;
+        const loop = await connectP6(srv.sUrl, 'p6a2-loop');
+        let processed = 0;
+        for (let i = 0; i < 10; i++) {
+          const evs: Array<{ e: string; v: any }> = [];
+          for (const n of ['race-start', 'error-msg']) loop.on(n, (v: unknown) => evs.push({ e: n, v }));
+          loop.emit('join-room', { code: created!.code, name: 'Loop', levels: [0, 0, 0, 0] });
+          await wait(300);
+          if (evs.some((x) => x.e === 'race-start')) processed++;
+          loop.off('race-start'); loop.off('error-msg');
+        }
+        const evs11: Array<{ e: string; v: any }> = [];
+        for (const n of ['race-start', 'error-msg']) loop.on(n, (v: unknown) => evs11.push({ e: n, v }));
+        loop.emit('join-room', { code: created!.code, name: 'Loop', levels: [0, 0, 0, 0] });
+        await wait(400);
+        const eleventhThrottled = evs11.some((x) => x.e === 'error-msg' && /Rejoining too fast/.test(String(x.v)));
+        check('p6 A2: per-socket join-room resume limit throttles the 11th attempt on one socket',
+          processed === 10 && eleventhThrottled, `processed=${processed} 11thThrottled=${eleventhThrottled}`);
+        loop.disconnect(); host.disconnect();
+      }
+    } finally {
+      await killP6(srv.child);
+      rmSync(srv.dir, { recursive: true, force: true });
+    }
+  }
+
+  // A3) Plain spectator joins get the generous per-IP 'join' bound (anonymous
+  //     joins cannot resume, so only 'join' applies); human-paced joins pass.
+  {
+    const srv = await spawnP6({ ADMIN_TOKEN: 'p6a3-admin-token', APEX_IP_REJOIN_PER_MIN: '1000', APEX_IP_JOIN_PER_MIN: '3' });
+    check('p6 server A3 (plain-join bound) starts', srv.up);
+    try {
+      if (srv.up) {
+        const host = await connectP6(srv.sUrl, 'p6a3-host');
+        host.emit('create-room', { name: 'P6A3', levels: [0, 0, 0, 0], laps: 2 });
+        const created = await once(host, 'room-created') as { code: string } | null;
+        host.emit('add-bots', 4);
+        const hsP = once(host, 'race-start', 6000);
+        host.emit('start-race');
+        await hsP;
+        let joined = 0, joinThrottled = 0;
+        for (let i = 0; i < 4; i++) {
+          const spec = await connectP6(srv.sUrl, null); // anonymous spectator
+          const evs: Array<{ e: string; v: any }> = [];
+          for (const n of ['race-start', 'error-msg']) spec.on(n, (v: unknown) => evs.push({ e: n, v }));
+          spec.emit('join-room', { code: created!.code, name: 'Spec', levels: [0, 0, 0, 0] });
+          await wait(400);
+          if (evs.some((x) => x.e === 'error-msg' && /Joining too fast/.test(String(x.v)))) joinThrottled++;
+          else if (evs.some((x) => x.e === 'race-start' && x.v?.mySlot === -1)) joined++;
+          spec.disconnect();
+          await wait(150);
+        }
+        check('p6 A3: anonymous spectator joins bounded by the per-IP join bucket (4th blocked)',
+          joined === 3 && joinThrottled === 1, `joined=${joined} joinThrottled=${joinThrottled}`);
+        host.disconnect();
+      }
+    } finally {
+      await killP6(srv.child);
+      rmSync(srv.dir, { recursive: true, force: true });
+    }
+  }
+}
+
 a.disconnect();
 b.disconnect();
 c.disconnect();
