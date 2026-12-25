@@ -7,6 +7,7 @@
 
 import { officialTracks } from './trackModel.js';
 import { BODIES, isKnownBody } from './bodies.js';
+import { clampLevel } from './sim.js';
 
 export type GpWeather = 'dry' | 'wet' | 'storm';
 
@@ -83,10 +84,6 @@ function seededRng(seed: number): () => number {
     t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
-}
-
-function clampLevel(v: unknown): number {
-  return typeof v === 'number' && Number.isFinite(v) ? Math.min(10, Math.max(0, Math.trunc(v))) : 0;
 }
 
 export interface ChampionshipPlayerInput {
@@ -270,7 +267,7 @@ function isRecord(v: unknown): v is Record<string, unknown> {
 function sanitizeLevels(v: unknown): GpEntrant['levels'] | null {
   if (!Array.isArray(v) || v.length !== 4) return null;
   if (!v.every((n) => typeof n === 'number' && Number.isFinite(n))) return null;
-  return v.map((n) => Math.min(10, Math.max(0, Math.trunc(n)))) as GpEntrant['levels'];
+  return v.map((n) => clampLevel(n)) as GpEntrant['levels'];
 }
 
 /**

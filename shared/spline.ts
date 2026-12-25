@@ -7,9 +7,17 @@
 import {
   TrackDefinition, walkSequence, rotateToStartingStraight, validateTrack, ValidationResult, MIN_LAP_LENGTH, isKnownKind,
 } from './trackModel.js';
-import { bankGripFactor } from './sim.js';
-
 export const BANK_PIVOT = 4.25; // banking pivots on the inside curb edge (matches trackMesh CURB_HALF)
+
+export const BANK_ANGLE_RAD = Math.PI / 18; // 10° — catalog banked-curve banking
+export const BANK_K = 5.2;                  // μ bonus coefficient: 1 + k·sin(10°) ≈ ×1.90
+
+/** Physical banking support (plus a modest tension bonus when elastic flex
+ *  has bent a banked curve tighter). 1.0 outside banked zones. */
+export function bankGripFactor(banked: boolean, flexRad = 0): number {
+  if (!banked) return 1;
+  return (1 + BANK_K * Math.sin(BANK_ANGLE_RAD)) * (1 + 0.35 * Math.max(0, flexRad));
+}
 
 /**
  * The one per-lane curvature formula, shared by the sim, AI and physics
@@ -21,6 +29,15 @@ export const BANK_PIVOT = 4.25; // banking pivots on the inside curb edge (match
  */
 export function laneCurvatureFor(k: number, lateral: number): number {
   return k / Math.max(0.1, 1 - k * lateral);
+}
+
+/** Signed shortest gap along a loop of length L: delta wrapped to
+ *  (-L/2, L/2]; positive = ahead. The one signed-gap wrap shared by the
+ *  sim's contact resolution and the AI's traffic checks. */
+export function signedLapGap(delta: number, L: number): number {
+  let w = ((delta % L) + L) % L;
+  if (w > L / 2) w -= L;
+  return w;
 }
 
 export interface Sample {
@@ -37,6 +54,17 @@ export interface Sample {
 }
 
 export interface Interval { start: number; end: number; }
+
+/** Is wrapped spline position x inside zone z? (start > end = the zone wraps
+ *  past s = 0.) The one membership test for all spline zones. */
+function zoneContains(x: number, z: Interval): boolean {
+  return z.start <= z.end ? (x >= z.start && x <= z.end) : (x >= z.start || x <= z.end);
+}
+
+/** Length of zone z along a loop of length L (wrap-aware). */
+function zoneLength(z: Interval, L: number): number {
+  return z.end >= z.start ? z.end - z.start : L - z.start + z.end;
+}
 
 export class TrackSpline {
   readonly samples: Sample[] = [];
@@ -203,16 +231,24 @@ export class TrackSpline {
 
   inLaneZone(s: number): boolean { return this.inAny(s, this.laneZones); }
   inPitZone(s: number): boolean { return this.inAny(s, this.pitZones); }
-  inBankedZone(s: number): boolean { return this.inAny(s, this.bankedZones); }
 
   inAny(s: number, zones: Interval[]): boolean {
     const L = this.length;
     const x = ((s % L) + L) % L;
     for (const z of zones) {
-      if (z.start <= z.end) { if (x >= z.start && x <= z.end) return true; }
-      else if (x >= z.start || x <= z.end) return true;
+      if (zoneContains(x, z)) return true;
     }
     return false;
+  }
+
+  /** Length of the zone in `zones` containing s (wrap-aware), 0 if outside. */
+  zoneLengthAt(s: number, zones: Interval[]): number {
+    const L = this.length;
+    const x = ((s % L) + L) % L;
+    for (const z of zones) {
+      if (zoneContains(x, z)) return zoneLength(z, L);
+    }
+    return 0;
   }
 
   sampleAt(s: number): Sample {
@@ -265,11 +301,6 @@ export class TrackSpline {
     };
   }
 
-  maxCurvature(): number {
-    let m = 0;
-    for (const s of this.samples) m = Math.max(m, s.curvature);
-    return m;
-  }
 }
 
 // Spec §4.2 step 4: physics check — can a ghost car get around at all?

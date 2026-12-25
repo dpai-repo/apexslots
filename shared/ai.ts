@@ -3,8 +3,8 @@
 // curvature they cannot hold at their grip limit (with a personal safety
 // margin), and change lanes inside lane-changer zones to overtake.
 
-import { RaceSim, CarState, CarInput, WEATHER_GRIP, bankGripFactor, CAR_LENGTH, COLLISION_LATERAL, PIT_SPEED_LIMIT } from './sim.js';
-import { LANE_OFFSET } from './spline.js';
+import { RaceSim, CarState, CarInput, WEATHER_GRIP, CAR_LENGTH, COLLISION_LATERAL, PIT_SPEED_LIMIT } from './sim.js';
+import { LANE_OFFSET, bankGripFactor, signedLapGap } from './spline.js';
 
 export class AiDriver {
   private laneCooldown = 0;
@@ -94,8 +94,7 @@ export class AiDriver {
       for (const other of sim.cars) {
         if (other === car || other.deslothed || other.finished || other.dnf || other.phaseTimer > 0) continue;
         if (Math.abs(other.lateral - car.lateral) >= COLLISION_LATERAL) continue;
-        let gap = (((other.s - car.s) % L) + L) % L;
-        if (gap > L / 2) gap -= L; // signed gap, ahead positive
+        const gap = signedLapGap(other.s - car.s, L); // signed gap, ahead positive
         if (gap <= 0 || gap > lookAhead + CAR_LENGTH) continue;
         const bumperGap = gap - CAR_LENGTH;
         const allowed = bumperGap <= 2
@@ -132,8 +131,7 @@ export class AiDriver {
       const targetLateral = targetLane === 0 ? -LANE_OFFSET : LANE_OFFSET;
       for (const other of sim.cars) {
         if (other === car || other.deslothed || other.finished || other.dnf || other.phaseTimer > 0) continue;
-        let gap = (((other.s - car.s) % L) + L) % L;
-        if (gap > L / 2) gap -= L; // signed gap, ahead positive
+        const gap = signedLapGap(other.s - car.s, L); // signed gap, ahead positive
         // Slower traffic in my corridor ahead is what prompts the move.
         if (gap > 2 && gap < 16 && other.speed < car.speed + 3
           && Math.abs(other.lateral - car.lateral) < COLLISION_LATERAL) blockedHere = true;

@@ -4,7 +4,7 @@
 // reconciles against server snapshots. Clients only ever send inputs
 // (throttle 0..1, brake, lane-change request) — anti-cheat by construction.
 
-import { TrackSpline, LANE_OFFSET, laneCurvatureFor } from './spline.js';
+import { TrackSpline, LANE_OFFSET, laneCurvatureFor, bankGripFactor, signedLapGap } from './spline.js';
 import { bodyById } from './bodies.js';
 
 export interface CarStats {
@@ -38,7 +38,7 @@ export function statsForLevels(top: number, acc: number, grip: number, lane: num
  *  body. (Previously a separate 34/27/24/1.7 that beat level-1 cars.) */
 export const STOCK_STATS: CarStats = statsForLevels(0, 0, 0, 0);
 
-function clampLevel(v: unknown): number {
+export function clampLevel(v: unknown): number {
   return typeof v === 'number' && Number.isFinite(v) ? Math.min(10, Math.max(0, Math.trunc(v))) : 0;
 }
 
@@ -59,16 +59,6 @@ export function statsForLoadout(levels: readonly unknown[], bodyId: unknown): Ca
 }
 
 // ── Friction-circle grip model ─────────────────────────────────────────────
-export const BANK_ANGLE_RAD = Math.PI / 18; // 10° — catalog banked-curve banking
-export const BANK_K = 5.2;                  // μ bonus coefficient: 1 + k·sin(10°) ≈ ×1.90
-
-/** Physical banking support (plus a modest tension bonus when elastic flex
- *  has bent a banked curve tighter). 1.0 outside banked zones. */
-export function bankGripFactor(banked: boolean, flexRad = 0): number {
-  if (!banked) return 1;
-  return (1 + BANK_K * Math.sin(BANK_ANGLE_RAD)) * (1 + 0.35 * Math.max(0, flexRad));
-}
-
 /** Friction circle: longitudinal demand u∈[0,0.85] shrinks lateral grip. */
 export function frictionGripFactor(uLong: number): number {
   const u = Math.min(0.85, Math.max(0, uLong));
@@ -165,7 +155,6 @@ export const MAX_SLIP = 0.55; // rad (~31°) — full opposite-lock drift
 // Footprint ~4.0u long × ~1.8u wide (src/game/buildCar.ts): centres overlap
 // longitudinally below CAR_LENGTH, laterally below COLLISION_LATERAL.
 export const CAR_LENGTH = 4.0;
-export const CAR_WIDTH = 1.8;
 export const COLLISION_LATERAL = 1.6; // |Δlateral| under this = bodies overlap
 export const COLLISION_COOLDOWN = 1.0; // s per pair: one touch counts once
 export const PHASING_DURATION = 0.9; // s intangible on an imminent high-speed hit
@@ -246,25 +235,9 @@ export class RaceSim {
     if (this.cars.every((c) => c.finished || c.dnf)) this.finished = true;
   }
 
-  positionOf(car: CarState): number {
-    return this.standings().indexOf(car) + 1;
-  }
-
   /** Pit enforcement applies only under the GP pit rule on a track that has pit zones. */
   private pitEnforced(): boolean {
     return this.config.pitRule && this.spline.pitZones.length > 0;
-  }
-
-  /** Length of the pit zone containing spline position s (wrap-aware), 0 if outside. */
-  private pitZoneLengthAt(s: number): number {
-    const L = this.spline.length;
-    const x = ((s % L) + L) % L;
-    for (const z of this.spline.pitZones) {
-      const len = z.end >= z.start ? z.end - z.start : L - z.start + z.end;
-      const inside = z.start <= z.end ? (x >= z.start && x <= z.end) : (x >= z.start || x <= z.end);
-      if (inside) return len;
-    }
-    return 0;
   }
 
   /** Is the pass currently accumulated in the car's counters a compliant one? */
@@ -393,7 +366,7 @@ export class RaceSim {
         if (inPit && !car.pitZoneIn) {
           car.pitIllegalTime = 0;
           car.pitPassTime = 0;
-          car.pitZoneLength = this.pitZoneLengthAt(car.s) || 8;
+          car.pitZoneLength = this.spline.zoneLengthAt(car.s, this.spline.pitZones) || 8;
         }
         if (inPit) {
           car.pitPassTime += dt;
@@ -539,16 +512,11 @@ export class RaceSim {
    */
   private resolveContacts() {
     const L = this.spline.length;
-    const wrap = (d: number) => {
-      let w = ((d % L) + L) % L;
-      if (w > L / 2) w -= L;
-      return w;
-    };
     for (let i = 0; i < this.cars.length; i++) {
       for (let j = i + 1; j < this.cars.length; j++) {
         const a = this.cars[i], b = this.cars[j];
         if (a.deslothed || b.deslothed || a.finished || b.finished || a.dnf || b.dnf) continue;
-        const signed = wrap(b.s - a.s); // >0: b ahead of a
+        const signed = signedLapGap(b.s - a.s, L); // >0: b ahead of a
         const gap = Math.abs(signed);
         const lat = Math.abs(a.lateral - b.lateral);
         if (lat >= COLLISION_LATERAL) continue;
@@ -561,7 +529,7 @@ export class RaceSim {
         const phasedCar = trailer.phaseTimer > 0 ? trailer : leader.phaseTimer > 0 ? leader : null;
         if (phasedCar) {
           const other = phasedCar === trailer ? leader : trailer;
-          const rel = wrap(other.s - phasedCar.s); // >0: other ahead of the phased car
+          const rel = signedLapGap(other.s - phasedCar.s, L); // >0: other ahead of the phased car
           const closingNow = phasedCar.speed - other.speed;
           const safeAhead = rel > CAR_LENGTH
             && (closingNow <= PHASING_CLOSING_SPEED || (rel - CAR_LENGTH) / closingNow >= PHASING_TTC);
