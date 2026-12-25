@@ -1,10 +1,15 @@
 // Headless checks: official tracks validate, AI can complete laps,
 // full-throttle driving deslots, lane zones gate lane changes.
-import { officialTracks, starterTrack, templateTracks, makeTrack, piece, planFinish, validateTrack, validateTrackShape, walkSequence, withPitLane, reverseTrack, findCrossings, catalogByKey, isKnownKind, solve3, CATALOG, LEGACY_CATALOG, LEVEL_HEIGHT, type ControlPoint, type TrackDefinition } from '../shared/trackModel.js';
+import { officialTracks, starterTrack, templateTracks, makeTrack, piece, planFinish, validateTrack, validateTrackShape, walkSequence, withPitLane, reverseTrack, findCrossings, catalogByKey, isKnownKind, solve3, CATALOG, LEGACY_CATALOG, LEVEL_HEIGHT, MIN_LAP_LENGTH, doubleBackPieces, type ControlPoint, type TrackDefinition } from '../shared/trackModel.js';
 import { decodeShare, encodeShare, glyphGeom } from '../src/screens/Editor.js';
 import * as trackModelModule from '../shared/trackModel.js';
-import { TrackSpline, fullValidation, laneCurvatureFor } from '../shared/spline.js';
-import { RaceSim, STOCK_STATS, statsForLevels, statsForLoadout, PIT_SPEED_LIMIT, PIT_PENALTY_TIME } from '../shared/sim.js';
+import { TrackSpline, fullValidation, laneCurvatureFor, LANE_OFFSET } from '../shared/spline.js';
+import { RaceSim, STOCK_STATS, statsForLevels, statsForLoadout, PIT_SPEED_LIMIT, PIT_PENALTY_TIME, WEATHER_GRIP } from '../shared/sim.js';
+import { cleanRacingBonus, CLEAN_RACING_BONUS } from '../src/game/rewards.js';
+import { CAMERA_ORDER, CHASE_CAMERA_INDEX, nextCameraIndex } from '../src/game/camera.js';
+import { applyGamepadDeadzone, GAMEPAD_DEADZONE } from '../src/game/gamepad.js';
+import { AUDIO_PRESETS, ACTIVE_AUDIO_PRESET } from '../src/game/audioPresets.js';
+import type { RaceResultRow } from '../src/game/types.js';
 import { GP_ROUNDS, GP_PURSE, createChampionship, applyRoundResult, championshipStandings, sanitizeChampionship, pointsForPosition, purseForPosition, playerChampionshipPosition, PLAYER_ENTRANT_ID } from '../shared/championship.js';
 import { loadSave, persistSave, defaultSave } from '../src/store/save.js';
 import { AiDriver } from '../shared/ai.js';
@@ -1283,6 +1288,257 @@ for (const t of [...officialTracks(), ...templateTracks()]) {
     && Math.abs(straightWidth('straight-half') - 19) < 0.01
     && Math.abs(straightWidth('straight-quarter') - 13.3) < 0.01,
     `full=${straightWidth('straight')} half=${straightWidth('straight-half')} quarter=${straightWidth('straight-quarter')}`);
+}
+
+// ── Session 7 — coverage expansion ─────────────────────────────────────────
+// Weather grip behaviour (every RaceSim above is dry), crafted-track editor
+// negative constraints, lane-change blocking behaviour, and the extracted
+// pure helpers (Clean Racing Bonus / camera cycle / gamepad deadzone /
+// audio-preset invariants). Each check is mutation-verified in the session
+// report: breaking the underlying behaviour turns it red.
+{
+  // ── Weather grip multipliers through RaceSim stepping ──
+  // A synthetic constant-curvature bend (signedCurvature pinned on every
+  // sample, the same seam as the Session-3 synthetic-k tests) lets identical
+  // cars differ only by weather. Idle input (no throttle/brake) keeps the
+  // friction-circle factor at 1, so first-step gripRatio scales exactly by
+  // 1/WEATHER_GRIP; the sustained runs then prove the outcome (deslot)
+  // behaviour, not just the arithmetic.
+  const weatherRun = (weather: 'dry' | 'wet' | 'storm', speed: number, steps: number, pinSpeed: boolean) => {
+    const spline = new TrackSpline(officialTracks()[0]);
+    for (const s of spline.samples) s.signedCurvature = 0.12;
+    const sim = new RaceSim(spline, { laps: 3, weather, pitRule: false });
+    const car = sim.addCar('W', '#f00', STOCK_STATS, false, 0);
+    car.s = 100; car.lap = 0; car.speed = speed; car.lane = 1; car.fromLane = 1; car.lateral = LANE_OFFSET; car.laneT = 1;
+    sim.start();
+    let firstRatio = 0, deslotStep = -1;
+    for (let i = 0; i < steps; i++) {
+      if (pinSpeed) car.speed = speed;
+      sim.step(1 / 60, new Map([[car.id, { throttle: 0, brake: 0, laneChange: false }]]));
+      if (i === 0) firstRatio = car.gripRatio;
+      if (car.deslothed && deslotStep < 0) deslotStep = i;
+    }
+    return { firstRatio, deslotStep, gripRatio: car.gripRatio, deslothed: car.deslothed };
+  };
+  check('weather grip multipliers: dry=1, wet=0.78, storm=0.62',
+    WEATHER_GRIP.dry === 1 && WEATHER_GRIP.wet === 0.78 && WEATHER_GRIP.storm === 0.62,
+    JSON.stringify(WEATHER_GRIP));
+  {
+    const dry = weatherRun('dry', 9, 1, false);
+    const wet = weatherRun('wet', 9, 1, false);
+    const storm = weatherRun('storm', 9, 1, false);
+    const rel = (a: number, b: number) => Math.abs(a - b) / b;
+    check('weather grip behaviour: wet/storm gripRatio = dry x 1/0.78, 1/0.62 in the same bend',
+      rel(wet.firstRatio / dry.firstRatio, 1 / 0.78) <= 0.02 && rel(storm.firstRatio / dry.firstRatio, 1 / 0.62) <= 0.02,
+      `dry=${dry.firstRatio.toFixed(4)} wet=${wet.firstRatio.toFixed(4)} storm=${storm.firstRatio.toFixed(4)}`);
+  }
+  {
+    // Pinned at 10 u/s in the same bend: dry stays under the limit forever,
+    // wet accumulates deslot energy and goes off, storm goes off sooner.
+    const dry = weatherRun('dry', 10, 240, true);
+    const wet = weatherRun('wet', 10, 240, true);
+    const storm = weatherRun('storm', 10, 240, true);
+    check('weather grip behaviour: 10 u/s bend is safe dry, deslotes wet, deslotes sooner in storm',
+      dry.deslotStep < 0 && dry.gripRatio < 1
+      && wet.deslotStep >= 0 && wet.deslotStep < 240
+      && storm.deslotStep >= 0 && storm.deslotStep < wet.deslotStep,
+      `deslotSteps dry=${dry.deslotStep} wet=${wet.deslotStep} storm=${storm.deslotStep} dryGrip=${dry.gripRatio.toFixed(3)}`);
+  }
+
+  // ── Crafted-track editor negatives (validateTrack = the editor gate) ──
+  {
+    // Min lap length, isolated: a perfect 4x90° circle closes cleanly and
+    // its ONLY issue is the too-short lap.
+    const tiny = makeTrack('Tiny Circle', 'test', [
+      piece('curve-r2-90', 'R'), piece('curve-r2-90', 'R'), piece('curve-r2-90', 'R'), piece('curve-r2-90', 'R'),
+    ]);
+    const tinyV = validateTrack(tiny);
+    check('editor negative: closed lap under MIN_LAP_LENGTH rejected for length alone',
+      !tinyV.ok && tinyV.lapLength < MIN_LAP_LENGTH && tinyV.closureError < 2 && Math.abs(tinyV.headingErrorDeg) < 1.5
+      && tinyV.issues.length === 1 && /too short/.test(tinyV.issues[0]),
+      `len=${tinyV.lapLength.toFixed(1)} issues=${JSON.stringify(tinyV.issues)}`);
+
+    // Same-level self-crossing, isolated to the crossing issue (plus the
+    // deliberate non-closure of the crafted chain): clash classification is
+    // what validateTrack turns into the editor rejection message.
+    const fig8 = makeTrack('Figure Eight', 'test', [
+      piece('straight'), piece('curve-r1-45', 'R'), piece('straight'), piece('curve-r1-45', 'R'),
+      piece('straight-half'), piece('curve-r1-45', 'R'), piece('straight'), piece('curve-r1-45', 'R'),
+      piece('curve-r1-45', 'L'), piece('straight'), piece('curve-r1-45', 'L'),
+      piece('straight-half'), piece('curve-r1-45', 'L'), piece('straight'), piece('curve-r1-45', 'L'),
+      piece('straight'),
+    ]);
+    const fig8V = validateTrack(fig8);
+    check('editor negative: same-level self-crossing rejected (clash, selfIntersects)',
+      !fig8V.ok && fig8V.selfIntersects && fig8V.clashCrossings >= 1
+      && fig8V.issues.some((i) => /crosses itself at the same level/.test(i)),
+      `clash=${fig8V.clashCrossings} bridged=${fig8V.bridgedCrossings} issues=${JSON.stringify(fig8V.issues)}`);
+
+    // Positive controls: a ramp-bridged crossing, and the same crossing with
+    // ramps swapped for flat straights (auto-bridge lifts the later strand
+    // in the walk), are both accepted — only unbridged clashes reject.
+    const backOk = validateTrack(makeTrack('Double Back', 'test', doubleBackPieces()));
+    check('editor control: bridge crossing (ramps) accepted, not a clash',
+      backOk.ok && backOk.clashCrossings === 0 && backOk.bridgedCrossings >= 1,
+      `bridged=${backOk.bridgedCrossings} issues=${JSON.stringify(backOk.issues)}`);
+    const backFlat = validateTrack(makeTrack('Double Back Flat', 'test',
+      doubleBackPieces().map((p) => (p.kind === 'ramp-up' || p.kind === 'ramp-down' ? piece('straight') : p))));
+    check('editor control: flat same-plan crossing auto-bridges in the walk, accepted',
+      backFlat.ok && backFlat.clashCrossings === 0 && backFlat.bridgedCrossings >= 1,
+      `bridged=${backFlat.bridgedCrossings} issues=${JSON.stringify(backFlat.issues)}`);
+
+    // The raw classification validateTrack consumes: same-level strands are
+    // clashes (bridged=false); raising one strand a level makes it a bridge.
+    const rawPt = (x: number, z: number, y = 0): ControlPoint => ({ x, y, z, lane: false, pit: false, banked: false, flex: 0, pieceId: '' });
+    const loopA = [rawPt(0, 0), rawPt(16, 0), rawPt(24, 8), rawPt(24, 24), rawPt(16, 32), rawPt(8, 24), rawPt(8, 8)];
+    const loopB = loopA.map((p) => rawPt(16 - p.x, 16 - p.z));
+    const rawSame = findCrossings([...loopA, ...loopB.slice(1)], 1);
+    const rawRaised = findCrossings([...loopA, ...loopB.slice(1).map((p) => rawPt(p.x, p.z, LEVEL_HEIGHT))], 1);
+    check('findCrossings: same-level crossing is a clash, one-level-raised strand is bridged',
+      rawSame.length >= 1 && rawSame.every((c) => !c.bridged && c.clearance < 0.5)
+      && rawRaised.length >= 1 && rawRaised.every((c) => c.bridged && c.clearance >= 1),
+      `same=${JSON.stringify(rawSame.map((c) => c.clearance.toFixed(2)))} raised=${JSON.stringify(rawRaised.map((c) => c.clearance.toFixed(2)))}`);
+
+    // Ramp bounds + elevation return on the elevated-plateau rectangle
+    // (ramp pieces are full straights in plan, so mutations change only
+    // elevation, never closure/geometry).
+    const plateauPieces = () => [
+      piece('straight'), piece('straight'), piece('ramp-up'),
+      piece('curve-r2-45'), piece('curve-r2-45'),
+      piece('straight'), piece('straight'),
+      piece('curve-r2-45'), piece('curve-r2-45'),
+      piece('ramp-down'), piece('straight'), piece('straight'), piece('straight'),
+      piece('curve-r2-45'), piece('curve-r2-45'),
+      piece('straight'), piece('straight'),
+      piece('curve-r2-45'), piece('curve-r2-45'),
+    ];
+    const plateauV = validateTrack(makeTrack('Plateau', 'test', plateauPieces()));
+    check('editor control: elevated plateau (ramp up + return) validates', plateauV.ok, plateauV.issues.join('; '));
+    const belowV = validateTrack(makeTrack('Below Table', 'test',
+      plateauPieces().map((p) => (p.kind === 'ramp-up' ? piece('ramp-down') : p))));
+    check('editor negative: ramp-down below level 0 rejected',
+      !belowV.ok && belowV.issues.some((i) => /drops below the table/.test(i)),
+      JSON.stringify(belowV.issues));
+    const aboveV = validateTrack(makeTrack('Above Max', 'test',
+      plateauPieces().map((p, i) => (i === 5 || i === 6 ? piece('ramp-up') : p))));
+    check('editor negative: rising above max elevation (level 3) rejected',
+      !aboveV.ok && aboveV.issues.some((i) => /maximum of 3 elevation levels/.test(i)),
+      JSON.stringify(aboveV.issues));
+    const noReturnV = validateTrack(makeTrack('No Return', 'test',
+      plateauPieces().map((p) => (p.kind === 'ramp-down' ? piece('straight') : p))));
+    check('editor negative: elevation not returning to start level rejected',
+      !noReturnV.ok && noReturnV.issues.some((i) => /does not return to the starting level/.test(i))
+      && !noReturnV.issues.some((i) => /below the table|maximum of 3/.test(i)),
+      JSON.stringify(noReturnV.issues));
+  }
+
+  // ── Lane-change blocking behaviour in RaceSim (not just zone membership) ──
+  {
+    const spline = new TrackSpline(officialTracks()[0]);
+    const zone = spline.laneZones[0];
+    const mkLaneCar = (s: number) => {
+      const sim = new RaceSim(spline, { laps: 3, weather: 'dry', pitRule: false });
+      const car = sim.addCar('Lane', '#f00', STOCK_STATS, false, 0);
+      car.s = s; car.lap = 0; car.speed = 8; car.lane = 0; car.fromLane = 0; car.laneT = 1; car.lateral = -LANE_OFFSET;
+      sim.start();
+      return { sim, car };
+    };
+    const outsideS = (zone.end + 30) % spline.length;
+    const out = mkLaneCar(outsideS);
+    out.sim.step(1 / 60, new Map([[out.car.id, { throttle: 0, brake: 0, laneChange: true }]]));
+    const outEvents = out.sim.drainEvents();
+    check('lane change outside a zone is blocked by the sim (lane held, blocked event)',
+      !spline.inLaneZone(outsideS) && out.car.lane === 0 && out.car.laneT === 1
+      && outEvents.some((e) => e.type === 'lanechange-blocked' && e.carId === out.car.id)
+      && !out.car.deslothed,
+      `s=${outsideS.toFixed(1)} lane=${out.car.lane} laneT=${out.car.laneT}`);
+
+    const insideS = (zone.start + 5) % spline.length;
+    const inn = mkLaneCar(insideS);
+    inn.sim.step(1 / 60, new Map([[inn.car.id, { throttle: 0, brake: 0, laneChange: true }]]));
+    const midLane = inn.car.lane;
+    const midT = inn.car.laneT;
+    for (let i = 0; i < 90; i++) inn.sim.step(1 / 60, new Map([[inn.car.id, { throttle: 0, brake: 0, laneChange: false }]]));
+    check('lane change inside a zone is accepted and completes to the other lane',
+      spline.inLaneZone(insideS) && midLane === 1 && midT < 1
+      && inn.car.lane === 1 && inn.car.laneT === 1 && Math.abs(inn.car.lateral - LANE_OFFSET) < 1e-9
+      && !inn.sim.events.some((e) => e.type === 'lanechange-blocked'),
+      `s=${insideS.toFixed(1)} midT=${midT.toFixed(2)} lateral=${inn.car.lateral.toFixed(2)}`);
+  }
+
+  // ── Clean Racing Bonus payout condition (extracted helper) ──
+  {
+    const row = (patch: Partial<RaceResultRow>): RaceResultRow => ({
+      name: 'P', color: '#f00', isPlayer: true, finished: true, dnf: false,
+      finishTime: 60, bestLap: 30, deslots: 2, collisions: 0, penalty: 0, position: 1,
+      ...patch,
+    });
+    check('clean racing bonus: finished, not DNF, zero collisions pays +5 (deslots ignored)',
+      CLEAN_RACING_BONUS === 5 && cleanRacingBonus([row({})]) === 5);
+    check('clean racing bonus: any real collision forfeits the payout',
+      cleanRacingBonus([row({ collisions: 1 })]) === 0 && cleanRacingBonus([row({ collisions: 7 })]) === 0);
+    check('clean racing bonus: DNF / unfinished / missing finished flag / no player row pay nothing',
+      cleanRacingBonus([row({ dnf: true })]) === 0
+      && cleanRacingBonus([row({ finished: false })]) === 0
+      && cleanRacingBonus([row({ finished: undefined })]) === 0
+      && cleanRacingBonus([row({ isPlayer: false })]) === 0
+      && cleanRacingBonus([]) === 0);
+    check('clean racing bonus: judged on the player row only (AI rows irrelevant)',
+      cleanRacingBonus([row({ name: 'AI', isPlayer: false, collisions: 0 }), row({ collisions: 3 })]) === 0
+      && cleanRacingBonus([row({ name: 'AI', isPlayer: false, collisions: 9 }), row({})]) === 5);
+  }
+
+  // ── Camera cycle + gamepad deadzone (extracted pure helpers) ──
+  {
+    const allModes = ['broadcast', 'chase', 'driver', 'leader', 'table', 'cinematic', 'reverse'];
+    check('camera order covers every mode once, default index is chase',
+      CAMERA_ORDER.length === 7 && new Set(CAMERA_ORDER).size === 7
+      && allModes.every((m) => (CAMERA_ORDER as readonly string[]).includes(m))
+      && CAMERA_ORDER[CHASE_CAMERA_INDEX] === 'chase',
+      `order=${CAMERA_ORDER.join(',')} chaseIdx=${CHASE_CAMERA_INDEX}`);
+    let idx = CHASE_CAMERA_INDEX;
+    const visited: string[] = [];
+    for (let i = 0; i < 7; i++) { idx = nextCameraIndex(idx); visited.push(CAMERA_ORDER[idx]); }
+    check('camera cycle wraps last->first and visits every mode exactly once per lap',
+      nextCameraIndex(CAMERA_ORDER.length - 1) === 0 && idx === CHASE_CAMERA_INDEX
+      && new Set(visited).size === 7 && visited[6] === 'chase',
+      `visited=${visited.join(',')}`);
+    const dz = (v: number) => applyGamepadDeadzone(v);
+    check('gamepad deadzone: below/at 0.1 -> 0, mid -> rescaled, 1 and over -> 1, negative -> 0',
+      GAMEPAD_DEADZONE === 0.1
+      && dz(0) === 0 && dz(0.09) === 0 && dz(0.1) === 0 && dz(-0.5) === 0
+      && Math.abs(dz(0.55) - 0.5) < 1e-9 && Math.abs(dz(0.325) - 0.25) < 1e-9
+      && dz(1) === 1 && dz(1.4) === 1,
+      `dz(0.55)=${dz(0.55)} dz(0.325)=${dz(0.325)}`);
+  }
+
+  // ── Audio preset invariants (already a pure data module; locked here) ──
+  {
+    const allNumbersFinite = (v: unknown): boolean =>
+      typeof v === 'number' ? Number.isFinite(v)
+      : Array.isArray(v) ? v.every(allNumbersFinite)
+      : v !== null && typeof v === 'object' ? Object.values(v).every(allNumbersFinite)
+      : true;
+    const active = AUDIO_PRESETS[ACTIVE_AUDIO_PRESET];
+    check('audio presets: active preset exists, every numeric field in every preset is finite',
+      !!active && Object.values(AUDIO_PRESETS).every(allNumbersFinite)
+      && active.masterGain > 0 && active.masterGain <= 1
+      && active.crash.length >= 1 && active.crash.every((c) => c.duration > 0 && c.frequency > 0 && c.gain > 0 && c.delayMs >= 0),
+      `active=${ACTIVE_AUDIO_PRESET}`);
+    const v1 = AUDIO_PRESETS['v1'];
+    const v2 = AUDIO_PRESETS['v2'];
+    check('audio presets: v1 carries no v2-only fields (legacy path), v2 defines them all',
+      v1.motor.freqCurveExponent === undefined && v1.motor.whineRatio === undefined && v1.motor.gainMax === undefined
+      && v1.motor.osc3Gain === undefined && v1.skid.freqDrift === undefined && v1.slotHum === undefined
+      && v1.click.freqPerIntensity === undefined && v1.phasing === undefined
+      && v2.motor.freqCurveExponent !== undefined && v2.motor.whineRatio !== undefined && v2.motor.gainMax !== undefined
+      && v2.slotHum !== undefined && v2.phasing !== undefined && v2.click.freqPerIntensity !== undefined);
+    check('audio presets: v2 motor peak gain respects its cap and stays below skid peak',
+      !!v2.motor.gainMax
+      && v2.motor.gainBase + v2.motor.gainThrottle + v2.motor.gainSpeed <= v2.motor.gainMax
+      && v2.motor.gainBase + v2.motor.gainThrottle + v2.motor.gainSpeed < v2.skid.maxGain,
+      `peak=${(v2.motor.gainBase + v2.motor.gainThrottle + v2.motor.gainSpeed).toFixed(3)} cap=${v2.motor.gainMax} skid=${v2.skid.maxGain}`);
+  }
 }
 
 console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`);

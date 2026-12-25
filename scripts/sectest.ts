@@ -135,6 +135,150 @@ check('quick-match rejects godmode weather', typeof qerr === 'string');
   probe.disconnect();
 }
 
+// Session 7: lobby-phase adversarial cases — add-bots (host-only, count
+// default/cap), set-track (host-only, resolvable ids, malformed defs,
+// garbage payloads), request-lobby from non-seats, and further bogus join
+// payload shapes. All must be ignored/rejected without state changes.
+{
+  const advHost = await connect();
+  advHost.emit('create-room', { name: 'AdvHost', levels: [0, 0, 0, 0] });
+  const advCreated = await once(advHost, 'room-created') as { code: string } | null;
+  check('s7 lobby-adversarial room created', !!advCreated?.code);
+  type AdvLobby = { trackId: string; seats: Array<{ you: boolean }> } | null;
+  const lobbyOf = async (s: Socket): Promise<AdvLobby> => {
+    const p = once(s, 'lobby', 4000) as Promise<AdvLobby>;
+    s.emit('request-lobby');
+    return await p;
+  };
+
+  // request-lobby from a socket that is in no room: no lobby, no crash.
+  const lone = await connect();
+  const loneLobbyP = once(lone, 'lobby', 700);
+  lone.emit('request-lobby', { garbage: 'x' });
+  lone.emit('request-lobby');
+  check('s7: request-lobby from a socket in no room gets no lobby event',
+    (await loneLobbyP) === null && await healthy());
+  lone.disconnect();
+
+  // add-bots: non-numeric count defaults to a 2-seat field (host alone -> 2).
+  // (Settle-then-request-lobby pattern: a one-shot lobby listener can be
+  // satisfied by an earlier broadcast still in flight on this socket.)
+  advHost.emit('add-bots', 'x');
+  await wait(600);
+  const defBotsLobby = await lobbyOf(advHost);
+  check('s7: add-bots with a non-numeric count defaults to 2 seats', defBotsLobby?.seats.length === 2,
+    `seats=${defBotsLobby?.seats.length}`);
+
+  // Guest joins (takes the bot slot), then tries to add bots: host-only.
+  const advGuest = await connect();
+  // Counter (not a one-shot listener) for the no-lobby assertions below:
+  // emitLobby broadcasts from earlier steps can still be in flight on this
+  // socket when a one-shot listener registers.
+  let advGuestLobbyCount = 0;
+  advGuest.on('lobby', () => { advGuestLobbyCount++; });
+  const advJoinP = once(advGuest, 'room-joined', 4000);
+  advGuest.emit('join-room', { code: advCreated!.code, name: 'AdvGuest', levels: [0, 0, 0, 0] });
+  check('s7: adversarial guest joined', (await advJoinP) !== null);
+  await wait(600); // settle the join-time lobby broadcast before baselining the counter
+  const guestLobbyCountBeforeBots = advGuestLobbyCount;
+  advGuest.emit('add-bots', 6);
+  await wait(800);
+  check("s7: add-bots from a non-host is silently ignored (no lobby, seats unchanged)",
+    advGuestLobbyCount === guestLobbyCountBeforeBots && (await lobbyOf(advGuest))?.seats.length === 2,
+    `lobbies=${guestLobbyCountBeforeBots}->${advGuestLobbyCount}`);
+
+  // Host add-bots with an absurd count caps at the 6-seat field.
+  advHost.emit('add-bots', 999);
+  await wait(600);
+  const capBotsLobby = await lobbyOf(advHost);
+  check('s7: add-bots count is capped at 6 seats', capBotsLobby?.seats.length === 6,
+    `seats=${capBotsLobby?.seats.length}`);
+
+  // set-track: host applies a valid official id (object and bare-string forms).
+  const track0 = officialTracks()[0], track1 = officialTracks()[1];
+  advHost.emit('set-track', { trackId: track1.id });
+  await wait(600);
+  check('s7: host set-track to a valid official track applies', (await lobbyOf(advHost))?.trackId === track1.id);
+
+  // Non-host set-track is silently ignored: no lobby, track unchanged.
+  await wait(600); // settle the host set-track broadcast to the guest seat
+  const guestLobbyCountBeforeSet = advGuestLobbyCount;
+  advGuest.emit('set-track', { trackId: track0.id });
+  await wait(800);
+  check('s7: set-track from a non-host is silently ignored (track unchanged)',
+    advGuestLobbyCount === guestLobbyCountBeforeSet && (await lobbyOf(advGuest))?.trackId === track1.id);
+
+  // Bogus trackId: resolveTrack falls back to the first official track.
+  advHost.emit('set-track', { trackId: 'no-such-track-id' });
+  await wait(600);
+  check('s7: host set-track with a bogus trackId falls back to the first official track',
+    (await lobbyOf(advHost))?.trackId === track0.id);
+
+  // TrackDef that sanitizes but fails full validation (a 4-piece circle far
+  // under MIN_LAP_LENGTH): rejected with error-msg, current track kept.
+  const badDefErrP = once(advHost, 'error-msg', 4000);
+  advHost.emit('set-track', { trackDef: { version: 2, id: 'bad-def', name: 'Bad', author: 'x', createdAt: 1, pieces: [
+    { id: 'p0', kind: 'curve-r2-90', dir: 'R' }, { id: 'p1', kind: 'curve-r2-90', dir: 'R' },
+    { id: 'p2', kind: 'curve-r2-90', dir: 'R' }, { id: 'p3', kind: 'curve-r2-90', dir: 'R' }] } });
+  const badDefErr = await badDefErrP as string | null;
+  check('s7: host set-track with a malformed trackDef is rejected, track unchanged',
+    badDefErr === 'That custom track failed validation on the server.'
+    && (await lobbyOf(advHost))?.trackId === track0.id, String(badDefErr));
+
+  // Bare-string payload form applies too.
+  advHost.emit('set-track', track1.id);
+  await wait(600);
+  check('s7: host set-track accepts a bare trackId string payload', (await lobbyOf(advHost))?.trackId === track1.id);
+
+  // Garbage set-track payloads: no crash, track stays resolvable.
+  for (const bad of [null, 42, [], {}, { trackId: 123 }, { trackDef: 'nope' }]) advHost.emit('set-track', bad);
+  await wait(700);
+  check('s7: server alive and track sane after garbage set-track payloads',
+    await healthy() && (await lobbyOf(advHost))?.trackId === track0.id);
+
+  // add-bots / set-track / request-lobby from a socket in no room: no-ops.
+  const stray = await connect();
+  stray.emit('add-bots', 6);
+  stray.emit('set-track', { trackId: track0.id });
+  stray.emit('reset-request');
+  const strayLobbyP = once(stray, 'lobby', 700);
+  stray.emit('request-lobby');
+  check('s7: lobby controls from a roomless socket are no-ops (server alive)',
+    (await strayLobbyP) === null && await healthy());
+  stray.disconnect();
+  advGuest.disconnect();
+  advHost.disconnect();
+  await wait(300);
+
+  // Further bogus join-code payload shapes (Session-5 covered short/long/
+  // symbol/numeric/missing; these add non-object payloads, object/array
+  // codes, internal whitespace, and well-formed-but-unknown codes).
+  const probe2 = await connect();
+  const bogusJoins: Array<[string, unknown]> = [
+    ['null payload', null],
+    ['string payload', 'ABC123'],
+    ['array payload', ['ABC123']],
+    ['object code', { code: { $gt: '' }, name: 'P', levels: [0, 0, 0, 0] }],
+    ['array code', { code: ['ABC123'], name: 'P', levels: [0, 0, 0, 0] }],
+    ['code with internal space', { code: 'AB C12', name: 'P', levels: [0, 0, 0, 0] }],
+    ['well-formed unknown digits', { code: '000000', name: 'P', levels: [0, 0, 0, 0] }],
+    ['well-formed unknown mixed case', { code: 'aB3xY9', name: 'P', levels: [0, 0, 0, 0] }],
+  ];
+  for (const [label, payload] of bogusJoins) {
+    const errP = once(probe2, 'error-msg', 4000);
+    probe2.emit('join-room', payload);
+    const err = await errP as string | null;
+    check(`s7: join-room rejects ${label} with the generic error (no echo)`,
+      err === 'No room with that code.', JSON.stringify(err));
+  }
+  const rejUnknownP = once(probe2, 'error-msg', 4000);
+  probe2.emit('rejoin-room', { code: 'ZZZZ99' });
+  check('s7: rejoin-room with a well-formed unknown code gets the generic error',
+    (await rejUnknownP as string | null) === 'No room with that code.');
+  check('s7: server alive after bogus join payloads', await healthy());
+  probe2.disconnect();
+}
+
 // Race flow: start a race, then hammer input with garbage.
 const b = await connect();
 b.emit('create-room', { name: 'Host', levels: [0, 0, 0, 0] });
@@ -234,6 +378,164 @@ clearInterval(driveTimer); // inputs stop entirely (as on pause/tab-hide)
 await wait(1800);
 check('car moved under live input', seenMoving);
 check('throttle lease-decays to neutral after inputs stop', lastThrottle < 0.1, `lastThrottle=${lastThrottle.toFixed(2)}`);
+
+// Session 7: input clamping asserted on snapshots, reset-request guards,
+// mid-race set-track, and spectator request-lobby/reset-request no-ops.
+{
+  const host = await connect();
+  type ClampCar = {
+    id: string; throttle: number; speed: number; gripRatio: number; lateral: number;
+    s: number; penaltyTime: number; deslothed: boolean;
+  };
+  host.emit('create-room', { name: 'ClampHost', levels: [0, 0, 0, 0], laps: 2 });
+  const clampCreated = await once(host, 'room-created') as { code: string } | null;
+  check('s7 clamp-test room created', !!clampCreated?.code);
+  const clampStartP = once(host, 'race-start', 6000);
+  // Snapshot invariants are collected from the very first snapshot: every
+  // snapshot of the host car must stay inside the clamped input/physics
+  // envelope no matter what garbage is hammered at the input handler.
+  let clampViolations = 0;
+  let clampSnapshots = 0;
+  let maxClampThrottle = 0;
+  let maxClampSpeed = 0;
+  const latestMine: { car: ClampCar | null } = { car: null };
+  let myCarId = '';
+  let myTopSpeed = 30;
+  host.on('snapshot', (p: { cars: ClampCar[] }) => {
+    const mine = p.cars.find((c) => c.id === myCarId);
+    if (!mine) return;
+    clampSnapshots++;
+    latestMine.car = mine;
+    maxClampThrottle = Math.max(maxClampThrottle, mine.throttle);
+    maxClampSpeed = Math.max(maxClampSpeed, mine.speed);
+    const bad = !Number.isFinite(mine.throttle) || mine.throttle < 0 || mine.throttle > 1
+      || !Number.isFinite(mine.speed) || mine.speed < 0 || mine.speed > myTopSpeed * 1.05 + 0.01
+      || !Number.isFinite(mine.gripRatio) || mine.gripRatio < 0
+      || !Number.isFinite(mine.lateral) || Math.abs(mine.lateral) > 1.9 + 1e-9
+      || !Number.isFinite(mine.s);
+    if (bad) clampViolations++;
+  });
+  host.emit('start-race');
+  const clampStart = await clampStartP as {
+    myCarId: string; mySlot: number;
+    grid: Array<{ stats?: { topSpeed: number } }>;
+  } | null;
+  myCarId = clampStart?.myCarId ?? '';
+  myTopSpeed = clampStart?.grid?.[clampStart.mySlot]?.stats?.topSpeed ?? 30;
+  check('s7 clamp-test race starts with server-owned stats', !!clampStart && !!myCarId && myTopSpeed === 30,
+    JSON.stringify(clampStart?.grid?.[0]));
+
+  // Hammer out-of-range / wrong-typed inputs (including the shared 3.2s
+  // countdown): throttle 5/9 must arrive clamped to 1, brake -2 to 0, and
+  // the car must still actually drive on the clamped values.
+  const extremeCycle: unknown[] = [
+    { throttle: 5, brake: -2, laneChange: false },
+    { throttle: 9, brake: -1, laneChange: 'yes' },
+    { throttle: 'fast', brake: {}, laneChange: false },
+    { throttle: 5, brake: 0, laneChange: false },
+  ];
+  let cycleIdx = 0;
+  const extremeTimer = setInterval(() => { host.emit('input', extremeCycle[cycleIdx++ % extremeCycle.length]); }, 80);
+  {
+    const t0 = Date.now();
+    while (Date.now() - t0 < 12_000 && maxClampSpeed <= 5) await wait(250);
+  }
+  clearInterval(extremeTimer);
+  check('s7 input clamping: snapshots keep throttle in [0,1], speed finite within top-speed cap, grip/lateral bounded',
+    clampSnapshots > 10 && clampViolations === 0 && maxClampThrottle > 0.5 && maxClampThrottle <= 1 && maxClampSpeed > 5,
+    `snaps=${clampSnapshots} violations=${clampViolations} maxThrottle=${maxClampThrottle.toFixed(2)} maxSpeed=${maxClampSpeed.toFixed(1)}`);
+  check('s7: server alive after extreme inputs', await healthy());
+
+  // Brake clamp: brake 5 must still stop the car (clamped to 1, not >1
+  // teleports, never negative speed — violations above cover the latter).
+  const speedBeforeBrake = latestMine.car?.speed ?? 0;
+  const brakeTimer = setInterval(() => host.emit('input', { throttle: 0, brake: 5, laneChange: false }), 80);
+  await wait(2200);
+  clearInterval(brakeTimer);
+  const speedAfterBrake = latestMine.car?.speed ?? 99;
+  check('s7 input clamping: brake 5 decelerates the car toward a stop (snapshot speed falls, never negative)',
+    speedBeforeBrake > 3 && speedAfterBrake < speedBeforeBrake - 2 && speedAfterBrake >= 0 && clampViolations === 0,
+    `before=${speedBeforeBrake.toFixed(1)} after=${speedAfterBrake.toFixed(1)}`);
+
+  // reset-request spam while NOT deslothed: resetCar refuses, so no penalty
+  // and no state change may appear in snapshots.
+  const penaltyBeforeSpam = latestMine.car?.penaltyTime ?? -1;
+  for (let i = 0; i < 10; i++) { host.emit('reset-request', { bogus: i }); await wait(90); }
+  await wait(500);
+  check('s7: reset-request spam while not deslothed applies no penalty',
+    latestMine.car !== null && !latestMine.car.deslothed && latestMine.car.penaltyTime === penaltyBeforeSpam && clampViolations === 0,
+    `before=${penaltyBeforeSpam} after=${latestMine.car?.penaltyTime}`);
+  // reset-request with no room / no race is a no-op (fresh roomless socket).
+  const loneSocket = await connect();
+  loneSocket.emit('reset-request');
+  loneSocket.disconnect();
+  check('s7: server alive after roomless reset-request', await healthy());
+
+  // Spectator mid-race: request-lobby gets nothing (seat-only), and its
+  // reset-request spam cannot penalize or move the host's car.
+  const spec = await connect();
+  const specStartP = once(spec, 'race-start', 5000);
+  spec.emit('join-room', { code: clampCreated!.code, name: 'Spec', levels: [0, 0, 0, 0] });
+  const specStart = await specStartP as { mySlot: number; myCarId: string | null } | null;
+  check('s7: mid-race joiner spectates', specStart?.mySlot === -1 && specStart?.myCarId === null,
+    JSON.stringify({ mySlot: specStart?.mySlot, myCarId: specStart?.myCarId }));
+  const specLobbyP = once(spec, 'lobby', 700);
+  spec.emit('request-lobby');
+  check('s7: request-lobby from a spectator gets no lobby event', (await specLobbyP) === null);
+  for (let i = 0; i < 5; i++) spec.emit('reset-request');
+  await wait(500);
+  check('s7: reset-request from a spectator does not penalize the host car',
+    latestMine.car?.penaltyTime === penaltyBeforeSpam, `penalty=${latestMine.car?.penaltyTime}`);
+  spec.disconnect();
+  await wait(600); // let the disconnect emitLobby broadcast settle
+
+  // set-track mid-race (host): silently ignored — no lobby, no error, and
+  // the snapshot stream keeps flowing. Counters (not one-shot listeners)
+  // so a stale broadcast from an earlier step cannot false-positive.
+  let raceLobbySeen = 0;
+  let raceErrorSeen = 0;
+  host.on('lobby', () => { raceLobbySeen++; });
+  host.on('error-msg', () => { raceErrorSeen++; });
+  await wait(300);
+  const snapsBeforeTrack = clampSnapshots;
+  const lobbySeenBeforeTrack = raceLobbySeen;
+  const errorSeenBeforeTrack = raceErrorSeen;
+  host.emit('set-track', { trackId: officialTracks()[1].id });
+  await wait(900);
+  check('s7: set-track during a race is silently ignored (no lobby/error, snapshots continue)',
+    raceLobbySeen === lobbySeenBeforeTrack && raceErrorSeen === errorSeenBeforeTrack
+    && clampSnapshots > snapsBeforeTrack && await healthy(),
+    `snaps ${snapsBeforeTrack}->${clampSnapshots} lobbies=${raceLobbySeen} errors=${raceErrorSeen}`);
+
+  // Legitimate path: full throttle until the car deslots, then ONE
+  // reset-request must clear it immediately with the +3s manual penalty
+  // (the free 3s auto-reset would clear it later with no penalty).
+  const gasTimer = setInterval(() => host.emit('input', { throttle: 1, brake: 0, laneChange: false }), 80);
+  let sawDeslot = false;
+  {
+    const t0 = Date.now();
+    while (Date.now() - t0 < 45_000) {
+      if (latestMine.car?.deslothed) { sawDeslot = true; break; }
+      await wait(200);
+    }
+  }
+  const penaltyAtDeslot = latestMine.car?.penaltyTime ?? -1;
+  let clearedFast = false;
+  if (sawDeslot) {
+    host.emit('reset-request');
+    const t0 = Date.now();
+    while (Date.now() - t0 < 2000) {
+      if (latestMine.car && !latestMine.car.deslothed) { clearedFast = true; break; }
+      await wait(120);
+    }
+  }
+  clearInterval(gasTimer);
+  check('s7: reset-request on a deslothed car clears it fast with the +3s manual penalty',
+    sawDeslot && clearedFast && latestMine.car !== null && latestMine.car.penaltyTime === penaltyAtDeslot + 3,
+    `sawDeslot=${sawDeslot} clearedFast=${clearedFast} penalty ${penaltyAtDeslot}->${latestMine.car?.penaltyTime}`);
+  host.disconnect();
+  await wait(300);
+}
 
 // Track ownership: handshake-token identity only. Another client must not
 // be able to overwrite or delete a published track, owner tokens/hashes

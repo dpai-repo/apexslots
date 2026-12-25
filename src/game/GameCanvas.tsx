@@ -9,6 +9,8 @@ import { buildCarMesh, CarVisual } from './buildCar.js';
 import { audio } from './audio.js';
 import { GhostLap } from '../store/save.js';
 import { CameraMode, ExternalInput, HudState, RaceMode, RaceResults, RacerSetup, Weather } from './types.js';
+import { CAMERA_ORDER, CHASE_CAMERA_INDEX, nextCameraIndex } from './camera.js';
+import { applyGamepadDeadzone } from './gamepad.js';
 
 interface Props {
   track: TrackDefinition;
@@ -33,20 +35,17 @@ interface Props {
   onGhostLap: (g: GhostLap) => void;
 }
 
-const CAMERA_ORDER: CameraMode[] = ['broadcast', 'chase', 'driver', 'leader', 'table', 'cinematic', 'reverse'];
-const CHASE_CAM_IDX = CAMERA_ORDER.indexOf('chase');
-
 export default function GameCanvas(props: Props) {
   const mountRef = useRef<HTMLDivElement>(null);
   const propsRef = useRef(props);
   propsRef.current = props;
-  const camIdxRef = useRef(CHASE_CAM_IDX); // race-start default camera: chase
+  const camIdxRef = useRef(CHASE_CAMERA_INDEX); // race-start default camera: chase
   const lastCamSignal = useRef(props.cameraSignal);
 
   useEffect(() => {
     if (propsRef.current.cameraSignal !== lastCamSignal.current) {
       lastCamSignal.current = propsRef.current.cameraSignal;
-      camIdxRef.current = (camIdxRef.current + 1) % CAMERA_ORDER.length;
+      camIdxRef.current = nextCameraIndex(camIdxRef.current);
     }
   }, [props.cameraSignal]);
 
@@ -176,8 +175,8 @@ export default function GameCanvas(props: Props) {
       keys.add(e.code);
       if (e.code === 'Space' || e.code === 'KeyA' || e.code === 'KeyD') pendingLane = true;
       if (e.code === 'KeyR') pendingReset = true;
-      if (e.code === 'KeyC') camIdxRef.current = (camIdxRef.current + 1) % CAMERA_ORDER.length;
-      if (e.code === 'KeyV') camIdxRef.current = CHASE_CAM_IDX; // one-press return to chase
+      if (e.code === 'KeyC') camIdxRef.current = nextCameraIndex(camIdxRef.current);
+      if (e.code === 'KeyV') camIdxRef.current = CHASE_CAMERA_INDEX; // one-press return to chase
     };
     const upHandler = (e: KeyboardEvent) => keys.delete(e.code);
     window.addEventListener('keydown', downHandler);
@@ -212,9 +211,6 @@ export default function GameCanvas(props: Props) {
     // X/Square(2)→camera cycle. Buttons are edge-detected against the
     // previous poll (kept in this closure) and fed into the same
     // pendingLane/pendingReset queues as the keyboard — no second path.
-    const GAMEPAD_DEADZONE = 0.1;
-    const applyDeadzone = (v: number) =>
-      THREE.MathUtils.clamp((v - GAMEPAD_DEADZONE) / (1 - GAMEPAD_DEADZONE), 0, 1);
     let prevPadId: string | null = null;
     const prevPadButtons = [false, false, false]; // A, B, X pressed at last poll
     const pollGamepad = () => {
@@ -233,11 +229,11 @@ export default function GameCanvas(props: Props) {
       const [a, b, x] = [pressed(0), pressed(1), pressed(2)];
       if (a && !prevPadButtons[0]) pendingLane = true;
       if (b && !prevPadButtons[1]) pendingReset = true;
-      if (x && !prevPadButtons[2]) camIdxRef.current = (camIdxRef.current + 1) % CAMERA_ORDER.length;
+      if (x && !prevPadButtons[2]) camIdxRef.current = nextCameraIndex(camIdxRef.current);
       prevPadButtons[0] = a; prevPadButtons[1] = b; prevPadButtons[2] = x;
       return {
-        throttle: applyDeadzone(pad.buttons[7]?.value ?? 0),
-        brake: applyDeadzone(pad.buttons[6]?.value ?? 0),
+        throttle: applyGamepadDeadzone(pad.buttons[7]?.value ?? 0),
+        brake: applyGamepadDeadzone(pad.buttons[6]?.value ?? 0),
       };
     };
     const readInput = () => {

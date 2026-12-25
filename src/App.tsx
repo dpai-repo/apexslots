@@ -7,6 +7,7 @@ import { loadSave, persistSave, SaveData } from './store/save.js';
 import { BODIES } from './game/bodies.js';
 import { RacerSetup, RaceMode, Weather, RaceResults } from './game/types.js';
 import { audio } from './game/audio.js';
+import { cleanRacingBonus } from './game/rewards.js';
 import Garage from './screens/Garage.js';
 import Editor, { decodeShare } from './screens/Editor.js';
 import TrackHub from './screens/TrackHub.js';
@@ -209,8 +210,7 @@ export default function App() {
       const champNow = save.championship;
       if (!champNow || champNow.roundIndex !== roundIndex) return 0;
       let bonus = 0;
-      const gpPlayerRow = results.rows.find((r) => r.isPlayer);
-      if (gpPlayerRow && gpPlayerRow.finished && !gpPlayerRow.dnf && gpPlayerRow.collisions === 0) bonus += 5;
+      bonus += cleanRacingBonus(results.rows);
       if (results.playerBestLap) bonus += 40;
       if (isRecord) bonus += 100;
       const mapped = results.rows.map((r) => {
@@ -245,8 +245,7 @@ export default function App() {
     // Clean Racing Bonus: finished (not DNF/spectator — spectator returned
     // above) with zero real collisions earns +5. Deslots don't affect it and
     // anti-grief phasing pass-throughs never count as collisions.
-    const playerRow = results.rows.find((r) => r.isPlayer);
-    if (playerRow && playerRow.finished && !playerRow.dnf && playerRow.collisions === 0) reward += 5;
+    reward += cleanRacingBonus(results.rows);
     if (results.playerBestLap) reward += 40;
     if (isRecord) reward += 100;
     reward = Math.max(10, reward);
