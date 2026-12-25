@@ -48,6 +48,16 @@ export function buildLobbyRejoinPayload(code: string, spectating: boolean, mySlo
 }
 
 /**
+ * The seat discriminator a manual join-room should carry (Phase 8C): only
+ * when re-joining the SAME room this tab was seated in, so a multi-seat owner
+ * resumes the intended car instead of the first owned seat. Fresh joins of
+ * other rooms carry none.
+ */
+export function joinRoomSlot(joinCode: string, currentCode: string, spectating: boolean, mySlot: number | null): number | undefined {
+  return !spectating && mySlot !== null && joinCode === currentCode ? mySlot : undefined;
+}
+
+/**
  * Bounded auto-retry backoff for a rejected rejoin (Phase 8B). The half-open
  * window: the server may still hold our old socket live until its ping
  * timeout reaps it (~20–45 s), so retries span that window, then fall back

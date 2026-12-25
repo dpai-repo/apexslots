@@ -5,7 +5,7 @@ import { SaveData } from '../store/save.js';
 import { CarStats, statsForLevels } from '../../shared/sim.js';
 import { bodyById } from '../game/bodies.js';
 import { RacerSetup, Weather } from '../game/types.js';
-import { buildLobbyRejoinPayload } from '../game/reconnect.js';
+import { buildLobbyRejoinPayload, joinRoomSlot } from '../game/reconnect.js';
 import { SOCKET_URL } from '../socketUrl.js';
 
 export interface OnlineSession {
@@ -205,7 +205,10 @@ export default function Lobby(props: Props) {
   };
   const join = () => {
     if (!joinCodeValid) { setMsg('Enter the exact 6-character room code.'); return; }
-    socketRef.current?.emit('join-room', { code: normalizedJoinCode, name: props.save.name, levels: levels(), bodyId: props.save.selectedBody });
+    // Phase 8C: a manual re-join of the room this tab was seated in carries the
+    // slot discriminator so a multi-seat owner resumes the INTENDED car.
+    const slot = joinRoomSlot(normalizedJoinCode, codeRef.current, spectatingRef.current, mySlotRef.current);
+    socketRef.current?.emit('join-room', { code: normalizedJoinCode, name: props.save.name, levels: levels(), bodyId: props.save.selectedBody, ...(slot !== undefined ? { slot } : {}) });
   };
   // Phase 8B: retry a rejected reconnect rejoin (half-open window resolves
   // once the server reaps the old socket, or the other tab closes).

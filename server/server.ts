@@ -1750,10 +1750,26 @@ io.on('connection', (socket) => {
       rejoinTimes.push(now);
       if (!ipBucketAllow(myIp, 'rejoin')) { socket.emit('error-msg', 'Rejoining too fast — try again shortly.'); return; }
     }
+    // Phase 8C: parse + apply the seat discriminator exactly like rejoin-room,
+    // so a manual re-join resumes the INTENDED car (multi-seat owner) instead
+    // of the first owned seat. A malformed value is rejected outright; a
+    // present-but-unmatched discriminator never silently falls back to a
+    // different owned seat or to spectating.
+    let joinMatch: { slot?: number; carId?: string } | undefined;
+    if (payload.slot !== undefined || payload.carId !== undefined) {
+      const slotOk = payload.slot === undefined
+        || (typeof payload.slot === 'number' && Number.isInteger(payload.slot) && payload.slot >= 0 && payload.slot < MAX_PLAYERS);
+      const carOk = payload.carId === undefined
+        || (typeof payload.carId === 'string' && payload.carId.length > 0 && payload.carId.length <= 64);
+      if (!slotOk || !carOk) { socket.emit('error-msg', 'Invalid join request.'); return; }
+      joinMatch = {};
+      if (typeof payload.slot === 'number') joinMatch.slot = payload.slot;
+      if (typeof payload.carId === 'string') joinMatch.carId = payload.carId;
+    }
     // Seat-bound resume first (Session 4): a returning client whose
     // handshake ownerId owns a disconnected seat in this room reclaims
     // THAT seat (same slot/car) instead of spectating or taking a new one.
-    const resumable = findResumableSeat(room, joinOwnerHash);
+    const resumable = findResumableSeat(room, joinOwnerHash, joinMatch);
     if (resumable) {
       if (myRoom && myRoom !== room) detachFromCurrentRoom();
       myRoom = room;
@@ -1762,6 +1778,9 @@ io.on('connection', (socket) => {
       if (room.sim || room.state === 'finished') emitLobby(room);
       return;
     }
+    // Phase 8C: a discriminator that matched no resumable seat is a visible
+    // rejection (like rejoin-room), not a silent spectate/new-seat fallback.
+    if (joinMatch) { socket.emit('error-msg', 'Join failed: that seat is not yours to resume in this room.'); return; }
     // Plain join (new seat / spectator): a generous per-IP bound that does not
     // throttle human-paced joins but caps spectator floods and the observable
     // wrong-guess-spectates oracle (Phase 6). Anonymous joins hit only this.

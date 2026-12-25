@@ -2716,6 +2716,90 @@ check('host rematch resets room to lobby', !!fLobby && fLobby.code === finCreate
     }
   }
 
+  // C) join-room resume applies the slot/carId discriminator (Phase 8C): a
+  //    manual re-join resumes the INTENDED car, not the first owned seat; an
+  //    unmatched/malformed discriminator is rejected visibly, never a silent
+  //    spectate fallback. Plain joins still spectate.
+  {
+    const srv = await spawnP8();
+    check('p8 server C (join-room discriminator) starts', srv.up);
+    const socks: Socket[] = [];
+    try {
+      if (srv.up) {
+        const OWNER = 'p8c-multiseat';
+        const s0 = await connectP8(srv.sUrl, OWNER);
+        socks.push(s0);
+        s0.emit('create-room', { name: 'P8C', levels: [2, 2, 2, 2], laps: 2 });
+        const mc = await once(s0, 'room-created') as { code: string } | null;
+        const code = mc!.code;
+        const s1 = await connectP8(srv.sUrl, OWNER);
+        socks.push(s1);
+        const s1jP = once(s1, 'room-joined', 4000);
+        s1.emit('join-room', { code, name: 'P8Second', levels: [2, 2, 2, 2] });
+        await s1jP;
+        s0.emit('add-bots', 4);
+        const msP = once(s0, 'race-start', 6000);
+        s0.emit('start-race');
+        const ms = await msP as { carIds: string[] } | null;
+        const car0 = ms!.carIds[0], car1 = ms!.carIds[1];
+        check('p8 C: multi-seat owner has two distinct cars', !!car0 && !!car1 && car0 !== car1, JSON.stringify(ms?.carIds));
+        s0.disconnect(); s1.disconnect(); // BOTH seats become resumable
+        await wait(500);
+
+        // Mismatched discriminator: rejected, no binding, no spectate fallback.
+        const wrong = await connectP8(srv.sUrl, OWNER);
+        socks.push(wrong);
+        const wrongErrP = once(wrong, 'error-msg', 4000);
+        const wrongStartP = once(wrong, 'race-start', 1200);
+        wrong.emit('join-room', { code, name: 'Wrong', levels: [0, 0, 0, 0], slot: 0, carId: car1 });
+        const [wrongErr, wrongStart] = await Promise.all([wrongErrP, wrongStartP]);
+        check('p8 C: unmatched join-room discriminator rejected (no seat, no spectate fallback)',
+          typeof wrongErr === 'string' && /Join failed/.test(wrongErr) && /not yours to resume/.test(wrongErr) && wrongStart === null, JSON.stringify([wrongErr, wrongStart]));
+        wrong.disconnect();
+
+        // Malformed slot: rejected outright.
+        const bad = await connectP8(srv.sUrl, OWNER);
+        socks.push(bad);
+        const badErrP = once(bad, 'error-msg', 4000);
+        bad.emit('join-room', { code, name: 'Bad', levels: [0, 0, 0, 0], slot: 'zero' });
+        const badErr = await badErrP;
+        check('p8 C: malformed join-room slot rejected outright', typeof badErr === 'string' && /Invalid join request/.test(badErr), String(badErr));
+        bad.disconnect();
+
+        // Wrong owner with a discriminator: rejected.
+        const intruder = await connectP8(srv.sUrl, 'p8c-intruder');
+        socks.push(intruder);
+        const intErrP = once(intruder, 'error-msg', 4000);
+        intruder.emit('join-room', { code, name: 'Int', levels: [0, 0, 0, 0], slot: 1, carId: car1 });
+        const intErr = await intErrP;
+        check('p8 C: wrong-owner join-room discriminator rejected', typeof intErr === 'string' && /not yours to resume/.test(intErr), String(intErr));
+        intruder.disconnect();
+
+        // Correct discriminator: resumes the INTENDED seat (slot 1 / car1),
+        // not the first owned seat (slot 0). This is the discriminating check.
+        const back = await connectP8(srv.sUrl, OWNER);
+        socks.push(back);
+        const backStartP = once(back, 'race-start', 5000);
+        back.emit('join-room', { code, name: 'Back', levels: [2, 2, 2, 2], slot: 1, carId: car1 });
+        const backStart = await backStartP as { mySlot: number; myCarId: string } | null;
+        check('p8 C: join-room discriminator resumes the INTENDED seat (slot 1 / car1), not the first',
+          backStart?.mySlot === 1 && backStart?.myCarId === car1, JSON.stringify(backStart));
+        back.disconnect();
+
+        // Plain join (no discriminator) by a fresh owner still spectates.
+        const spec = await connectP8(srv.sUrl, 'p8c-spec');
+        socks.push(spec);
+        const specStartP = once(spec, 'race-start', 5000);
+        spec.emit('join-room', { code, name: 'Spec', levels: [0, 0, 0, 0] });
+        const specStart = await specStartP as { mySlot: number } | null;
+        check('p8 C: plain join-room without discriminator still spectates', specStart?.mySlot === -1, JSON.stringify(specStart));
+      }
+    } finally {
+      for (const s of socks) { try { s.disconnect(); } catch { /* gone */ } }
+      await killP8(srv.child);
+      rmSync(srv.dir, { recursive: true, force: true });
+    }
+  }
 }
 
 a.disconnect();
