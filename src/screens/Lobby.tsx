@@ -5,6 +5,7 @@ import { SaveData } from '../store/save.js';
 import { CarStats, statsForLevels } from '../../shared/sim.js';
 import { bodyById } from '../game/bodies.js';
 import { RacerSetup, Weather } from '../game/types.js';
+import { buildLobbyRejoinPayload } from '../game/reconnect.js';
 import { SOCKET_URL } from '../socketUrl.js';
 
 export interface OnlineSession {
@@ -52,6 +53,10 @@ export default function Lobby(props: Props) {
   const [laps, setLaps] = useState(3);
   const [weather, setWeather] = useState<Weather>('dry');
   const [msg, setMsg] = useState<string | null>(null);
+  // Phase 8B: a rejected reconnect rejoin used to leave this tab stuck (error
+  // alert + disabled create/join, no retry). Track it separately so we can
+  // offer Retry rejoin / Leave room instead of stranding until a reload.
+  const [rejoinError, setRejoinError] = useState<string | null>(null);
   const [myReady, setMyReady] = useState(false);
   const mySocketId = useRef<string>('');
   const codeRef = useRef<string>(''); // room code mirror for reconnect rejoin (handlers close over refs, not state)
@@ -88,16 +93,15 @@ export default function Lobby(props: Props) {
       // Phase 6: a spectating tab flags spectator:true so the server keeps it
       // on the gantry and never kicks the same owner's driving tab.
       if (codeRef.current && !startedRef.current) {
-        const rejoinPayload: { code: string; spectator: boolean; slot?: number } = { code: codeRef.current, spectator: spectatingRef.current };
-        // Phase 6: a seated (non-spectator) lobby tab resumes its intended slot.
-        if (!spectatingRef.current && mySlotRef.current !== null) rejoinPayload.slot = mySlotRef.current;
-        socket.emit('rejoin-room', rejoinPayload);
+        // Phase 6/8: the pure builder flags a spectating tab (never kicks the
+        // same owner's driving tab) and sends a seated tab's slot mirror.
+        socket.emit('rejoin-room', buildLobbyRejoinPayload(codeRef.current, spectatingRef.current, mySlotRef.current));
       }
     };
     const onConnectError = () => setStatus('offline');
     const onDisconnect = () => { if (!startedRef.current) setStatus('offline'); };
-    const onRoomCreated = ({ code: c, playerId }: { code: string; playerId: string }) => { setCode(c); codeRef.current = c; mySocketId.current = playerId; };
-    const onRoomJoined = ({ code: c, playerId }: { code: string; playerId: string }) => { setCode(c); codeRef.current = c; mySocketId.current = playerId; };
+    const onRoomCreated = ({ code: c, playerId }: { code: string; playerId: string }) => { setCode(c); codeRef.current = c; mySocketId.current = playerId; setRejoinError(null); };
+    const onRoomJoined = ({ code: c, playerId }: { code: string; playerId: string }) => { setCode(c); codeRef.current = c; mySocketId.current = playerId; setRejoinError(null); };
     const onPublishedTracks = (list: Array<{ def: TrackDefinition; mine: boolean; plays: number }>) => {
       setServerTracks(Array.isArray(list) ? list : []);
     };
@@ -111,6 +115,7 @@ export default function Lobby(props: Props) {
       setLobby(data);
       setCode(data.code);
       codeRef.current = data.code;
+      setRejoinError(null); // rejoin succeeded: clear the retry affordance
       // Keep the spectator mirror current for the reconnect rejoin (Phase 6):
       // no `you` seat among the seats means this tab is watching from the gantry.
       spectatingRef.current = !data.seats.some((s) => s.you);
@@ -125,7 +130,12 @@ export default function Lobby(props: Props) {
       if (me) setMyReady(me.ready);
     };
     socket.on('lobby', onLobby);
-    const onErrorMsg = (m: string) => setMsg(m);
+    const onErrorMsg = (m: string) => {
+      // Phase 8B: a rejected reconnect rejoin gets a dedicated retry/leave
+      // affordance; other errors stay as the inline alert.
+      if (/rejoin/i.test(m) && codeRef.current && !startedRef.current) setRejoinError(m);
+      else setMsg(m);
+    };
     socket.on('error-msg', onErrorMsg);
     const onRaceStart = (payload: {
       code?: string;
@@ -134,6 +144,7 @@ export default function Lobby(props: Props) {
       grid: Array<{ name: string; color: string; isAI: boolean; body?: string; stats?: CarStats }>;
     }) => {
       startedRef.current = true;
+      setRejoinError(null);
       // Server is authoritative for stats/body: use its loadout verbatim for
       // every car (local prediction must match the server's car exactly).
       // Fallbacks only for talking to an older server.
@@ -196,6 +207,26 @@ export default function Lobby(props: Props) {
     if (!joinCodeValid) { setMsg('Enter the exact 6-character room code.'); return; }
     socketRef.current?.emit('join-room', { code: normalizedJoinCode, name: props.save.name, levels: levels(), bodyId: props.save.selectedBody });
   };
+  // Phase 8B: retry a rejected reconnect rejoin (half-open window resolves
+  // once the server reaps the old socket, or the other tab closes).
+  const retryRejoin = () => {
+    if (!codeRef.current) return;
+    setRejoinError(null);
+    setMsg(null);
+    socketRef.current?.emit('rejoin-room', buildLobbyRejoinPayload(codeRef.current, spectatingRef.current, mySlotRef.current));
+  };
+  // Phase 8B: abandon the stale room context so create/join re-enable — the
+  // escape hatch from the old "stuck until reload" dead end.
+  const leaveRoom = () => {
+    setLobby(null);
+    setCode('');
+    codeRef.current = '';
+    spectatingRef.current = false;
+    mySlotRef.current = null;
+    setMyReady(false);
+    setRejoinError(null);
+    setMsg(null);
+  };
   const isHost = !!lobby && lobby.hostId === mySocketId.current && lobby.seats.some((s) => s.you);
   const mySeat = lobby?.seats.find((s) => s.you);
   // Seatless spectator auto-transitioned here by rematch/rejoin (Phase 2):
@@ -225,6 +256,15 @@ export default function Lobby(props: Props) {
       </header>
 
       {msg && <div className="inline-alert">⚠ {msg}</div>}
+      {rejoinError && (
+        <div className="inline-alert" role="alert">
+          ⚠ {rejoinError}
+          <div className="row-gap" style={{ marginTop: 8 }}>
+            <button className="btn btn-primary" disabled={status !== 'online'} onClick={retryRejoin}>Retry rejoin</button>
+            <button className="btn" onClick={leaveRoom}>Leave room — create/join anew</button>
+          </div>
+        </div>
+      )}
       {status === 'offline' && (
         <div className="offline-note panel">
           <p><b>No game server reachable.</b> Start one with <code>npm run server</code> (port 3001, proxied by Vite in dev) — or just race the AI offline right now:</p>

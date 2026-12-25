@@ -2643,6 +2643,79 @@ check('host rematch resets room to lobby', !!fLobby && fLobby.code === finCreate
       rmSync(srv.dir, { recursive: true, force: true });
     }
   }
+
+  // B) Half-open-window wording: a rejoin whose targeted owned seat is still
+  //    LIVE server-side (old socket not yet reaped, or another tab driving)
+  //    reads "still connected elsewhere" (retryable), distinct from "not yours
+  //    to resume" (no owned seat matches). The live seat is never kicked.
+  {
+    const srv = await spawnP8();
+    check('p8 server B (half-open wording) starts', srv.up);
+    const socks: Socket[] = [];
+    try {
+      if (srv.up) {
+        const OWNER = 'p8b-shared';
+        const driver = await connectP8(srv.sUrl, OWNER);
+        socks.push(driver);
+        let driverDropped = false;
+        driver.on('disconnect', () => { driverDropped = true; });
+        driver.emit('create-room', { name: 'P8B', levels: [2, 2, 2, 2], laps: 2 });
+        const dc = await once(driver, 'room-created') as { code: string } | null;
+        driver.emit('add-bots', 4);
+        const dsP = once(driver, 'race-start', 6000);
+        driver.emit('start-race');
+        const ds = await dsP as { mySlot: number; myCarId: string } | null;
+        check('p8 B: driver racing in slot 0', ds?.mySlot === 0 && !!ds?.myCarId, JSON.stringify(ds));
+        const code = dc!.code;
+
+        // Same owner, correct discriminator, but the seat is still LIVE:
+        // "still connected elsewhere", no kick, no ack.
+        const tab2 = await connectP8(srv.sUrl, OWNER);
+        socks.push(tab2);
+        const liveErrP = once(tab2, 'error-msg', 4000);
+        const liveRejP = once(tab2, 'room-rejoined', 1200);
+        tab2.emit('rejoin-room', { code, slot: 0, carId: ds!.myCarId });
+        const [liveErr, liveRej] = await Promise.all([liveErrP, liveRejP]);
+        check('p8 B: live-owned seat rejoin reads "still connected elsewhere" (not "not yours"), no kick/ack',
+          typeof liveErr === 'string' && /still connected elsewhere/.test(liveErr) && !/not yours to resume/.test(liveErr)
+          && liveRej === null && !driverDropped && driver.connected, JSON.stringify([liveErr, liveRej]));
+        // No discriminator, same live seat: same retryable wording.
+        const liveErr2P = once(tab2, 'error-msg', 4000);
+        tab2.emit('rejoin-room', { code });
+        const liveErr2 = await liveErr2P;
+        check('p8 B: live-owned seat rejoin without discriminator also reads "still connected elsewhere"',
+          typeof liveErr2 === 'string' && /still connected elsewhere/.test(liveErr2), String(liveErr2));
+        tab2.disconnect();
+
+        // Wrong owner (no owned seat at all): still "not yours"/"no disconnected
+        // seat", NOT the live-elsewhere wording.
+        const intruder = await connectP8(srv.sUrl, 'p8b-intruder');
+        socks.push(intruder);
+        const intErrP = once(intruder, 'error-msg', 4000);
+        intruder.emit('rejoin-room', { code, slot: 0, carId: ds!.myCarId });
+        const intErr = await intErrP;
+        check('p8 B: wrong-owner rejoin is "not yours to resume", not the live-elsewhere wording',
+          typeof intErr === 'string' && /not yours to resume/.test(intErr) && !/still connected elsewhere/.test(intErr), String(intErr));
+        intruder.disconnect();
+
+        // Once the driver drops, the seat is resumable and the retry succeeds.
+        driver.disconnect();
+        await wait(500);
+        const back = await connectP8(srv.sUrl, OWNER);
+        socks.push(back);
+        const backRejP = once(back, 'room-rejoined', 5000);
+        back.emit('rejoin-room', { code, slot: 0, carId: ds!.myCarId });
+        const backRej = await backRejP as { mySlot: number; spectating: boolean } | null;
+        check('p8 B: after the live socket is gone, the same rejoin resumes the seat',
+          backRej?.mySlot === 0 && backRej?.spectating === false, JSON.stringify(backRej));
+      }
+    } finally {
+      for (const s of socks) { try { s.disconnect(); } catch { /* gone */ } }
+      await killP8(srv.child);
+      rmSync(srv.dir, { recursive: true, force: true });
+    }
+  }
+
 }
 
 a.disconnect();

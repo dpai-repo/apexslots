@@ -1893,6 +1893,21 @@ io.on('connection', (socket) => {
       }
       return;
     }
+    // Phase 8B: distinguish a half-open window / second tab ("your seat is
+    // still connected elsewhere" — retryable once the server reaps the old
+    // socket or the other tab closes) from "not yours to resume" (no owned
+    // seat matches). The live-seat check targets exactly the seats the caller
+    // asked for, so a wrong discriminator still reads "not yours" — multi-seat
+    // disambiguation and the ack-gate are unchanged.
+    const owned = ownerHash ? room.seats.filter((s) => s.ownerHash === ownerHash) : [];
+    const targeted = match
+      ? owned.filter((s) => (match.slot === undefined || room.seats.indexOf(s) === match.slot)
+          && (match.carId === undefined || s.carId === match.carId))
+      : owned;
+    if (targeted.some((s) => !!s.socketId && io.sockets.sockets.has(s.socketId))) {
+      socket.emit('error-msg', 'Rejoin failed: your seat is still connected elsewhere — close that tab (or wait a moment for the server to release a dropped connection), then retry.');
+      return;
+    }
     if (match) { socket.emit('error-msg', 'Rejoin failed: that seat is not yours to resume in this room.'); return; }
     socket.emit('error-msg', ownerHash
       ? 'Rejoin failed: no disconnected seat for this client in that room.'

@@ -35,6 +35,31 @@ export function buildRejoinPayload(i: RejoinIntent): RejoinPayload {
   return payload;
 }
 
+/**
+ * Build the rejoin-room payload for a Lobby-context reconnect (Phase 6B/6C):
+ * a spectating tab flags spectator:true so it never live-takes-over the same
+ * owner's driving tab; a seated tab sends its slot mirror. No carId is known
+ * in lobby context.
+ */
+export function buildLobbyRejoinPayload(code: string, spectating: boolean, mySlot: number | null): RejoinPayload {
+  const payload: RejoinPayload = { code, spectator: spectating };
+  if (!spectating && mySlot !== null) payload.slot = mySlot;
+  return payload;
+}
+
+/**
+ * Bounded auto-retry backoff for a rejected rejoin (Phase 8B). The half-open
+ * window: the server may still hold our old socket live until its ping
+ * timeout reaps it (~20–45 s), so retries span that window, then fall back
+ * to the manual Retry button. Bounded so the per-socket 10/min rejoin budget
+ * is never exhausted by auto-retries alone.
+ */
+export const REJOIN_BACKOFF_MS: readonly number[] = [2000, 5000, 10000, 20000, 35000];
+/** Delay before auto-retry `attempt` (0-based), or null when exhausted. */
+export function rejoinRetryDelayMs(attempt: number): number | null {
+  return Number.isInteger(attempt) && attempt >= 0 && attempt < REJOIN_BACKOFF_MS.length ? REJOIN_BACKOFF_MS[attempt] : null;
+}
+
 /** True when a race-start payload carries a DIFFERENT car generation than
  *  the one this client mounted with (rematch assigns fresh carIds). */
 export function carIdsChanged(next: Array<string | null> | null | undefined, current: Array<string | null> | null | undefined): boolean {

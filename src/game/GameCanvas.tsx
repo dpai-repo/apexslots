@@ -11,7 +11,7 @@ import { GhostLap } from '../store/save.js';
 import { CameraMode, ExternalInput, HudState, RaceMode, RaceResults, RacerSetup, Weather } from './types.js';
 import { CAMERA_ORDER, CHASE_CAMERA_INDEX, nextCameraIndex } from './camera.js';
 import { applyGamepadDeadzone } from './gamepad.js';
-import { buildRejoinPayload, hostIdFromPayload } from './reconnect.js';
+import { buildRejoinPayload, hostIdFromPayload, rejoinRetryDelayMs } from './reconnect.js';
 
 interface Props {
   track: TrackDefinition;
@@ -333,10 +333,17 @@ export default function GameCanvas(props: Props) {
     // across rematches, and resending the stale carId would loop forever.
     let carIdRejected = false;
     let lastRejoinHadCarId = false;
+    // Phase 8B: bounded auto-retry/backoff before the manual Retry fallback.
+    // The half-open window (server still holds our old socket live until its
+    // ping timeout reaps it, ~20–45 s) resolves itself; retries span it.
+    let autoRetries = 0;
+    let autoRetryTimer: ReturnType<typeof setTimeout> | null = null;
+    const clearAutoRetry = () => { if (autoRetryTimer) { clearTimeout(autoRetryTimer); autoRetryTimer = null; } };
     const REJOIN_ACK_TIMEOUT_MS = 8000;
     const clearRejoinTimer = () => { if (rejoinTimer) { clearTimeout(rejoinTimer); rejoinTimer = null; } };
     const sendRejoin = () => {
       if (!p.socket?.connected || !p.roomCode) return;
+      clearAutoRetry();
       awaitingRejoin = true;
       rejoinFailed = false;
       connectionError = null;
@@ -358,8 +365,8 @@ export default function GameCanvas(props: Props) {
       }, REJOIN_ACK_TIMEOUT_MS);
     };
     // A rejoin rejection or ack timeout: recover by slot when the carId was
-    // the problem, else surface the failure (banner + manual Retry /
-    // back-to-lobby).
+    // the problem, else auto-retry with backoff while budget remains, else
+    // surface the failure (banner + manual Retry / back-to-lobby).
     const handleRejoinFailure = (m: string) => {
       clearRejoinTimer();
       awaitingRejoin = false;
@@ -368,22 +375,38 @@ export default function GameCanvas(props: Props) {
         sendRejoin();
         return;
       }
+      // A vanished room never comes back — retrying is pointless; offer the
+      // manual paths immediately. Otherwise bounded backoff (half-open window).
+      const delay = p.socket?.connected && !/no room with that code/i.test(m) ? rejoinRetryDelayMs(autoRetries) : null;
+      if (delay !== null) {
+        autoRetries++;
+        connectionError = m;
+        clearAutoRetry();
+        autoRetryTimer = setTimeout(() => {
+          autoRetryTimer = null;
+          if (p.socket?.connected && !awaitingRejoin) sendRejoin();
+        }, delay);
+        return;
+      }
       rejoinFailed = true;
       connectionError = m;
       if (connectionState === 'connected') connectionState = 'reconnecting';
     };
-    rejoinRetryRef.current = () => { if (p.socket?.connected) sendRejoin(); };
+    rejoinRetryRef.current = () => { if (p.socket?.connected) { autoRetries = 0; sendRejoin(); } };
     const onConnect = () => {
       everConnected = true;
+      autoRetries = 0; // fresh retry budget per connection
       clearLatchedInput();
       if (p.roomCode) sendRejoin(); // stay frozen until room-rejoined acks
       else connectionState = 'connected';
     };
     const onRoomRejoined = (payload?: unknown) => {
       clearRejoinTimer();
+      clearAutoRetry();
       awaitingRejoin = false;
       rejoinFailed = false;
       connectionError = null;
+      autoRetries = 0;
       carIdRejected = false;
       connectionState = 'connected'; // acked: unfreeze the local sim
       // Phase 8A: reconcile the host from the ack — a host migration during
@@ -397,6 +420,7 @@ export default function GameCanvas(props: Props) {
       clearLatchedInput();
       awaitingRejoin = false;
       clearRejoinTimer();
+      clearAutoRetry();
     };
     const onConnectError = () => {
       connectionState = everConnected ? 'reconnecting' : 'offline';
@@ -1003,6 +1027,7 @@ export default function GameCanvas(props: Props) {
         p.socket.off('race-finished', onRaceFinished);
       }
       clearRejoinTimer();
+      clearAutoRetry();
       rejoinRetryRef.current = () => {};
       ro.disconnect();
       audio.stopEngine();
