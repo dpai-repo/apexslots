@@ -240,6 +240,43 @@ JSON-file track registry + `localStorage` saves instead of
 Postgres/Redis/S3 (single-node deployment);
 CSS vignette instead of a DOF post-pass for the tilt-shift feel.
 
+## Operations: proxy identity & per-IP admission caps
+
+Per-IP identity is self-minted per install, so per-socket/per-identity abuse
+controls reset on reconnect — the abuse bounds that survive are the global
+socket cap and the **per-IP** socket cap + rate buckets, keyed on the client
+IP as resolved by `clientIpOf` in `server/server.ts`:
+
+| Setup | Identity used for caps/buckets |
+|---|---|
+| No `APEX_TRUST_PROXY` (direct client) | Socket remote address; `X-Real-IP`/`X-Forwarded-For` ignored entirely |
+| `APEX_TRUST_PROXY=1` (loopback behind the local proxy only) | **`X-Real-IP`** if the proxy sets it (nginx: `proxy_set_header X-Real-IP $remote_addr`; Apache: `RequestHeader set` — both overwrite client-sent values), else the **last** `X-Forwarded-For` entry (nginx `$proxy_add_x_forwarded_for` and Apache `mod_proxy` *append* the real client IP, so the last hop is proxy-set; earlier entries are client-controlled and never trusted — the first entry must never be used), else the socket remote address (the proxy itself: all proxied clients then share one bucket, fail-closed) |
+| IPv6 (any setup) | Aggregated by **/64** prefix: a site/customer delegation, inside which clients rotate addresses freely (privacy extensions). Trade-off: distinct users behind one /64 share a bucket — raise the caps below for such deployments (e.g. a university /64) |
+
+Default caps (all env-overridable, invalid values fail loudly at boot):
+
+| Env var | Default | Meaning |
+|---|---|---|
+| `APEX_MAX_SOCKETS_PER_IP` | 24 | Concurrent sockets per client-IP identity |
+| `APEX_IP_PUBLISH_PER_MIN` / `APEX_IP_REPORT_PER_MIN` / `APEX_IP_RATE_PER_MIN` / `APEX_IP_ROOM_PER_MIN` / `APEX_IP_REJOIN_PER_MIN` | 30 each | Per-IP attempts per minute, per kind (rejoin also has a strict per-socket 10/min layer) |
+
+These defaults are deliberately not higher: a legitimate client holds one
+socket per tab, so 24 covers a large household or shared NAT plus stray
+tabs while capping a single-IP flood at 24 of the global 1000 sockets, and
+30/min per kind is far above human-paced publish/rate/report/room/rejoin
+rates. If your players sit behind one known large NAT (school, café, LAN
+event), raise `APEX_MAX_SOCKETS_PER_IP` (and buckets if needed) for that
+deployment — accepting the weaker per-IP abuse bound. `APEX_TRUST_PROXY`
+must only be enabled when the game server is reachable solely through the
+local loopback proxy (`scripts/deploy.sh` binds it that way); enabling it
+on a publicly bound server lets direct clients forge forwarded headers.
+
+Admin-token rotation is an operator step on the host: replace
+`ADMIN_TOKEN` in `/etc/apexslots/apexslots.env` (`0600`, root-only; the
+systemd unit references it via `EnvironmentFile` and carries no secret),
+restart `apexslots.service`, and confirm the new token works as admin in
+the Track Hub while the old token no longer does.
+
 ## Development
 
 ```bash

@@ -368,6 +368,19 @@ write_apache_snippet() { # $1 = output path ; TLS redirect only when have_cert
     </IfModule>
     ProxyPass "/socket.io/" "http://__GAME_HOST__:__GAME_PORT__/socket.io/"
     ProxyPassReverse "/socket.io/" "http://__GAME_HOST__:__GAME_PORT__/socket.io/"
+    # Phase 1: tell the game server the real client IP. RequestHeader SET
+    # overwrites any client-sent X-Real-IP (nginx does the same via
+    # proxy_set_header X-Real-IP $remote_addr). If this header does not
+    # reach the server on some path (e.g. the ws RewriteRule above), the
+    # server falls back to the LAST X-Forwarded-For entry, which
+    # mod_proxy appends with the real client IP — never an earlier,
+    # client-controlled hop. APEX_TRUST_PROXY is only set when the game
+    # server binds loopback behind this proxy (see write_systemd_unit).
+    <IfModule mod_headers.c>
+        <Location "/socket.io/">
+            RequestHeader set X-Real-IP "%{REMOTE_ADDR}e"
+        </Location>
+    </IfModule>
 </IfModule>
 
 <IfModule mod_headers.c>

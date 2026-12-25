@@ -42,12 +42,27 @@ function envCap(name: string, fallback: number): number {
 }
 // Admission caps (Session 6): identities are self-minted, so the only abuse
 // bounds that survive reconnects are global and per-IP, never per-socket.
+//
+// Default review (Phase 1) — 24 sockets/IP and 30/min per IP bucket are
+// DELIBERATELY unchanged: a legitimate client holds one socket per tab, so
+// 24 covers a large household/shared NAT plus stray tabs while still
+// capping one IP's Sybil flood at 24 of the global 1000 sockets, and
+// 30/min per kind is far above human-paced publish/rate/report/room/rejoin
+// rates (the per-socket 10/min layer stays stricter for a single
+// connection). Operators with a known large NAT behind one public address
+// (school, LAN event, café) may raise these via the APEX_* env vars below,
+// accepting the weaker per-IP abuse bound — see README "Operations".
 const MAX_ROOMS = envCap('APEX_MAX_ROOMS', 200);
 const MAX_SOCKETS = envCap('APEX_MAX_SOCKETS', 1000);
 const MAX_SOCKETS_PER_IP = envCap('APEX_MAX_SOCKETS_PER_IP', 24);
-// X-Forwarded-For is spoofable unless a trusted proxy terminates in front of
-// us; deploy.sh sets this only when the game server binds loopback.
+// Forwarded client-IP headers are spoofable unless a trusted local proxy
+// terminates in front of us AND overwrites them; deploy.sh sets this only
+// when the game server binds loopback. Never enable it on a publicly bound
+// server — direct clients could then forge X-Real-IP/X-Forwarded-For.
 const TRUST_PROXY = process.env.APEX_TRUST_PROXY === '1' || process.env.APEX_TRUST_PROXY === 'true';
+if (TRUST_PROXY && HOST !== '127.0.0.1' && HOST !== 'localhost' && HOST !== '::1') {
+  console.error('[apexslots] WARNING: APEX_TRUST_PROXY is on but HOST is not loopback — forwarded headers are trusted, so direct clients can spoof per-IP identity. Bind loopback behind the local proxy (deploy.sh does this).');
+}
 const MAX_PLAYERS = 6; // spec §3.1 — six lanes, six racers
 const INPUT_LEASE_MS = 150; // no fresh input within this window → neutral (pause/network loss must not latch throttle)
 const DNF_AFTER_MS = 30_000; // no progress (s/lap) for this long → DNF, so an idle car can't block the race forever
@@ -96,24 +111,128 @@ const COLORS = ['#e3402e', '#2e7fe3', '#f2b705', '#37b24d', '#9b59d0', '#ff7a1a'
 // so publish/report/rate abuse controls must key on the client IP instead
 // (the per-socket buckets stay as a second, stricter layer).
 function normalizeIp(ip: string): string {
-  return ip.startsWith('::ffff:') ? ip.slice('::ffff:'.length) : ip;
+  let s = ip.trim().toLowerCase();
+  if (s.startsWith('[')) { const end = s.indexOf(']'); if (end > 0) s = s.slice(1, end); }
+  const zone = s.indexOf('%');
+  if (zone >= 0) s = s.slice(0, zone);
+  return s.startsWith('::ffff:') ? s.slice('::ffff:'.length) : s;
 }
-function clientIpOf(socket: Socket): string {
-  if (TRUST_PROXY) {
-    const xff = socket.handshake.headers['x-forwarded-for'];
-    const first = (Array.isArray(xff) ? xff[0] : xff)?.split(',')[0]?.trim();
-    if (first) return normalizeIp(first);
+function parseIpv4(s: string): number[] | null {
+  const parts = s.split('.');
+  if (parts.length !== 4) return null;
+  const out: number[] = [];
+  for (const p of parts) {
+    if (!/^\d{1,3}$/.test(p)) return null;
+    const n = Number(p);
+    if (n > 255) return null;
+    out.push(n);
   }
-  return normalizeIp(socket.handshake.address || 'unknown');
+  return out;
+}
+/** Expand an IPv6 address (incl. embedded IPv4 tail) to 8 groups, or null. */
+function ipv6Groups(raw: string): number[] | null {
+  let s = raw;
+  const embedded = /(\d{1,3}(?:\.\d{1,3}){3})$/.exec(s);
+  if (embedded) {
+    const v4 = parseIpv4(embedded[1]);
+    if (!v4) return null;
+    const hi = ((v4[0] << 8) | v4[1]).toString(16);
+    const lo = ((v4[2] << 8) | v4[3]).toString(16);
+    s = `${s.slice(0, embedded.index)}${hi}:${lo}`;
+  }
+  const halves = s.split('::');
+  if (halves.length > 2) return null;
+  const side = (t: string): number[] | null => {
+    if (t === '') return [];
+    const out: number[] = [];
+    for (const g of t.split(':')) {
+      if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
+      out.push(parseInt(g, 16));
+    }
+    return out;
+  };
+  const left = side(halves[0]);
+  const right = halves.length === 2 ? side(halves[1]) : null;
+  if (!left || (halves.length === 2 && !right)) return null;
+  if (halves.length === 1) return left.length === 8 ? left : null;
+  const missing = 8 - left.length - (right?.length ?? 0);
+  if (missing < 0) return null;
+  return [...left, ...Array(missing).fill(0), ...(right ?? [])];
+}
+function isValidIp(s: string): boolean {
+  return parseIpv4(s) !== null || ipv6Groups(s) !== null;
+}
+/**
+ * Bucket identity for an address. IPv6 is aggregated by /64: most networks
+ * delegate a /64 (or a larger block carved into /64s) to one customer/site
+ * and privacy-extension clients rotate addresses freely inside it, so
+ * per-address accounting would be trivially bypassable. Trade-off: every
+ * distinct user behind the same /64 genuinely shares one socket cap and
+ * buckets (false sharing), e.g. a university /64 with many students —
+ * operators in that situation raise the APEX_* caps. IPv4 is unchanged: it
+ * has no comparable freely-rotatable delegation, and aggregating it would
+ * punish unrelated customers of an ISP block.
+ */
+function aggregateIp(normalized: string): string {
+  const v4 = parseIpv4(normalized);
+  if (v4) return v4.join('.');
+  const g = ipv6Groups(normalized);
+  if (!g) return normalized;
+  if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0xffff) {
+    return [(g[6] >> 8) & 0xff, g[6] & 0xff, (g[7] >> 8) & 0xff, g[7] & 0xff].join('.');
+  }
+  return `${g.slice(0, 4).map((n) => n.toString(16)).join(':')}::/64`;
+}
+function headerFirst(v: string | string[] | undefined): string | undefined {
+  const joined = Array.isArray(v) ? v.join(',') : v;
+  const first = joined?.split(',')[0]?.trim();
+  return first ? first : undefined;
+}
+function headerLast(v: string | string[] | undefined): string | undefined {
+  const joined = Array.isArray(v) ? v.join(',') : v;
+  if (!joined) return undefined;
+  const parts = joined.split(',').map((p) => p.trim()).filter(Boolean);
+  return parts.length ? parts[parts.length - 1] : undefined;
+}
+/**
+ * Client-IP identity for admission accounting — the hop the LOCAL PROXY set,
+ * never a client-controlled hop (Phase 1):
+ * 1. Without APEX_TRUST_PROXY, forwarded headers are ignored entirely and
+ *    the socket remote address is the identity.
+ * 2. With it (loopback behind the deployed proxy only):
+ *    a. X-Real-IP first — nginx sets it unconditionally to $remote_addr
+ *       (proxy_set_header overwrites any client-sent value) and the Apache
+ *       snippet overwrites it via RequestHeader; it is the proxy's own
+ *       observation of its direct peer.
+ *    b. Otherwise the LAST X-Forwarded-For entry — $proxy_add_x_forwarded_for
+ *       (nginx) and mod_proxy (Apache) APPEND the real client IP, so the
+ *       last hop is proxy-set; every earlier entry is client-supplied and
+ *       spoofable. The first entry is never used.
+ *    c. Otherwise the socket remote address (the proxy itself, typically
+ *       loopback): proxied clients then share one bucket — fail-closed
+ *       sharing, preferable to trusting forgeable headers. Operators must
+ *       configure the proxy headers above for per-client identity.
+ * Invalid header values are ignored (fall through to the next source).
+ */
+function clientIpOf(socket: Socket): string {
+  const socketIp = normalizeIp(socket.handshake.address || 'unknown');
+  if (!TRUST_PROXY) return aggregateIp(socketIp);
+  const headers = socket.handshake.headers;
+  const realIp = normalizeIp(headerFirst(headers['x-real-ip']) ?? '');
+  if (realIp && isValidIp(realIp)) return aggregateIp(realIp);
+  const xffIp = normalizeIp(headerLast(headers['x-forwarded-for']) ?? '');
+  if (xffIp && isValidIp(xffIp)) return aggregateIp(xffIp);
+  return aggregateIp(socketIp);
 }
 const socketsByIp = new Map<string, number>();
-interface IpBuckets { publish: number[]; report: number[]; rate: number[]; room: number[] }
+interface IpBuckets { publish: number[]; report: number[]; rate: number[]; room: number[]; rejoin: number[] }
 const bucketsByIp = new Map<string, IpBuckets>();
 const IP_LIMITS: Record<keyof IpBuckets, number> = {
   publish: envCap('APEX_IP_PUBLISH_PER_MIN', 30),
   report: envCap('APEX_IP_REPORT_PER_MIN', 30),
   rate: envCap('APEX_IP_RATE_PER_MIN', 30),
   room: envCap('APEX_IP_ROOM_PER_MIN', 30),
+  rejoin: envCap('APEX_IP_REJOIN_PER_MIN', 30),
 };
 let lastBucketSweep = 0;
 function sweepIpBuckets(now: number) {
@@ -133,7 +252,7 @@ function ipBucketAllow(ip: string, kind: keyof IpBuckets): boolean {
   const now = Date.now();
   sweepIpBuckets(now);
   let b = bucketsByIp.get(ip);
-  if (!b) { b = { publish: [], report: [], rate: [], room: [] }; bucketsByIp.set(ip, b); }
+  if (!b) { b = { publish: [], report: [], rate: [], room: [], rejoin: [] }; bucketsByIp.set(ip, b); }
   const arr = b[kind];
   while (arr.length && now - arr[0] > 60_000) arr.shift();
   if (arr.length >= IP_LIMITS[kind]) return false;
@@ -955,6 +1074,7 @@ io.on('connection', (socket) => {
   const publishTimes: number[] = [];
   const reportTimes: number[] = [];
   const rateTimes: number[] = [];
+  const rejoinTimes: number[] = [];
 
   // Switching rooms must release the old seat (Session 6): repeated
   // create-room used to orphan the previous lobby forever — its seat kept
@@ -1076,6 +1196,18 @@ io.on('connection', (socket) => {
   // snapshot path spectators use. Spectators (no seat) may rejoin the
   // room channel the same way by flagging `spectator: true`.
   safe('rejoin-room', (raw: unknown) => {
+    // Rate-limited like publish/report/rate (Phase 1): a rejoin attempt is a
+    // guess at (room code × seat owner token), and tokenHash accepts any
+    // 8–128-char string, so low-entropy custom tokens are brute-forceable
+    // unless attempts are throttled. Per-socket 10/min stops a loop on one
+    // connection; the per-IP bucket (APEX_IP_REJOIN_PER_MIN, default 30)
+    // stops reconnecting with a fresh socket/identity per guess. Every
+    // attempt counts, like publish — legitimate rejoins are ~1 per drop.
+    const now = Date.now();
+    while (rejoinTimes.length && now - rejoinTimes[0] > 60_000) rejoinTimes.shift();
+    if (rejoinTimes.length >= 10) { socket.emit('error-msg', 'Rejoining too fast — try again shortly.'); return; }
+    rejoinTimes.push(now);
+    if (!ipBucketAllow(myIp, 'rejoin')) { socket.emit('error-msg', 'Rejoining too fast — try again shortly.'); return; }
     const payload = isRecord(raw) ? raw : {};
     const code = validRoomCode(payload.code);
     if (!code) { socket.emit('error-msg', INVALID_CODE_MSG); return; }

@@ -1208,6 +1208,183 @@ check('host rematch resets room to lobby', !!fLobby && fLobby.code === finCreate
       rmSync(dir, { recursive: true, force: true });
     }
   }
+
+  // ── Phase 1: proxy-IP identity. The deployed nginx APPENDS the real IP
+  // ($proxy_add_x_forwarded_for), so the first XFF hop is attacker-controlled:
+  // rotating it must not reset socket slots or rate buckets. Identity must
+  // come from X-Real-IP (proxy-set) or the LAST XFF hop, IPv6 must aggregate
+  // by /64, garbage/missing headers must fall back to the socket address,
+  // and without APEX_TRUST_PROXY forwarded headers must be ignored entirely.
+  const connectProxy = (sUrl: string, headers: Record<string, string>, ownerId: string): Promise<Socket> => new Promise((resolve, reject) => {
+    const s = io(sUrl, { transports: ['websocket'], timeout: 6000, auth: { ownerId }, extraHeaders: headers });
+    s.on('connect', () => resolve(s));
+    s.on('connect_error', reject);
+    setTimeout(() => reject(new Error('proxy connect timeout')), 8000);
+  });
+  const connectRejected = async (sUrl: string, headers: Record<string, string>, ownerId: string): Promise<boolean> => {
+    try { const s = await connectProxy(sUrl, headers, ownerId); s.disconnect(); return false; }
+    catch { return true; }
+  };
+  const dropAll = async (list: Socket[]) => {
+    for (const s of list) { try { s.disconnect(); } catch { /* gone */ } }
+    list.length = 0;
+    await wait(600); // let the server release the per-IP slots
+  };
+  const rejoinErr = async (s: Socket): Promise<string | null> => {
+    const p = once(s, 'error-msg', 3000) as Promise<string | null>;
+    s.emit('rejoin-room', { code: 'ZZZZ99' });
+    return await p;
+  };
+
+  // Server E: APEX_TRUST_PROXY on (as deploy.sh configures behind nginx),
+  // tiny per-IP socket/publish/rejoin caps so sharing is observable.
+  {
+    const srv = await spawnS6({
+      ADMIN_TOKEN: 'p1-admin-token', APEX_TRUST_PROXY: '1',
+      APEX_MAX_SOCKETS_PER_IP: '3', APEX_IP_PUBLISH_PER_MIN: '3', APEX_IP_REJOIN_PER_MIN: '3',
+      APEX_MAX_TRACKS_TOTAL: '50', APEX_MAX_TRACKS_PER_OWNER: '50',
+    });
+    check('p1 server E (trust-proxy identity) starts', srv.up);
+    const heldE: Socket[] = [];
+    try {
+      if (srv.up) {
+        // Rotating spoofed FIRST XFF hops, same proxy-appended LAST hop:
+        // one shared identity → the 4th concurrent socket is rejected.
+        for (let i = 0; i < 3; i++) {
+          heldE.push(await connectProxy(srv.sUrl, { 'x-forwarded-for': `198.51.100.${11 + i}, 203.0.113.7` }, `p1-a-${i}`));
+        }
+        check('p1: rotating first-XFF with same last hop shares one socket bucket (4th rejected)',
+          await connectRejected(srv.sUrl, { 'x-forwarded-for': '198.51.100.99, 203.0.113.7' }, 'p1-a-3'));
+        await dropAll(heldE);
+
+        // X-Real-IP (proxy-set, nginx $remote_addr) wins over XFF: same
+        // X-Real-IP with rotating last hops still shares; a distinct
+        // X-Real-IP gets its own bucket concurrently.
+        for (let i = 0; i < 3; i++) {
+          heldE.push(await connectProxy(srv.sUrl,
+            { 'x-real-ip': '203.0.113.50', 'x-forwarded-for': `198.51.100.${21 + i}` }, `p1-b-${i}`));
+        }
+        check('p1: same X-Real-IP shares bucket despite rotating XFF (4th rejected)',
+          await connectRejected(srv.sUrl, { 'x-real-ip': '203.0.113.50', 'x-forwarded-for': '198.51.100.29' }, 'p1-b-3'));
+        const distinctReal = await connectProxy(srv.sUrl,
+          { 'x-real-ip': '203.0.113.51', 'x-forwarded-for': '198.51.100.21' }, 'p1-b-distinct');
+        check('p1: distinct X-Real-IP gets its own bucket (concurrent connect ok)', !!distinctReal);
+        distinctReal.disconnect();
+        await dropAll(heldE);
+
+        // Missing headers → socket remote address identity; garbage
+        // forwarded values are invalid and must fall back to it too.
+        for (let i = 0; i < 3; i++) heldE.push(await connectProxy(srv.sUrl, {}, `p1-c-${i}`));
+        check('p1: headerless sockets share the socket-address bucket (4th rejected)',
+          await connectRejected(srv.sUrl, {}, 'p1-c-3'));
+        check('p1: garbage X-Real-IP/XFF falls back to socket address (still rejected)',
+          await connectRejected(srv.sUrl, { 'x-real-ip': 'not-an-ip', 'x-forwarded-for': 'also-not-an-ip' }, 'p1-c-garbage'));
+        await dropAll(heldE);
+
+        // IPv6 rotation inside one /64 shares a bucket; another /64 is new.
+        const v6Same64 = ['2001:db8:1:2::1', '2001:db8:1:2:1::1', '2001:db8:1:2:ffff:ffff:ffff:ffff'];
+        for (let i = 0; i < v6Same64.length; i++) {
+          heldE.push(await connectProxy(srv.sUrl, { 'x-real-ip': v6Same64[i] }, `p1-d-${i}`));
+        }
+        check('p1: IPv6 addresses in the same /64 share one bucket (4th rejected)',
+          await connectRejected(srv.sUrl, { 'x-real-ip': '2001:db8:1:2::dead' }, 'p1-d-3'));
+        const other64 = await connectProxy(srv.sUrl, { 'x-real-ip': '2001:db8:1:3::1' }, 'p1-d-other');
+        check('p1: IPv6 in a different /64 gets its own bucket', !!other64);
+        other64.disconnect();
+        await dropAll(heldE);
+
+        // Publish bucket: rotating first-XFF (same last hop) must not reset
+        // the per-IP publish allowance; a distinct last hop has its own.
+        let pubOkCount = 0;
+        for (let i = 0; i < 3; i++) {
+          const s = await connectProxy(srv.sUrl, { 'x-forwarded-for': `198.51.100.${31 + i}, 203.0.113.200` }, 'p1-pub-owner');
+          const r = await emitResS6(s, 'publish-track', { track: { ...baseS6, id: `p1-pub-${i}-${stamp}`, name: `P1 Pub ${i}` } }, 'publish-result');
+          if (r?.ok === true) pubOkCount++;
+          s.disconnect();
+          await wait(250);
+        }
+        check('p1: 3 publishes accepted within per-IP publish budget (rotating first-XFF)', pubOkCount === 3, `ok=${pubOkCount}`);
+        const sOver = await connectProxy(srv.sUrl, { 'x-forwarded-for': '198.51.100.39, 203.0.113.200' }, 'p1-pub-owner');
+        const overPub = await emitResS6(sOver, 'publish-track', { track: { ...baseS6, id: `p1-pub-over-${stamp}`, name: 'P1 Over' } }, 'publish-result');
+        check('p1: rotating first-XFF does not reset the per-IP publish bucket',
+          overPub?.ok === false && /too fast/.test(String(overPub?.error ?? '')), JSON.stringify(overPub));
+        sOver.disconnect();
+        await wait(250);
+        const sFresh = await connectProxy(srv.sUrl, { 'x-forwarded-for': '198.51.100.31, 203.0.113.201' }, 'p1-pub-owner');
+        const freshPub = await emitResS6(sFresh, 'publish-track', { track: { ...baseS6, id: `p1-pub-fresh-${stamp}`, name: 'P1 Fresh' } }, 'publish-result');
+        check('p1: distinct last-XFF hop has its own publish bucket', freshPub?.ok === true, JSON.stringify(freshPub));
+        sFresh.disconnect();
+        await wait(400);
+
+        // Rejoin per-IP layer: 3 attempts on one socket exhaust the bucket;
+        // a fresh socket rotating its first XFF (same last hop) is still
+        // throttled, while a distinct identity is processed normally.
+        const rj1 = await connectProxy(srv.sUrl, { 'x-forwarded-for': '198.51.100.41, 203.0.113.210' }, 'p1-rejoin-owner');
+        let rjGeneric = 0;
+        for (let i = 0; i < 3; i++) if ((await rejoinErr(rj1)) === 'No room with that code.') rjGeneric++;
+        check('p1: first rejoin attempts processed (generic unknown-room error)', rjGeneric === 3, `generic=${rjGeneric}`);
+        rj1.disconnect();
+        await wait(400);
+        const rj2 = await connectProxy(srv.sUrl, { 'x-forwarded-for': '198.51.100.42, 203.0.113.210' }, 'p1-rejoin-owner-2');
+        const rjThrottled = await rejoinErr(rj2);
+        check('p1: per-IP rejoin limit blocks a fresh socket with rotating first-XFF',
+          rjThrottled !== null && /Rejoining too fast/.test(rjThrottled), String(rjThrottled));
+        rj2.disconnect();
+        await wait(250);
+        const rj3 = await connectProxy(srv.sUrl, { 'x-forwarded-for': '198.51.100.41, 203.0.113.211' }, 'p1-rejoin-owner-3');
+        const rjFresh = await rejoinErr(rj3);
+        check('p1: distinct last-XFF identity is not rejoin-throttled', rjFresh === 'No room with that code.', String(rjFresh));
+        rj3.disconnect();
+      }
+    } finally {
+      await dropAll(heldE);
+      await killS6(srv.child);
+      rmSync(srv.dir, { recursive: true, force: true });
+    }
+  }
+
+  // Server F: APEX_TRUST_PROXY off — forwarded headers ignored entirely
+  // (all clients share the socket-address bucket), and the per-socket
+  // rejoin layer (10/min) throttles a looping socket even when the per-IP
+  // budget is large.
+  {
+    const srv = await spawnS6({
+      ADMIN_TOKEN: 'p1f-admin-token', APEX_TRUST_PROXY: '',
+      APEX_MAX_SOCKETS_PER_IP: '3', APEX_IP_REJOIN_PER_MIN: '1000',
+    });
+    check('p1 server F (untrusted proxy headers) starts', srv.up);
+    const heldF: Socket[] = [];
+    try {
+      if (srv.up) {
+        for (let i = 0; i < 3; i++) {
+          heldF.push(await connectProxy(srv.sUrl,
+            { 'x-real-ip': `203.0.113.${61 + i}`, 'x-forwarded-for': `198.51.100.${61 + i}` }, `p1-f-${i}`));
+        }
+        check('p1: without APEX_TRUST_PROXY, distinct forged headers still share the socket bucket (4th rejected)',
+          await connectRejected(srv.sUrl, { 'x-real-ip': '203.0.113.99', 'x-forwarded-for': '198.51.100.99' }, 'p1-f-3'));
+        await dropAll(heldF);
+
+        const rs = await connectProxy(srv.sUrl, {}, 'p1-f-rejoin');
+        let processed = 0;
+        for (let i = 0; i < 10; i++) if ((await rejoinErr(rs)) === 'No room with that code.') processed++;
+        const eleventh = await rejoinErr(rs);
+        check('p1: per-socket rejoin limit throttles the 11th attempt on one socket',
+          processed === 10 && eleventh !== null && /Rejoining too fast/.test(eleventh),
+          `processed=${processed} 11th=${String(eleventh)}`);
+        rs.disconnect();
+        await wait(400);
+        const rs2 = await connectProxy(srv.sUrl, {}, 'p1-f-rejoin-2');
+        const freshErr = await rejoinErr(rs2);
+        check('p1: fresh socket under the per-IP rejoin budget is processed (socket layer was binding)',
+          freshErr === 'No room with that code.', String(freshErr));
+        rs2.disconnect();
+      }
+    } finally {
+      await dropAll(heldF);
+      await killS6(srv.child);
+      rmSync(srv.dir, { recursive: true, force: true });
+    }
+  }
 }
 
 a.disconnect();

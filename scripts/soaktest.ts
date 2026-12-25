@@ -48,7 +48,7 @@ const child = spawn(join(root, 'node_modules', '.bin', 'tsx'), [join(root, 'serv
     APEX_MAX_TRACKS: String(CAPS.APPROVED), APEX_MAX_TRACKS_TOTAL: String(CAPS.MAX_TRACKS_TOTAL),
     APEX_MAX_TRACKS_PER_OWNER: '1000',
     APEX_IP_PUBLISH_PER_MIN: '10000', APEX_IP_ROOM_PER_MIN: '10000',
-    APEX_IP_REPORT_PER_MIN: '10000', APEX_IP_RATE_PER_MIN: '10000',
+    APEX_IP_REPORT_PER_MIN: '10000', APEX_IP_RATE_PER_MIN: '10000', APEX_IP_REJOIN_PER_MIN: '10000',
   },
 });
 const sockets: Socket[] = [];
@@ -175,6 +175,62 @@ try {
   check('server healthy after reconnect storm, no leaked rooms/sockets',
     afterStorm.ok && afterStorm.rooms === 0, `rooms=${afterStorm.rooms}`);
   check('no orphaned temp files after storm', !readdirSync(dataDir).some((f) => f.includes('.tmp-')));
+
+  // ── Phase 4: spoofed rotating first-XFF must not reset socket slots ──
+  // Separate throwaway server with APEX_TRUST_PROXY=1 (as deployed behind
+  // nginx) and a small per-IP socket cap: clients rotate the attacker-
+  // controlled first XFF hop while the proxy-appended last hop stays the
+  // same, so all of them share one bucket and the cap still holds.
+  console.log('\n-- phase 4: spoofed XFF identity (trust-proxy) --');
+  {
+    let port2 = 20000 + Math.floor(Math.random() * 20000);
+    while (port2 === port) port2++;
+    const url2 = `http://127.0.0.1:${port2}`;
+    const dataDir2 = mkdtempSync(join(tmpdir(), 'apexslots-soak-proxy-'));
+    const child2 = spawn(join(root, 'node_modules', '.bin', 'tsx'), [join(root, 'server', 'server.ts')], {
+      cwd: root, stdio: 'ignore',
+      env: {
+        ...process.env, PORT: String(port2), APEX_DATA_DIR: dataDir2, ADMIN_TOKEN: ADMIN,
+        APEX_TRUST_PROXY: '1', APEX_MAX_SOCKETS_PER_IP: '3',
+      },
+    });
+    const connectProxy2 = (headers: Record<string, string>, ownerId: string): Promise<Socket> => new Promise((resolve, reject) => {
+      const s = io(url2, { transports: ['websocket'], timeout: 6000, auth: { ownerId }, extraHeaders: headers });
+      s.on('connect', () => resolve(s));
+      s.on('connect_error', reject);
+      setTimeout(() => reject(new Error('proxy connect timeout')), 8000);
+    });
+    const held2: Socket[] = [];
+    try {
+      let up2 = false;
+      for (let i = 0; i < 60 && !up2; i++) {
+        try { up2 = (await fetch(new URL('/health', url2))).ok; } catch { /* not up yet */ }
+        if (!up2) await wait(250);
+      }
+      check('soak proxy-identity server (APEX_TRUST_PROXY) starts', up2);
+      if (up2) {
+        for (let i = 0; i < 3; i++) {
+          held2.push(await connectProxy2({ 'x-forwarded-for': `198.51.100.${71 + i}, 203.0.113.7` }, `soak-proxy-${i}`));
+        }
+        let fourthRejected = false;
+        try {
+          const s4 = await connectProxy2({ 'x-forwarded-for': '198.51.100.79, 203.0.113.7' }, 'soak-proxy-3');
+          s4.disconnect();
+        } catch { fourthRejected = true; }
+        check('rotating spoofed first-XFF does not reset socket slots (same last hop, 4th rejected)', fourthRejected);
+        const distinct = await connectProxy2({ 'x-forwarded-for': '198.51.100.71, 203.0.113.8' }, 'soak-proxy-distinct');
+        check('distinct last-XFF hop gets its own socket bucket', !!distinct);
+        distinct.disconnect();
+      }
+    } finally {
+      for (const s of held2) { try { s.disconnect(); } catch { /* gone */ } }
+      try { child2.kill('SIGTERM'); } catch { /* gone */ }
+      await wait(800);
+      try { if (child2.exitCode === null) child2.kill('SIGKILL'); } catch { /* gone */ }
+      rmSync(dataDir2, { recursive: true, force: true });
+    }
+  }
+  check('main soak server healthy after proxy-identity phase', await healthy());
 
   // Final publish is in-flight inside the 250 ms debounce when cleanup()
   // SIGTERMs the server — the shutdown flush must still persist it. Free
