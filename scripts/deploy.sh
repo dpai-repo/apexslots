@@ -332,17 +332,42 @@ srv_data_dir() { # $1 = pid → the data dir that server process owns
     printf '%s' "$REPO_DIR/server-data"
   fi
 }
+apex_exe_of() { # $1 = pid → basename of argv0 (NUL-aware), empty if gone
+  local a0=""
+  if [ -r "/proc/$1/cmdline" ]; then
+    a0="$(tr '\0' '\n' < "/proc/$1/cmdline" 2>/dev/null | head -1 || true)"
+  else
+    a0="$(ps -p "$1" -o args= 2>/dev/null | awk '{print $1; exit}' || true)"
+  fi
+  printf '%s' "${a0##*/}"
+}
 apex_pid_kind() { # $1 = pid → "server" | "wrapper" | "" — identity check before ANY kill
-  local pid="$1" cl cwd
+  local pid="$1" cl cwd exe
   case "$pid" in ''|*[!0-9]*) return 0;; esac
   cl="$(cmdline_of "$pid")"
   [ -n "$cl" ] || return 0
-  case "$cl" in *"$REPO_DIR/server/server.ts"*) echo server; return 0;; esac
+  exe="$(apex_exe_of "$pid")"
+  # Phase 8D: "server" requires a node/tsx EXECUTABLE prefix — a process that
+  # merely carries the script path (less/grep/tail/sleep …/server.ts) is NOT
+  # the server and must never be SIGTERMed.
+  case "$exe" in
+    node|nodejs|tsx)
+      case "$cl" in *"$REPO_DIR/server/server.ts"*) echo server; return 0;; esac
+      cwd="$(readlink "/proc/$pid/cwd" 2>/dev/null || true)"
+      if [ "$cwd" = "$REPO_DIR" ]; then
+        case "$cl" in *server/server.ts*) echo server; return 0;; esac
+      fi
+      ;;
+  esac
+  # Legacy npm/tsx launcher (pre-Phase-4 pidfile): cwd in the repo AND a
+  # launcher executable AND an npm/tsx command line — not an arbitrary process
+  # that happens to mention npm/tsx.
   cwd="$(readlink "/proc/$pid/cwd" 2>/dev/null || true)"
   if [ "$cwd" = "$REPO_DIR" ]; then
-    case "$cl" in
-      *server/server.ts*) echo server; return 0;;
-      *npm*|*tsx*) echo wrapper; return 0;; # legacy npm/tsx launcher (pre-Phase-4 pidfile)
+    case "$exe" in
+      npm|tsx|sh|bash|dash|node|nodejs)
+        case "$cl" in *npm*|*tsx*) echo wrapper; return 0;; esac
+        ;;
     esac
   fi
   return 0
@@ -353,20 +378,19 @@ orphan_server_pids() { # $1 = data dir — REAL apexslots server processes for T
     for p in /proc/[0-9]*; do
       pid="${p#/proc/}"
       cl="$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null)" || continue
-      case "$cl" in
-        *"$REPO_DIR/server/server.ts"*) ;;
-        *server/server.ts*) [ "$(readlink "$p/cwd" 2>/dev/null || true)" = "$REPO_DIR" ] || continue;;
-        *) continue;;
-      esac
+      case "$cl" in *server/server.ts*) ;; *) continue;; esac # cheap pre-filter
+      # Phase 8D: identity-verified — only a node/tsx-executable server process
+      # qualifies; a less/tail/sleep carrying the path is NOT swept.
+      [ "$(apex_pid_kind "$pid")" = "server" ] || continue
       # Scope to the data dir being redeployed: never touch a different
       # instance (e.g. another APEX_DATA_DIR on the same host).
       if [ "$(srv_data_dir "$pid")" = "$want" ]; then out="$out $pid"; fi
     done
   elif command -v ps >/dev/null 2>&1; then
-    # No /proc (e.g. macOS dev host): match the absolute script path; skip the
-    # awk filter itself (its -v argument carries the pattern). Environ is not
-    # readable here, so the data-dir scoping falls back to the script match.
-    out="$(ps -eo pid=,args= | awk -v pat="$REPO_DIR/server/server.ts" '$2 != "awk" && index($0, pat) { print $1 }' || true)"
+    # No /proc (e.g. macOS dev host): match the absolute script path AND a
+    # node/tsx executable prefix; the awk filter itself (exe=awk) is excluded.
+    # Environ is not readable here, so data-dir scoping falls back to the match.
+    out="$(ps -eo pid=,args= | awk -v pat="$REPO_DIR/server/server.ts" '{ exe=$2; sub(/.*\//,"",exe); if (exe ~ /^(node|nodejs|tsx)$/ && index($0, pat)) print $1 }' || true)"
   fi
   printf '%s' "$out"
 }

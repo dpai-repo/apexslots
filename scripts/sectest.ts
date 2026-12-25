@@ -2800,6 +2800,95 @@ check('host rematch resets room to lobby', !!fLobby && fLobby.code === finCreate
       rmSync(srv.dir, { recursive: true, force: true });
     }
   }
+
+  // D) deploy.sh pid identity (Phase 8D): apex_pid_kind requires a node/tsx
+  //    executable prefix — a sleep/less/tail carrying the script path is NOT
+  //    "server" and is never SIGTERMed (pidfile path AND orphan sweep).
+  {
+    const bashKind = (pid: number): Promise<string> => new Promise((resolve) => {
+      const b = spawn('bash', ['-c', 'p="$1"; set --; source scripts/deploy.sh; apex_pid_kind "$p"', 'bash', String(pid)],
+        { cwd: rootP8, stdio: ['ignore', 'pipe', 'pipe'] });
+      let out = '';
+      b.stdout?.on('data', (d: Buffer) => { out += d.toString(); });
+      b.stderr?.on('data', (d: Buffer) => { out += d.toString(); });
+      const t = setTimeout(() => { try { b.kill('SIGKILL'); } catch { /* gone */ } resolve('TIMEOUT'); }, 20000);
+      b.once('exit', () => { clearTimeout(t); resolve(out.trim()); });
+    });
+    const bashStop = (pidfile: string, dataDir: string): Promise<{ code: number | null; out: string }> => new Promise((resolve) => {
+      const b = spawn('bash', ['-c', 'pf="$1"; dd="$2"; set --; source scripts/deploy.sh; stop_nohup_predecessor "$pf" "$dd"', 'bash', pidfile, dataDir],
+        { cwd: rootP8, stdio: ['ignore', 'pipe', 'pipe'] });
+      let out = '';
+      b.stdout?.on('data', (d: Buffer) => { out += d.toString(); });
+      b.stderr?.on('data', (d: Buffer) => { out += d.toString(); });
+      const t = setTimeout(() => { try { b.kill('SIGKILL'); } catch { /* gone */ } resolve({ code: null, out }); }, 30000);
+      b.once('exit', (code) => { clearTimeout(t); resolve({ code, out }); });
+    });
+    const pidAlive = (pid: number): boolean => { try { process.kill(pid, 0); return true; } catch { return false; } };
+    const scriptPath = join(rootP8, 'server', 'server.ts');
+
+    const srv = await spawnP8();
+    check('p8 server D (pid identity) starts', srv.up);
+    // A non-server process CARRYING the script path (tail -f), scoped to the
+    // same data dir so the old substring sweep would have matched it.
+    const carrier = spawn('tail', ['-f', '/dev/null', scriptPath],
+      { cwd: rootP8, env: { ...process.env, APEX_DATA_DIR: srv.dir }, stdio: 'ignore' });
+    const sleeper = spawn('sleep', ['60'], { cwd: rootP8, stdio: 'ignore' });
+    const legacyDir = mkdtempSync(join(tmpdir(), 'apexslots-p8-legacy-'));
+    const legacyPidfile = join(legacyDir, 'apexslots.pid');
+    try {
+      if (srv.up) {
+        const realPid = Number.parseInt(readFileSync(join(srv.dir, 'server.pid'), 'utf8').trim(), 10);
+        check('p8 D: apex_pid_kind classifies the REAL server as "server"', (await bashKind(realPid)) === 'server', `pid=${realPid}`);
+        check('p8 D: a sleep (no script path) is NOT "server"', (await bashKind(sleeper.pid!)) === '', `pid=${sleeper.pid}`);
+        check('p8 D: a tail CARRYING the script path is NOT "server" (executable prefix required)',
+          (await bashKind(carrier.pid!)) === '', `pid=${carrier.pid}`);
+
+        // Pidfile path: legacy pidfile points at the path-carrying tail (pid
+        // reuse). It must be left alone; the real server stops via server.pid.
+        writeFileSync(legacyPidfile, `${carrier.pid}\n`);
+        const res = await bashStop(legacyPidfile, srv.dir);
+        await wait(400);
+        check('p8 D: redeploy stops the REAL server via server.pid', !pidAlive(realPid), `code=${res.code} out=${res.out.slice(-200)}`);
+        check('p8 D: path-carrying non-server in the legacy pidfile is NOT killed', pidAlive(carrier.pid!), `pid=${carrier.pid}`);
+      }
+    } finally {
+      try { carrier.kill('SIGKILL'); } catch { /* gone */ }
+      try { sleeper.kill('SIGKILL'); } catch { /* gone */ }
+      await killP8(srv.child);
+      rmSync(srv.dir, { recursive: true, force: true });
+      rmSync(legacyDir, { recursive: true, force: true });
+    }
+
+    // Orphan-sweep path: no server.pid (pre-Phase-4), legacy pidfile records a
+    // DEAD wrapper. The sweep must stop the real orphan server but NOT the
+    // path-carrying tail scoped to the same data dir.
+    {
+      const srv2 = await spawnP8();
+      const carrier2 = spawn('tail', ['-f', '/dev/null', scriptPath],
+        { cwd: rootP8, env: { ...process.env, APEX_DATA_DIR: srv2.dir }, stdio: 'ignore' });
+      const legacyDir2 = mkdtempSync(join(tmpdir(), 'apexslots-p8-legacy2-'));
+      const legacyPidfile2 = join(legacyDir2, 'apexslots.pid');
+      try {
+        if (srv2.up) {
+          const realPid2 = Number.parseInt(readFileSync(join(srv2.dir, 'server.pid'), 'utf8').trim(), 10);
+          srv2.child.kill('SIGKILL'); // kill the WRAPPER only — the server child survives
+          await wait(500);
+          check('p8 D: wrapper SIGKILL orphans the real server (still alive)', pidAlive(realPid2));
+          rmSync(join(srv2.dir, 'server.pid')); // pre-Phase-4: no server.pid
+          writeFileSync(legacyPidfile2, `${srv2.child.pid}\n`); // legacy records the dead wrapper
+          const res2 = await bashStop(legacyPidfile2, srv2.dir);
+          await wait(400);
+          check('p8 D: orphan sweep stops the real server', !pidAlive(realPid2), `code=${res2.code} out=${res2.out.slice(-200)}`);
+          check('p8 D: orphan sweep does NOT kill the path-carrying non-server', pidAlive(carrier2.pid!), `pid=${carrier2.pid}`);
+        }
+      } finally {
+        try { carrier2.kill('SIGKILL'); } catch { /* gone */ }
+        await killP8(srv2.child);
+        rmSync(srv2.dir, { recursive: true, force: true });
+        rmSync(legacyDir2, { recursive: true, force: true });
+      }
+    }
+  }
 }
 
 a.disconnect();
