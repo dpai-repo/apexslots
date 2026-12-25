@@ -335,7 +335,18 @@ export default function GameCanvas(props: Props) {
       rejoinFailed = false;
       connectionError = null;
       connectionState = 'reconnecting';
-      p.socket.emit('rejoin-room', { code: p.roomCode, spectator: !!p.spectator });
+      // Phase 6: send the seat discriminator so a multi-seat owner resumes the
+      // INTENDED car, not the first disconnected owned seat. `slot` is stable
+      // across rematches; `carId` is only attached while the race is live —
+      // after a finish it may be stale (a rematch assigns fresh carIds), and
+      // resuming by slot alone lets a post-rematch rejoin land in the new race.
+      const rejoinPayload: { code: string; spectator: boolean; slot?: number; carId?: string } = { code: p.roomCode, spectator: !!p.spectator };
+      if (!p.spectator) {
+        rejoinPayload.slot = p.playerIndex;
+        const intendedCarId = p.serverCarIds?.[p.playerIndex];
+        if (!serverFinished && intendedCarId) rejoinPayload.carId = intendedCarId;
+      }
+      p.socket.emit('rejoin-room', rejoinPayload);
       clearRejoinTimer();
       rejoinTimer = setTimeout(() => {
         rejoinTimer = null;

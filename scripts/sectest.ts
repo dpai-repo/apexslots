@@ -1875,6 +1875,7 @@ check('host rematch resets room to lobby', !!fLobby && fLobby.code === finCreate
 // ── Phase 6: online protocol security & edges ──
 // A) SECURITY-1 join-room resume throttle (isolated servers, tiny caps).
 // B) spectating-tab no-kick + pure spectator keeps channel.
+// C) multi-seat rejoin discriminator resumes the intended car.
 {
   const rootP6 = join(dirname(fileURLToPath(import.meta.url)), '..');
   const spawnP6 = async (extra: Record<string, string>) => {
@@ -2058,6 +2059,42 @@ check('host rematch resets room to lobby', !!fLobby && fLobby.code === finCreate
       specRej?.spectating === true && specRej?.mySlot === -1 && specSnaps > 0 && !driverDropped && driver.connected,
       JSON.stringify({ specRej, specSnaps, driverDropped }));
     driver.disconnect(); spec.disconnect();
+    await wait(200);
+  }
+
+  // C) Multi-seat discriminator: with both owned seats disconnected, the
+  //    intended slot/carId resumes the RIGHT car (not the first); an
+  //    unmatched discriminator is rejected visibly.
+  {
+    const OWNER = 'p6c-multiseat';
+    const s0 = await connect(OWNER);
+    s0.emit('create-room', { name: 'P6Multi', levels: [2, 2, 2, 2], laps: 2 });
+    const mc = await once(s0, 'room-created') as { code: string } | null;
+    const s1 = await connect(OWNER);
+    const s1jP = once(s1, 'room-joined', 4000);
+    s1.emit('join-room', { code: mc!.code, name: 'P6Second', levels: [2, 2, 2, 2] });
+    await s1jP;
+    const msP = once(s0, 'race-start', 6000);
+    s0.emit('start-race');
+    const ms = await msP as { carIds: string[] } | null;
+    const car0 = ms?.carIds[0], car1 = ms?.carIds[1];
+    check('p6 C: multi-seat owner has two distinct cars', !!car0 && !!car1 && car0 !== car1, JSON.stringify(ms?.carIds));
+    s0.disconnect(); s1.disconnect(); // BOTH seats become resumable
+    await wait(500);
+    const back = await connect(OWNER);
+    const backRejP = once(back, 'room-rejoined', 5000);
+    back.emit('rejoin-room', { code: mc!.code, slot: 1, carId: car1 });
+    const backRej = await backRejP as { mySlot: number; myCarId: string } | null;
+    check('p6 C: discriminator resumes the INTENDED seat (slot 1 / car1), not the first',
+      backRej?.mySlot === 1 && backRej?.myCarId === car1, JSON.stringify(backRej));
+    const wrong = await connect(OWNER);
+    const wrongErrP = once(wrong, 'error-msg', 3000);
+    const wrongRejP = once(wrong, 'room-rejoined', 1200);
+    wrong.emit('rejoin-room', { code: mc!.code, slot: 0, carId: car1 }); // slot 0 owns car0, not car1
+    const [wErr, wRej] = await Promise.all([wrongErrP, wrongRejP]);
+    check('p6 C: unmatched discriminator rejected visibly (no binding/ack)',
+      typeof wErr === 'string' && /not yours to resume/.test(wErr) && wRej === null, JSON.stringify([wErr, wRej]));
+    back.disconnect(); wrong.disconnect();
     await wait(200);
   }
 }

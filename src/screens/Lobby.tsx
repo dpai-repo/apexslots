@@ -60,6 +60,9 @@ export default function Lobby(props: Props) {
   // this tab is WATCHING, not driving — a spectator rejoin must never
   // live-take-over the same owner's driving tab.
   const spectatingRef = useRef(false);
+  // Phase 6: our seat slot mirror for the reconnect rejoin discriminator, so a
+  // multi-seat owner resumes the intended seat (server validates slot/carId).
+  const mySlotRef = useRef<number | null>(null);
 
   useEffect(() => {
     const socket = props.existingSocket ?? io(SOCKET_URL, { transports: ['websocket', 'polling'], timeout: 6000, auth: { ownerId: props.save.ownerId, adminToken: props.save.adminToken || undefined } });
@@ -81,7 +84,12 @@ export default function Lobby(props: Props) {
       // Skipped once a race has started — GameCanvas owns rejoin from there.
       // Phase 6: a spectating tab flags spectator:true so the server keeps it
       // on the gantry and never kicks the same owner's driving tab.
-      if (codeRef.current && !startedRef.current) socket.emit('rejoin-room', { code: codeRef.current, spectator: spectatingRef.current });
+      if (codeRef.current && !startedRef.current) {
+        const rejoinPayload: { code: string; spectator: boolean; slot?: number } = { code: codeRef.current, spectator: spectatingRef.current };
+        // Phase 6: a seated (non-spectator) lobby tab resumes its intended slot.
+        if (!spectatingRef.current && mySlotRef.current !== null) rejoinPayload.slot = mySlotRef.current;
+        socket.emit('rejoin-room', rejoinPayload);
+      }
     };
     const onConnectError = () => setStatus('offline');
     const onDisconnect = () => { if (!startedRef.current) setStatus('offline'); };
@@ -110,6 +118,7 @@ export default function Lobby(props: Props) {
       setLaps(data.laps);
       setWeather(data.weather);
       const me = data.seats.find((s) => s.you);
+      mySlotRef.current = me ? me.slot : null;
       if (me) setMyReady(me.ready);
     };
     socket.on('lobby', onLobby);
