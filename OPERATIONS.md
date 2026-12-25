@@ -74,6 +74,7 @@ the old one no longer does. Set **`adminToken`**, never `ownerId`
 
 | Date (UTC) | Host | L1 metadata | L2 new admin | L2 old rejected | ownerId intact | Operator |
 |---|---|---|---|---|---|---|
+| 2026-12-25 | turbo.trans.am | pass | pass | pass | yes | d0gZpAw |
 | _yyyy-mm-dd_ | _hostname_ | pass/fail | pass/fail | pass/fail | yes/no | _name_ |
 
 ---
