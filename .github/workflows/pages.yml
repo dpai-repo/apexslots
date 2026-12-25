@@ -3,7 +3,12 @@ name: Deploy to GitHub Pages
 on:
   push:
     branches: [main]
+  pull_request:
   workflow_dispatch:
+  schedule:
+    # Nightly full two-client socktest (UTC). Kept off the push/PR gate because
+    # it is a ~240 s race; dispatch still runs it on demand.
+    - cron: '0 3 * * *'
 
 permissions:
   contents: read
@@ -11,12 +16,15 @@ permissions:
   id-token: write
 
 concurrency:
-  group: pages
-  cancel-in-progress: false
+  # Per-ref group: serialise main deploys, but let superseded PR runs cancel.
+  group: pages-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -31,44 +39,16 @@ jobs:
           # multiplayer (repo variable, e.g. https://apexslots-server.example.com).
           # Leave unset to serve the single-player game only.
           VITE_SOCKET_URL: ${{ vars.VITE_SOCKET_URL }}
+      # Pages artefact only matters when we actually deploy (push/dispatch).
       - uses: actions/configure-pages@v5
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
       - uses: actions/upload-pages-artifact@v3
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
         with:
           path: dist
 
   server-tests:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version-file: .nvmrc
-          cache: npm
-      - run: npm ci
-      - name: Start server
-        run: |
-          nohup npm run server > server.log 2>&1 &
-          echo $! > server.pid
-      - name: Wait for /health
-        run: |
-          for i in $(seq 1 30); do
-            if curl -fs http://127.0.0.1:3001/health; then exit 0; fi
-            sleep 1
-          done
-          echo "Server did not become healthy:"
-          cat server.log
-          exit 1
-      - run: npm run test:server
-      - if: always()
-        name: Teardown server
-        run: |
-          pkill -f "[s]erver/server.ts" || true
-          cat server.log || true
-
-  # Full two-client race (scripts/socktest.ts, ~240 s): manual dispatch only,
-  # never in the push/PR gate.
-  socktest:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -81,10 +61,66 @@ jobs:
       - name: Start server
         run: |
           nohup npm run server > server.log 2>&1 &
-          echo $! > server.pid
       - name: Wait for /health
         run: |
-          for i in $(seq 1 30); do
+          for _ in $(seq 1 30); do
+            if curl -fs http://127.0.0.1:3001/health; then exit 0; fi
+            sleep 1
+          done
+          echo "Server did not become healthy:"
+          cat server.log
+          exit 1
+      - run: npm run test:server
+      - if: always()
+        name: Teardown server
+        run: |
+          # Kill the REAL server via the pidfile it writes (server-data/server.pid).
+          # npm/tsx wrappers spawn children, so a wrapper pid or pkill pattern may
+          # not reach the process that flushes on SIGTERM (Phase 4).
+          if [ -f server-data/server.pid ]; then
+            pid="$(cat server-data/server.pid 2>/dev/null || true)"
+            if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+              kill "$pid" 2>/dev/null || true
+              for _ in $(seq 1 20); do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
+              kill -9 "$pid" 2>/dev/null || true
+            fi
+          fi
+          cat server.log || true
+
+  # Soak / abuse test: self-spawns a throwaway server (temp data dir), so no
+  # separate start/teardown is needed. Non-gating for the Pages deploy.
+  soak:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - run: npm run test:soak
+
+  # Full two-client race (scripts/socktest.ts, ~240 s): nightly schedule + manual
+  # dispatch only, never in the push/PR gate and never gating the deploy.
+  socktest:
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - name: Start server
+        run: |
+          nohup npm run server > server.log 2>&1 &
+      - name: Wait for /health
+        run: |
+          for _ in $(seq 1 30); do
             if curl -fs http://127.0.0.1:3001/health; then exit 0; fi
             sleep 1
           done
@@ -95,12 +131,25 @@ jobs:
       - if: always()
         name: Teardown server
         run: |
-          pkill -f "[s]erver/server.ts" || true
+          # Same pidfile-based teardown as server-tests (real server pid).
+          if [ -f server-data/server.pid ]; then
+            pid="$(cat server-data/server.pid 2>/dev/null || true)"
+            if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+              kill "$pid" 2>/dev/null || true
+              for _ in $(seq 1 20); do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
+              kill -9 "$pid" 2>/dev/null || true
+            fi
+          fi
           cat server.log || true
 
   deploy:
-    needs: build
+    # Gate the Pages deploy on BOTH the sim/build job and the server tests.
+    # socktest and soak are deliberately non-gating. Only deploy on push to main
+    # or manual dispatch — never on a PR or the nightly schedule.
+    needs: [build, server-tests]
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}

@@ -335,9 +335,13 @@ export function walkSequence(def: TrackDefinition): SequenceWalk {
       let rvx = px - cx, rvy = py - cy;
       for (let i = points.length === 0 ? 0 : 1; i <= steps; i++) {
         const [rx, ry] = rotCW(rvx, rvy, sgn * ang * (i / steps));
-        // Curved chicane: radial wiggle with a smooth envelope, vanishing at both ends.
+        // Curved chicane: radial wiggle with a smooth envelope, vanishing at both
+        // ends. The envelope sin(2πt)·sin(πt) is antisymmetric about the midpoint,
+        // so it is scaled by sgn (the bend sign): reverseTrack flips dir for curves,
+        // which flips sgn, which cancels the envelope's t→1−t sign flip — letting the
+        // reversed walk retrace the same centreline. Without sgn the wiggle mirrors.
         const t = i / steps;
-        const off = entry.swayAmp ? Math.sin(t * Math.PI * 2) * Math.sin(t * Math.PI) * entry.swayAmp * 1.45 : 0;
+        const off = entry.swayAmp ? sgn * Math.sin(t * Math.PI * 2) * Math.sin(t * Math.PI) * entry.swayAmp * 1.45 : 0;
         const rl = Math.hypot(rx, ry) || 1;
         const rr = R + off;
         push(cx + (rx / rl) * rr, cy + (ry / rl) * rr, level, entry, piece.id, flex.adj[pi] ?? 0);
@@ -558,6 +562,10 @@ export interface Crossing {
  * latency. Crossings exactly at a shared vertex (t/u = 0 or 1) count and
  * are deduped by location, so a vertex crossing reported by up to four
  * segment pairs appears once.
+ *
+ * For long polylines a uniform-grid broadphase on segment bounding boxes
+ * prunes the O(n²) pair scan to nearby candidates only (disjoint boxes cannot
+ * intersect); results and their order are identical to the full scan.
  */
 export function findCrossings(points: ControlPoint[], step = 2): Crossing[] {
   const out: Crossing[] = [];
@@ -579,29 +587,85 @@ export function findCrossings(points: ControlPoint[], step = 2): Crossing[] {
       levelB: (c.y + (d.y - c.y) * u) / LEVEL_HEIGHT,
     };
   };
-  for (let i = 0; i < n; i++) {
+  // Test one candidate segment pair and record a crossing. Identical semantics
+  // to the original full scan: skip the closing joint, skip cyclically-adjacent
+  // vertex touches, dedupe by location.
+  const tryPair = (i: number, j: number) => {
+    if (i === 0 && j === n - 1) return; // the closing joint itself
     const ia = idxs[i], ib = idxs[(i + 1) % n];
-    const a = points[ia], b = points[ib];
-    for (let j = i + 2; j < n; j++) {
-      if (i === 0 && j === n - 1) continue;
-      const ja = idxs[j], jb = idxs[(j + 1) % n];
-      const hit = intersect(a, b, points[ja], points[jb]);
-      if (hit) {
-        // Both-endpoint touch at cyclically adjacent sampled vertices is the
-        // loop meeting itself at the closing point, not a crossing.
-        const endA = hit.t <= 1e-9 ? i : hit.t >= 1 - 1e-9 ? (i + 1) % n : -1;
-        const endB = hit.u <= 1e-9 ? j : hit.u >= 1 - 1e-9 ? (j + 1) % n : -1;
-        if (endA >= 0 && endB >= 0) {
-          const dd = Math.abs(endA - endB);
-          if (Math.min(dd, n - dd) <= 1) continue;
-        }
-        if (out.some((c) => Math.hypot(c.x - hit.x, c.z - hit.z) <= 1e-6)) continue; // vertex dedupe
-        const clearance = Math.abs(hit.levelA - hit.levelB);
-        out.push({
-          x: hit.x, z: hit.z, levelA: hit.levelA, levelB: hit.levelB,
-          clearance, bridged: clearance >= 0.5, indexA: ia, indexB: ja,
-        });
-      }
+    const ja = idxs[j], jb = idxs[(j + 1) % n];
+    const hit = intersect(points[ia], points[ib], points[ja], points[jb]);
+    if (!hit) return;
+    // Both-endpoint touch at cyclically adjacent sampled vertices is the
+    // loop meeting itself at the closing point, not a crossing.
+    const endA = hit.t <= 1e-9 ? i : hit.t >= 1 - 1e-9 ? (i + 1) % n : -1;
+    const endB = hit.u <= 1e-9 ? j : hit.u >= 1 - 1e-9 ? (j + 1) % n : -1;
+    if (endA >= 0 && endB >= 0) {
+      const dd = Math.abs(endA - endB);
+      if (Math.min(dd, n - dd) <= 1) return;
+    }
+    if (out.some((c) => Math.hypot(c.x - hit.x, c.z - hit.z) <= 1e-6)) return; // vertex dedupe
+    const clearance = Math.abs(hit.levelA - hit.levelB);
+    out.push({
+      x: hit.x, z: hit.z, levelA: hit.levelA, levelB: hit.levelB,
+      clearance, bridged: clearance >= 0.5, indexA: ia, indexB: ja,
+    });
+  };
+
+  // Small polylines: the full O(n²) scan is cheaper than building a grid.
+  if (n < 96) {
+    for (let i = 0; i < n; i++) for (let j = i + 2; j < n; j++) tryPair(i, j);
+    return out;
+  }
+
+  // Broadphase: bucket each segment's plan-view bounding box into a uniform
+  // grid and only test pairs whose boxes share a cell. Disjoint boxes cannot
+  // intersect, so this skips the vast majority of the n² pairs on long tracks
+  // (the step-1 validation gate on a 200-piece circuit) without changing which
+  // crossings are found. Candidates are sorted so output order matches the full
+  // scan exactly. Display crossings keep step=2; this only makes them cheaper.
+  const minX = new Float64Array(n), maxX = new Float64Array(n);
+  const minZ = new Float64Array(n), maxZ = new Float64Array(n);
+  let gMinX = Infinity, gMaxX = -Infinity, gMinZ = Infinity, gMaxZ = -Infinity, sumLen = 0;
+  for (let i = 0; i < n; i++) {
+    const a = points[idxs[i]], b = points[idxs[(i + 1) % n]];
+    minX[i] = Math.min(a.x, b.x); maxX[i] = Math.max(a.x, b.x);
+    minZ[i] = Math.min(a.z, b.z); maxZ[i] = Math.max(a.z, b.z);
+    gMinX = Math.min(gMinX, minX[i]); gMaxX = Math.max(gMaxX, maxX[i]);
+    gMinZ = Math.min(gMinZ, minZ[i]); gMaxZ = Math.max(gMaxZ, maxZ[i]);
+    sumLen += Math.hypot(b.x - a.x, b.z - a.z);
+  }
+  const cell = Math.max(2, (sumLen / n) * 4);
+  const cols = Math.max(1, Math.ceil((gMaxX - gMinX) / cell));
+  const rows = Math.max(1, Math.ceil((gMaxZ - gMinZ) / cell));
+  const colOf = (x: number) => Math.min(cols - 1, Math.max(0, Math.floor((x - gMinX) / cell)));
+  const rowOf = (z: number) => Math.min(rows - 1, Math.max(0, Math.floor((z - gMinZ) / cell)));
+  const c0 = new Int32Array(n), c1 = new Int32Array(n), r0 = new Int32Array(n), r1 = new Int32Array(n);
+  const grid = new Map<number, number[]>();
+  for (let i = 0; i < n; i++) {
+    c0[i] = colOf(minX[i]); c1[i] = colOf(maxX[i]);
+    r0[i] = rowOf(minZ[i]); r1[i] = rowOf(maxZ[i]);
+    for (let r = r0[i]; r <= r1[i]; r++) for (let c = c0[i]; c <= c1[i]; c++) {
+      const key = r * cols + c;
+      const bucket = grid.get(key);
+      if (bucket) bucket.push(i); else grid.set(key, [i]);
+    }
+  }
+  const cand: number[] = [];
+  for (let i = 0; i < n; i++) {
+    cand.length = 0;
+    for (let r = r0[i]; r <= r1[i]; r++) for (let c = c0[i]; c <= c1[i]; c++) {
+      const bucket = grid.get(r * cols + c);
+      if (!bucket) continue;
+      for (const j of bucket) if (j >= i + 2) cand.push(j);
+    }
+    cand.sort((a, b) => a - b);
+    let prev = -1;
+    for (const j of cand) {
+      if (j === prev) continue;
+      prev = j;
+      if (maxX[i] < minX[j] || maxX[j] < minX[i] || maxZ[i] < minZ[j] || maxZ[j] < minZ[i]) continue;
+      tryPair(i, j);
     }
   }
   return out;
@@ -790,7 +854,14 @@ export function reverseTrack(def: TrackDefinition): TrackDefinition {
     let kind = p.kind;
     if (kind === 'ramp-up') kind = 'ramp-down';
     else if (kind === 'ramp-down') kind = 'ramp-up';
-    const dir: TurnDir = (isCurve(p) || entry.sway || entry.bulge)
+    // Curves and the single-hump bulge must flip bend direction to retrace the
+    // same centreline when run backwards. The S-bend sway pieces (side-swipe /
+    // chicane-short) must NOT: their lateral envelope sin(2πt)·sin(πt) is
+    // antisymmetric about the piece midpoint, so reversing the heading already
+    // mirrors the lateral axis and the envelope supplies the second sign flip —
+    // together they retrace. Flipping dir as well would mirror the S instead of
+    // retracing it (the pre-Phase-5 behaviour, which the retrace test excluded).
+    const dir: TurnDir = (isCurve(p) || entry.bulge)
       ? (p.dir === 'L' ? 'R' : 'L')
       : p.dir;
     return { ...p, kind, dir };

@@ -1232,17 +1232,66 @@ for (const t of [...officialTracks(), ...templateTracks()]) {
     check('findCrossings(step=1) finds crossing at (5,0) that step=2 chords skip',
       near(step1, 5, 0, 1e-6) >= 1 && near(step2, 5, 0, 1e-6) === 0,
       `step1=${step1.length} step2=${step2.length} step1at=${JSON.stringify(step1.filter((c) => Math.hypot(c.x - 5, c.z) < 2).map((c) => [c.x, c.z]))}`);
+
+    // Broadphase path (n >= 96 sampled segments): on long polylines the grid
+    // prunes the O(n²) scan but must return exactly the full scan's crossings,
+    // in the same order. Lock it against an inline naive reference on a large
+    // clean loop and a large self-crossing loop, at both step=1 and step=2.
+    const naiveCrossings = (pts: ControlPoint[], step: number) => {
+      const out: Array<{ x: number; z: number; indexA: number; indexB: number }> = [];
+      if (pts.length < 8) return out;
+      const idxs: number[] = []; for (let i = 0; i < pts.length; i += step) idxs.push(i);
+      const n = idxs.length;
+      for (let i = 0; i < n; i++) {
+        const a = pts[idxs[i]], b = pts[idxs[(i + 1) % n]];
+        for (let j = i + 2; j < n; j++) {
+          if (i === 0 && j === n - 1) continue;
+          const c = pts[idxs[j]], d = pts[idxs[(j + 1) % n]];
+          const rX = b.x - a.x, rZ = b.z - a.z, sX = d.x - c.x, sZ = d.z - c.z;
+          const den = rX * sZ - rZ * sX; if (Math.abs(den) < 1e-9) continue;
+          const t = ((c.x - a.x) * sZ - (c.z - a.z) * sX) / den;
+          const u = ((c.x - a.x) * rZ - (c.z - a.z) * rX) / den;
+          if (t < 0 || t > 1 || u < 0 || u > 1) continue;
+          const eA = t <= 1e-9 ? i : t >= 1 - 1e-9 ? (i + 1) % n : -1;
+          const eB = u <= 1e-9 ? j : u >= 1 - 1e-9 ? (j + 1) % n : -1;
+          if (eA >= 0 && eB >= 0) { const dd = Math.abs(eA - eB); if (Math.min(dd, n - dd) <= 1) continue; }
+          const x = a.x + rX * t, z = a.z + rZ * t;
+          if (out.some((o) => Math.hypot(o.x - x, o.z - z) <= 1e-6)) continue;
+          out.push({ x, z, indexA: idxs[i], indexB: idxs[j] });
+        }
+      }
+      return out;
+    };
+    const circlePts: ControlPoint[] = [];
+    const eightPts: ControlPoint[] = [];
+    const NBP = 240;
+    for (let i = 0; i < NBP; i++) {
+      const t = (i / NBP) * Math.PI * 2;
+      circlePts.push(pt(Math.cos(t) * 120, Math.sin(t) * 120));
+      eightPts.push(pt(Math.cos(t) * 120, Math.sin(t) * Math.cos(t) * 120)); // lemniscate: crosses at origin
+    }
+    let bpOk = true; let bpDetail = '';
+    for (const [label, pts] of [['clean', circlePts], ['crossing', eightPts]] as const) {
+      for (const step of [1, 2]) {
+        const got = findCrossings(pts, step).map((c) => `${c.x.toFixed(6)},${c.z.toFixed(6)},${c.indexA},${c.indexB}`);
+        const want = naiveCrossings(pts, step).map((c) => `${c.x.toFixed(6)},${c.z.toFixed(6)},${c.indexA},${c.indexB}`);
+        if (JSON.stringify(got) !== JSON.stringify(want)) { bpOk = false; bpDetail = `${label} step=${step}: got ${got.length} want ${want.length}`; }
+      }
+    }
+    check(`findCrossings broadphase (n>=96) identical to full scan on large clean/crossing loops (${NBP} pts)`,
+      bpOk && findCrossings(circlePts, 1).length === 0 && findCrossings(eightPts, 1).length >= 1,
+      bpDetail || `clean=${findCrossings(circlePts, 1).length} eight=${findCrossings(eightPts, 1).length}`);
   }
 
   // ── reverseTrack: per-kind dir flip + ramp swap; double-reverse identity;
-  //    reversed walk retraces the same polyline (bulge/sway/ramps) ──
+  //    all-kinds retrace property (no exclusions) + closed-loop integration ──
   {
     const byKey = new Map<string, (typeof CATALOG)[number]>();
     for (const e of [...CATALOG, ...LEGACY_CATALOG]) if (!byKey.has(e.key)) byKey.set(e.key, e);
     let flipOk = true; let flipDetail = ''; let kindsTested = 0;
     for (const e of byKey.values()) {
       kindsTested++;
-      const expectFlip = e.kind === 'curve' || !!e.sway || !!e.bulge;
+      const expectFlip = e.kind === 'curve' || !!e.bulge;
       const expectKind = e.key === 'ramp-up' ? 'ramp-down' : e.key === 'ramp-down' ? 'ramp-up' : e.key;
       for (const dir of ['L', 'R'] as const) {
         const rev = reverseTrack(makeTrack('One', 'test', [piece(e.key, dir)]));
@@ -1253,7 +1302,7 @@ for (const t of [...officialTracks(), ...templateTracks()]) {
         }
       }
     }
-    check(`reverseTrack flips dir iff curve||sway||bulge, swaps ramps (all ${kindsTested} catalog kinds)`, flipOk, flipDetail);
+    check(`reverseTrack flips dir iff curve||bulge (sway S-envelope retraces without a flip), swaps ramps (all ${kindsTested} catalog kinds)`, flipOk, flipDetail);
 
     const mixed = {
       ...makeTrack('Mixed', 'test', [
@@ -1271,15 +1320,52 @@ for (const t of [...officialTracks(), ...templateTracks()]) {
     check('reverseTrack double-reverse identity on starter track',
       JSON.stringify(twiceStarter.pieces) === JSON.stringify(starter1.pieces));
 
-    // Closed rounded rectangle carrying a bulge chicane and a ramp up/down
-    // pair (length-preserving swaps) — the reversed walk must retrace the
-    // same centreline points (within joint sampling). Straight sway pieces
-    // are excluded here: the prescribed flip condition mirrors their
-    // (antisymmetric) S-envelope instead of retracing it — pre-existing
-    // behaviour retained per plan, flagged in the Session-3 report.
+    // ── All-kinds retrace property (no exclusions) ──
+    // For every catalog kind and both bend directions, walking the
+    // reverseTrack-transformed piece from the forward piece's END pose must
+    // reproduce the forward centreline point-for-point in reverse. This is the
+    // player-facing contract of the editor's "⇄ Reverse" button: run the SAME
+    // circuit the other way, not a mirror image. Single-piece walks skip
+    // auto-bridge / joint-blend / elastic-flex, so this isolates piece geometry.
+    // Sway S-bends retrace WITHOUT a dir flip (antisymmetric envelope); bulge
+    // and curves retrace WITH the flip; the curved-chicane radial wiggle is
+    // scaled by sgn so it retraces too. Ramps are tested as an up/down pair.
+    const norm360 = (h: number) => ((h % 360) + 360) % 360;
+    const pieceRetraceDev = (def: TrackDefinition): number => {
+      const fwd = walkSequence(def);
+      const revDef = reverseTrack(def);
+      revDef.startHeadingDeg = norm360(fwd.endHeadingDeg + 180);
+      const rev = walkSequence(revDef);
+      const endLevel = fwd.points.length ? fwd.points[fwd.points.length - 1].y : 0;
+      const revPts = rev.points.map((p) => ({ ...p, x: p.x + fwd.endX, z: p.z + fwd.endY, y: p.y + endLevel }));
+      const back = [...fwd.points].reverse();
+      if (revPts.length !== back.length) return Infinity;
+      let m = 0;
+      for (let i = 0; i < back.length; i++) m = Math.max(m, Math.hypot(revPts[i].x - back[i].x, revPts[i].y - back[i].y, revPts[i].z - back[i].z));
+      return m;
+    };
+    let retraceOk = true; let retraceDetail = ''; let retraceKinds = 0;
+    for (const e of byKey.values()) {
+      if (e.key === 'ramp-up' || e.key === 'ramp-down') continue; // elevation handled as a pair below
+      retraceKinds++;
+      for (const dir of ['L', 'R'] as const) {
+        const d = pieceRetraceDev(makeTrack('One', 'test', [piece(e.key, dir)]));
+        if (!(d < 0.25)) { retraceOk = false; retraceDetail = `${e.key}:${dir} dev=${d.toFixed(3)}`; }
+      }
+    }
+    const rampDev = pieceRetraceDev(makeTrack('Ramp', 'test', [piece('ramp-up'), piece('ramp-down')]));
+    if (!(rampDev < 0.25)) { retraceOk = false; retraceDetail = `ramp pair dev=${rampDev.toFixed(3)}`; }
+    check(`reverseTrack retraces the centreline for every catalog kind, no exclusions (${retraceKinds} kinds × L/R + ramp pair)`,
+      retraceOk, retraceDetail);
+
+    // Closed-loop integration: a rounded rectangle carrying a bulge chicane, a
+    // straight S-bend sway (equal-length swap), a curved chicane (same 45°/r2
+    // corner swap) and a ramp up/down pair — all exactly length/angle-preserving,
+    // so the loop closes and the reversed walk must retrace the same centreline
+    // through the full walkSequence pipeline (auto-bridge / joint-blend / flex).
     const rect = makeTrack('Rect', 'test', [
-      piece('starting-straight'), piece('skid-chicane', 'R'), piece('straight'), piece('straight'),
-      piece('curve-r2-45', 'R'), piece('curve-r2-45', 'R'),
+      piece('starting-straight'), piece('skid-chicane', 'R'), piece('side-swipe', 'L'), piece('straight'),
+      piece('chicane-curved', 'R'), piece('curve-r2-45', 'R'),
       piece('straight'), piece('straight'),
       piece('curve-r2-45', 'R'), piece('curve-r2-45', 'R'),
       piece('straight'), piece('straight'), piece('straight'), piece('straight'),
@@ -1306,7 +1392,7 @@ for (const t of [...officialTracks(), ...templateTracks()]) {
     };
     const dRevToFwd = maxToPolyline(rev, fwd);
     const dFwdToRev = maxToPolyline(fwd, rev);
-    check('reverseTrack walk retraces forward walk (bulge/ramps mirror correctly)',
+    check('reverseTrack closed-loop walk retraces forward walk (bulge + sway + curved chicane + ramps, no exclusions)',
       Math.max(dRevToFwd, dFwdToRev) < 0.5, `rev->fwd=${dRevToFwd.toFixed(3)} fwd->rev=${dFwdToRev.toFixed(3)}`);
   }
 
