@@ -1102,6 +1102,10 @@ function raceStartPayload(room: Room, mySlot: number) {
     grid: room.seats.map((s) => ({ name: s.name, color: s.color, isAI: s.isAI || !s.socketId, body: s.bodyId, stats: seatStats(s) })),
     mySlot,
     myCarId: mySlot >= 0 ? (room.seats[mySlot]?.carId ?? null) : null,
+    // Additive (Phase 6): lets a client sitting on the results screen tell a
+    // post-rematch NEW race ('racing') from a finished-room replay ('finished')
+    // and revive into the race instead of stranding on stale results.
+    roomState: room.state,
   };
 }
 
@@ -1273,6 +1277,7 @@ function startRace(room: Room) {
       grid: room.seats.map((s) => ({ name: s.name, color: s.color, isAI: s.isAI || !s.socketId, body: s.bodyId, stats: seatStats(s) })),
       mySlot: slot,
       myCarId: seat.carId,
+      roomState: room.state, // additive (Phase 6), matches raceStartPayload
     };
     if (seat.socketId) io.to(seat.socketId).emit('race-start', payload);
   });

@@ -4,7 +4,7 @@ import { TrackDefinition, officialTracks } from '../shared/trackModel.js';
 import { statsForLevels, statsForLoadout, CarStats } from '../shared/sim.js';
 import { GP_ROUNDS, createChampionship, applyRoundResult, isChampionshipComplete } from '../shared/championship.js';
 import { loadSave, persistSave, adoptPersistResult, SaveData } from './store/save.js';
-import { BODIES } from './game/bodies.js';
+import { BODIES, bodyById } from './game/bodies.js';
 import { RacerSetup, RaceMode, Weather, RaceResults } from './game/types.js';
 import { audio } from './game/audio.js';
 import { cleanRacingBonus } from './game/rewards.js';
@@ -13,7 +13,7 @@ import Editor, { decodeShare } from './screens/Editor.js';
 import TrackHub from './screens/TrackHub.js';
 import Lobby, { OnlineSession } from './screens/Lobby.js';
 import GrandPrix from './screens/GrandPrix.js';
-import RaceScreen from './screens/RaceScreen.js';
+import RaceScreen, { OnlineRaceStart } from './screens/RaceScreen.js';
 import ScreenBoundary from './screens/ScreenBoundary.js';
 
 interface RaceSetup {
@@ -55,6 +55,10 @@ export default function App() {
     } catch { /* fall through to menu */ }
     return { name: 'menu' };
   });
+  // Bumped on every race entry so a post-rematch revival (race → race on the
+  // SAME screen) remounts RaceScreen/GameCanvas with the new track/cars instead
+  // of reusing the finished race's renderer (Phase 6).
+  const [raceSeq, setRaceSeq] = useState(0);
 
   // menu selections
   const [menuTrackId, setMenuTrackId] = useState(officialTracks()[0].id);
@@ -307,6 +311,7 @@ export default function App() {
 
   const startOnline = (session: OnlineSession) => {
     raceBaselineBestLaps.current = { ...save.bestLaps };
+    setRaceSeq((k) => k + 1);
     setScreen({
       name: 'race',
       setup: {
@@ -315,6 +320,30 @@ export default function App() {
         racers: session.racers, playerIndex: session.playerIndex,
         socket: session.socket, serverCarIds: session.serverCarIds, spectator: session.spectator, code: session.code,
       },
+    });
+  };
+
+  // Phase 6: post-rematch new-race revival. RaceScreen (sitting on results)
+  // hands us the race-start payload of a NEW race that began while we were
+  // disconnected; rebuild the online session exactly like Lobby's race-start
+  // handler and re-enter the race (startOnline bumps raceSeq → fresh mount).
+  const reviveOnline = (payload: OnlineRaceStart) => {
+    if (screen.name !== 'race' || !screen.setup.socket) return;
+    const socket = screen.setup.socket;
+    const u = save.upgrades;
+    const base = statsForLevels(u.top, u.acc, u.grip, u.lane);
+    const mods = bodyById(save.selectedBody).mods;
+    const playerStats: CarStats = { ...base, topSpeed: base.topSpeed + mods.top, grip: base.grip + mods.grip, acceleration: base.acceleration + mods.acc };
+    const spectator = payload.mySlot < 0;
+    const racers: RacerSetup[] = payload.grid.map((g, i) => ({
+      name: g.name, color: g.color, isAI: spectator ? true : g.isAI,
+      stats: g.stats ?? (i === payload.mySlot ? playerStats : g.isAI ? statsForLevels(2, 2, 2, 2) : statsForLevels(4, 4, 4, 4)),
+      body: g.body ?? (i === payload.mySlot ? save.selectedBody : 'studio-gt'),
+    }));
+    startOnline({
+      socket, code: payload.code || screen.setup.code || '', track: payload.track, laps: payload.laps,
+      weather: payload.weather, pitRule: payload.pitRule === true,
+      racers, playerIndex: Math.max(0, payload.mySlot), serverCarIds: payload.carIds, spectator,
     });
   };
 
@@ -335,6 +364,7 @@ export default function App() {
         recoverLabel={s.championshipRound !== undefined ? 'Back to championship' : s.mode === 'online' ? 'Back to lobby' : 'Back to menu'}
       >
       <RaceScreen
+        key={raceSeq}
         track={s.track}
         mode={s.mode}
         laps={s.laps}
@@ -351,6 +381,7 @@ export default function App() {
         onToggleMute={toggleMute}
         onExit={() => (s.championshipRound !== undefined ? setScreen({ name: 'grandprix' }) : exitRace(s.socket, s.mode === 'online'))}
         onBackToLobby={s.mode === 'online' ? () => setScreen({ name: 'lobby', socket: s.socket, code: s.code }) : undefined}
+        onReviveOnline={s.mode === 'online' ? reviveOnline : undefined}
         onRaceEnd={handleRaceEnd}
         onGhostLap={handleGhostLap}
         onEditTrack={() => setScreen({ name: 'editor', track: s.track })}

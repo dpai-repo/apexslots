@@ -5,7 +5,17 @@ import { TrackSpline } from '../../shared/spline.js';
 import GameCanvas from '../game/GameCanvas.js';
 import { ExternalInput, HudState, RaceMode, RaceResults, RacerSetup, Weather } from '../game/types.js';
 import { GhostLap } from '../store/save.js';
-import { PIT_SPEED_LIMIT } from '../../shared/sim.js';
+import { PIT_SPEED_LIMIT, CarStats } from '../../shared/sim.js';
+
+// race-start payload (same shape Lobby consumes). `roomState` is additive
+// (Phase 6): 'racing' on a post-rematch new race, 'finished' on a results replay.
+export interface OnlineRaceStart {
+  code?: string;
+  track: TrackDefinition; laps: number; weather: Weather; pitRule?: boolean;
+  carIds: string[]; mySlot: number;
+  grid: Array<{ name: string; color: string; isAI: boolean; body?: string; stats?: CarStats }>;
+  roomState?: string;
+}
 
 interface Props {
   track: TrackDefinition;
@@ -24,6 +34,7 @@ interface Props {
   onToggleMute: () => void;
   onExit: () => void; // quit: disconnects the socket
   onBackToLobby?: () => void; // online: return to lobby keeping the same socket (rematch flow)
+  onReviveOnline?: (payload: OnlineRaceStart) => void; // online: a new race started while we sat on results (Phase 6)
   onRaceEnd: (results: RaceResults) => number; // returns credits earned
   onGhostLap: (g: GhostLap) => void;
   onEditTrack: () => void;
@@ -60,6 +71,12 @@ export default function RaceScreen(props: Props) {
   // to it directly would churn the socket listeners).
   const backToLobbyRef = useRef(props.onBackToLobby);
   useEffect(() => { backToLobbyRef.current = props.onBackToLobby; });
+  // Latest revival callback + a results-screen mirror for the persistent
+  // race-start listener (Phase 6). The listener must only revive when we are
+  // actually sitting on results — a mid-race rejoin also re-sends race-start.
+  const reviveRef = useRef(props.onReviveOnline);
+  useEffect(() => { reviveRef.current = props.onReviveOnline; });
+  const resultsRef = useRef<RaceResults | null>(null);
 
   // Rematch fan-out (Session 4): a persistent listener for EVERY online
   // client (host, racers, spectators). When the host rematches, the server
@@ -80,10 +97,19 @@ export default function RaceScreen(props: Props) {
       const hid = p && typeof p === 'object' ? (p as { hostId?: unknown }).hostId : undefined;
       if (typeof hid === 'string') setResults((r) => (r ? { ...r, hostId: hid } : r));
     };
+    // Phase 6: post-rematch new-race revival. A client sitting on results that
+    // reconnects after a rematch already started a new race receives race-start
+    // (roomState 'racing') — transition into the race instead of stranding on
+    // stale results. Guarded to results-only + racing so a mid-race rejoin's
+    // race-start and a finished-room replay (roomState 'finished') don't revive.
+    const onRaceStart = (payload: OnlineRaceStart) => {
+      if (resultsRef.current && payload.roomState === 'racing') reviveRef.current?.(payload);
+    };
     s.on('rematch-reset', onRematchReset);
     s.on('error-msg', onError);
     s.on('host-change', onHostChange);
-    return () => { s.off('rematch-reset', onRematchReset); s.off('error-msg', onError); s.off('host-change', onHostChange); };
+    s.on('race-start', onRaceStart);
+    return () => { s.off('rematch-reset', onRematchReset); s.off('error-msg', onError); s.off('host-change', onHostChange); s.off('race-start', onRaceStart); };
   }, [props.socket, props.mode]);
 
   // Analog trigger ramp for touch/mouse hold buttons
@@ -127,6 +153,7 @@ export default function RaceScreen(props: Props) {
   const handleFinish = (r: RaceResults) => {
     setRematchError(null);
     setResults(r);
+    resultsRef.current = r; // arm the post-rematch revival listener (Phase 6)
     const earned = props.onRaceEnd(r);
     setCreditsEarned(earned);
   };
@@ -144,6 +171,7 @@ export default function RaceScreen(props: Props) {
   const restart = () => {
     setRematchError(null);
     setResults(null);
+    resultsRef.current = null;
     setHud(null);
     setPaused(false);
     setRaceKey((k) => k + 1);

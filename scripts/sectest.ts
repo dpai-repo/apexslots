@@ -1876,6 +1876,7 @@ check('host rematch resets room to lobby', !!fLobby && fLobby.code === finCreate
 // A) SECURITY-1 join-room resume throttle (isolated servers, tiny caps).
 // B) spectating-tab no-kick + pure spectator keeps channel.
 // C) multi-seat rejoin discriminator resumes the intended car.
+// D) post-rematch reconnect lands in the new race (roomState signal).
 {
   const rootP6 = join(dirname(fileURLToPath(import.meta.url)), '..');
   const spawnP6 = async (extra: Record<string, string>) => {
@@ -2095,6 +2096,59 @@ check('host rematch resets room to lobby', !!fLobby && fLobby.code === finCreate
     check('p6 C: unmatched discriminator rejected visibly (no binding/ack)',
       typeof wErr === 'string' && /not yours to resume/.test(wErr) && wRej === null, JSON.stringify([wErr, wRej]));
     back.disconnect(); wrong.disconnect();
+    await wait(200);
+  }
+
+  // D) Post-rematch new-race revival: a client on results that reconnects after
+  //    a rematch already started gets race-start with roomState 'racing' and
+  //    fresh carIds (the revival signal), not a stale finished-room replay.
+  {
+    const H = await connect('p6d-host');
+    const G = await connect('p6d-guest');
+    H.emit('create-room', { name: 'P6Fin', levels: [2, 2, 2, 2], laps: 1 });
+    const fc = await once(H, 'room-created') as { code: string } | null;
+    G.emit('join-room', { code: fc!.code, name: 'P6Guest', levels: [2, 2, 2, 2] });
+    await once(G, 'room-joined');
+    const fStartP = once(H, 'race-start', 6000);
+    H.emit('start-race');
+    const fStart = await fStartP as { carIds: string[] } | null;
+    const oldCarIds = fStart!.carIds;
+    console.log('  (p6 D: waiting ~35s for idle DNF finish…)');
+    const fin = await once(H, 'race-finished', 90_000);
+    check('p6 D: race finished', !!fin);
+    // A late spectator to the FINISHED room gets roomState 'finished' (no revival).
+    const LS = await connect('p6d-late');
+    const lsStartP = once(LS, 'race-start', 4000);
+    LS.emit('join-room', { code: fc!.code, name: 'Late', levels: [0, 0, 0, 0] });
+    const lsStart = await lsStartP as { roomState?: string } | null;
+    check('p6 D: finished-room replay carries roomState finished (not a revival)', lsStart?.roomState === 'finished', JSON.stringify(lsStart?.roomState));
+    LS.disconnect();
+    // G sits on results, then drops; host rematches and STARTS a new race.
+    G.disconnect();
+    await wait(400);
+    const rAck = await new Promise<{ ok: boolean } | null>((res) => H.emit('rematch', res));
+    check('p6 D: host rematch ok', rAck?.ok === true, JSON.stringify(rAck));
+    const newStartP = once(H, 'race-start', 6000);
+    H.emit('start-race');
+    const newStart = await newStartP as { carIds: string[] } | null;
+    const newCarIds = newStart!.carIds;
+    check('p6 D: rematch started a NEW race (fresh carIds)',
+      Array.isArray(newCarIds) && newCarIds.length === oldCarIds.length && newCarIds.every((id) => !oldCarIds.includes(id)),
+      JSON.stringify({ oldCarIds, newCarIds }));
+    // G reconnects as the fixed client (on results → slot-only rejoin).
+    const G2 = await connect('p6d-guest');
+    const gRejP = once(G2, 'room-rejoined', 5000);
+    const gStartP = once(G2, 'race-start', 5000);
+    let gSnaps = 0;
+    G2.on('snapshot', () => { gSnaps++; });
+    G2.emit('rejoin-room', { code: fc!.code, slot: 1 });
+    const [gRej, gStart] = await Promise.all([gRejP, gStartP]) as [{ mySlot: number; spectating: boolean } | null, { roomState?: string; carIds?: string[] } | null];
+    await wait(600);
+    check('p6 D: post-rematch rejoin lands in the NEW race (room-rejoined + race-start racing + fresh carIds + snapshots)',
+      gRej?.mySlot === 1 && gRej?.spectating === false && gStart?.roomState === 'racing'
+      && Array.isArray(gStart?.carIds) && gStart!.carIds!.every((id) => !oldCarIds.includes(id)) && gSnaps > 0,
+      JSON.stringify({ gRej, roomState: gStart?.roomState, gSnaps }));
+    H.disconnect(); G2.disconnect();
     await wait(200);
   }
 }
