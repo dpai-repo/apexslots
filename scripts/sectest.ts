@@ -2,7 +2,7 @@
 // server must stay alive. Run against a running server:
 //   npm run server &  npm run test:server
 import { io, type Socket } from 'socket.io-client';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -1230,6 +1230,25 @@ check('host rematch resets room to lobby', !!fLobby && fLobby.code === finCreate
         check('s6: global room cap rejects creation beyond MAX_ROOMS',
           typeof fullErr === 'string' && /Server is full/.test(fullErr) && roomsAtCap === 3,
           `err=${String(fullErr)} rooms=${roomsAtCap}`);
+
+        // Phase 4 net-count: at cap, a socket may replace its OWN empty lobby
+        // (the detach closes it → net zero), but NOT when its old room would
+        // survive the detach (racing) — that would exceed the cap.
+        const replaceP = once(host, 'room-created', 4000);
+        host.emit('create-room', { name: 'Replace', levels: [0, 0, 0, 0] });
+        const replaced = await replaceP as { code: string } | null;
+        const roomsAfterReplace = (await healthOf(srv.sUrl)).rooms;
+        check('p4: at-cap create-room replacing own empty lobby succeeds (net-zero)',
+          !!replaced?.code && roomsAfterReplace === 3, `rooms=${roomsAfterReplace}`);
+        host.emit('add-bots', 4);
+        await wait(300);
+        host.emit('start-race');
+        await once(host, 'race-start', 4000);
+        const fullErr2P = once(host, 'error-msg', 4000);
+        host.emit('create-room', { name: 'NoReplace', levels: [0, 0, 0, 0] });
+        const fullErr2 = await fullErr2P as string | null;
+        check('p4: at-cap create-room rejected when own old room is racing (survives detach)',
+          typeof fullErr2 === 'string' && /Server is full/.test(fullErr2), String(fullErr2));
       }
     } finally {
       for (const s of socks) { try { s.disconnect(); } catch { /* gone */ } }
@@ -1573,6 +1592,282 @@ check('host rematch resets room to lobby', !!fLobby && fLobby.code === finCreate
       await dropAll(heldF);
       await killS6(srv.child);
       rmSync(srv.dir, { recursive: true, force: true });
+    }
+  }
+}
+
+// ── Phase 4: ops durability — ongoing save health, .bak anti-poisoning,
+// boot geometry quarantine, exclusive data-dir lock + pidfile ──
+// Isolated throwaway servers (temp APEX_DATA_DIR), like the S6 block.
+{
+  const rootP4 = join(dirname(fileURLToPath(import.meta.url)), '..');
+  const baseP4 = structuredClone(officialTracks()[0]);
+  const stampP4 = Date.now().toString(36);
+  const spawnP4 = async (extra: Record<string, string>, seed?: (dir: string) => void, cwd?: string, useDir?: string) => {
+    const dir = useDir ?? mkdtempSync(join(tmpdir(), 'apexslots-p4-'));
+    seed?.(dir);
+    const port = 20000 + Math.floor(Math.random() * 20000);
+    const sUrl = `http://127.0.0.1:${port}`;
+    const child = spawn(join(rootP4, 'node_modules', '.bin', 'tsx'), [join(rootP4, 'server', 'server.ts')],
+      { cwd: cwd ?? rootP4, env: { ...process.env, PORT: String(port), APEX_DATA_DIR: dir, ...extra }, stdio: 'ignore' });
+    let up = false;
+    for (let i = 0; i < 50 && !up; i++) {
+      try { up = (await fetch(new URL('/health', sUrl))).ok; } catch { /* not up yet */ }
+      if (!up) await wait(200);
+    }
+    return { dir, sUrl, child, up };
+  };
+  const connectP4 = (sUrl: string, ownerId: string): Promise<Socket> => new Promise((resolve, reject) => {
+    const s = io(sUrl, { transports: ['websocket'], timeout: 6000, auth: { ownerId } });
+    s.on('connect', () => resolve(s));
+    s.on('connect_error', reject);
+    setTimeout(() => reject(new Error('p4 connect timeout')), 8000);
+  });
+  const emitResP4 = async (s: Socket, ev: string, payload: unknown, resEv: string) => {
+    const p = once(s, resEv, 4000);
+    s.emit(ev, payload);
+    return await p as Record<string, unknown> | null;
+  };
+  const killP4 = async (child: ReturnType<typeof spawn>) => {
+    try { child.kill('SIGTERM'); } catch { /* gone */ }
+    await wait(700);
+    try { if (child.exitCode === null) child.kill('SIGKILL'); } catch { /* gone */ }
+  };
+  const waitHealthP4 = async (sUrl: string, want: number, ms = 8000): Promise<{ status: number; body: Record<string, unknown> }> => {
+    const t0 = Date.now();
+    let status = 0; let body: Record<string, unknown> = {};
+    while (Date.now() - t0 < ms) {
+      try {
+        const r = await fetch(new URL('/health', sUrl));
+        status = r.status; body = await r.json() as Record<string, unknown>;
+        if (status === want) return { status, body };
+      } catch { /* not up yet */ }
+      await wait(150);
+    }
+    return { status, body };
+  };
+
+  // Server G: save-failure health flip + corrupt-main/.bak survival +
+  // stranded-temp cleanup. Disk failure is injected by making the data dir
+  // read-only mid-run (the test user owns it, so chmod is effective).
+  {
+    const srv = await spawnP4({ ADMIN_TOKEN: 'p4g-admin-token' }, (dir) => {
+      writeFileSync(join(dir, 'published-tracks.json.bak.tmp-999999-1'), 'stranded temp from a crashed writer');
+    });
+    check('p4 server G (durability) starts', srv.up);
+    const socks: Socket[] = [];
+    try {
+      if (srv.up) {
+        check('p4: stranded .bak temp file cleaned at boot',
+          !readdirSync(srv.dir).some((f) => f.includes('.tmp-')), readdirSync(srv.dir).join(','));
+        const s = await connectP4(srv.sUrl, 'p4g-owner');
+        socks.push(s);
+        const idA = `p4g-a-${stampP4}`, idB = `p4g-b-${stampP4}`, idC = `p4g-c-${stampP4}`, idD = `p4g-d-${stampP4}`;
+        const pubA = await emitResP4(s, 'publish-track', { track: { ...baseP4, id: idA, name: 'P4 A' } }, 'publish-result');
+        await wait(600); // save 1: main created (no .bak rotation from nothing)
+        const pubB = await emitResP4(s, 'publish-track', { track: { ...baseP4, id: idB, name: 'P4 B' } }, 'publish-result');
+        await wait(600); // save 2: known-good main rotated to .bak
+        check('p4: two publishes accepted and persisted', pubA?.ok === true && pubB?.ok === true
+          && (JSON.parse(readFileSync(join(srv.dir, 'published-tracks.json'), 'utf8')) as Array<{ def: { id: string } }>).length === 2);
+        const bakGood = readFileSync(join(srv.dir, 'published-tracks.json.bak'));
+        const bakEntries = JSON.parse(bakGood.toString('utf8')) as Array<{ def: { id: string } }>;
+        check('p4: .bak holds the previous known-good generation', bakEntries.length === 1 && bakEntries[0].def.id === idA);
+
+        // Disk failure: read-only dir → the next save fails → /health 503.
+        chmodSync(srv.dir, 0o555);
+        const pubC = await emitResP4(s, 'publish-track', { track: { ...baseP4, id: idC, name: 'P4 C' } }, 'publish-result');
+        const fail = await waitHealthP4(srv.sUrl, 503);
+        check('p4: publish still accepted in memory while the disk fails', pubC?.ok === true, JSON.stringify(pubC));
+        check('p4: ongoing save failure flips /health to 503 (reason save-failing)',
+          fail.status === 503 && fail.body.reason === 'save-failing' && fail.body.ready === false
+          && typeof fail.body.saveError === 'string', JSON.stringify(fail.body));
+        // Recovery: writable again → the retry loop lands a good write → 200.
+        chmodSync(srv.dir, 0o755);
+        const rec = await waitHealthP4(srv.sUrl, 200);
+        const mainAfterRec = JSON.parse(readFileSync(join(srv.dir, 'published-tracks.json'), 'utf8')) as Array<{ def: { id: string } }>;
+        check('p4: /health recovers to 200 on the next successful save (retry loop)',
+          rec.status === 200 && rec.body.ok === true && mainAfterRec.some((e) => e.def.id === idC), JSON.stringify(rec.body));
+
+        // .bak poisoning: externally corrupt main, then save — the last-good
+        // backup must survive byte-for-byte and main must be rewritten valid.
+        const bakBefore = readFileSync(join(srv.dir, 'published-tracks.json.bak'));
+        writeFileSync(join(srv.dir, 'published-tracks.json'), 'externally corrupted main!!');
+        const pubD = await emitResP4(s, 'publish-track', { track: { ...baseP4, id: idD, name: 'P4 D' } }, 'publish-result');
+        await wait(700); // debounced save lands
+        const bakAfter = readFileSync(join(srv.dir, 'published-tracks.json.bak'));
+        const mainAfter = JSON.parse(readFileSync(join(srv.dir, 'published-tracks.json'), 'utf8')) as Array<{ def: { id: string } }>;
+        check('p4: corrupt-main + save leaves .bak intact (no poisoning)',
+          pubD?.ok === true && bakAfter.equals(bakBefore), `bak ${bakBefore.length}B -> ${bakAfter.length}B`);
+        check('p4: main rewritten valid from memory after external corruption',
+          mainAfter.length === 4 && mainAfter.some((e) => e.def.id === idD));
+        check('p4: no stranded temp files after failure/recovery/corruption saves',
+          !readdirSync(srv.dir).some((f) => f.includes('.tmp-')), readdirSync(srv.dir).join(','));
+        check('p4: server healthy at the end of the durability phase', (await waitHealthP4(srv.sUrl, 200, 3000)).status === 200);
+      }
+    } finally {
+      for (const s of socks) { try { s.disconnect(); } catch { /* gone */ } }
+      try { chmodSync(srv.dir, 0o755); } catch { /* already gone */ }
+      await killP4(srv.child);
+      rmSync(srv.dir, { recursive: true, force: true });
+    }
+  }
+
+  // Server G2: boot geometry validation — a structurally valid but
+  // geometrically impossible entry is quarantined (preserved), the good one
+  // becomes available, and only checked tracks are raceable.
+  {
+    const goodId = `p4g2-good-${stampP4}`, badId = `p4g2-bad-${stampP4}`;
+    const badDef = { version: 2, id: badId, name: 'Bad Geometry', author: 'x', createdAt: 1, pieces: [
+      { id: 'p0', kind: 'curve-r2-90', dir: 'R' }, { id: 'p1', kind: 'curve-r2-90', dir: 'R' },
+      { id: 'p2', kind: 'curve-r2-90', dir: 'R' }, { id: 'p3', kind: 'curve-r2-90', dir: 'R' }] };
+    const srv = await spawnP4({ ADMIN_TOKEN: 'p4g2-admin-token' }, (dir) => {
+      writeFileSync(join(dir, 'published-tracks.json'), JSON.stringify([
+        { def: { ...baseP4, id: goodId, name: 'Good Geometry' }, ownerHash: 'p4g2-owner', plays: 1, publishedAt: 1700000000000, status: 'approved' },
+        { def: badDef, ownerHash: 'p4g2-owner', plays: 0, publishedAt: 1700000000000, status: 'approved' },
+      ]));
+    });
+    check('p4 server G2 (boot geometry quarantine) starts', srv.up);
+    const socks: Socket[] = [];
+    try {
+      if (srv.up) {
+        const done = await waitHealthP4(srv.sUrl, 200); // pendingValidation drains fast for 2 tracks
+        let settled = done.body.pendingValidation === 0;
+        for (let i = 0; i < 30 && !settled; i++) { await wait(200); settled = (await waitHealthP4(srv.sUrl, 200, 1000)).body.pendingValidation === 0; }
+        check('p4: boot validation pass completes (pendingValidation drains to 0)', settled, JSON.stringify(done.body));
+        const s = await connectP4(srv.sUrl, 'p4g2-viewer');
+        socks.push(s);
+        let list: Array<{ def: { id: string } }> = [];
+        s.on('published-tracks', (l: Array<{ def: { id: string } }>) => { list = Array.isArray(l) ? l : []; });
+        await wait(500);
+        check('p4: geometrically invalid entry quarantined, good entry available',
+          list.some((e) => e.def.id === goodId) && !list.some((e) => e.def.id === badId), list.map((e) => e.def.id).join(','));
+        const files = readdirSync(srv.dir);
+        const qFile = files.find((f) => f.includes('.invalid-'));
+        const qEntries = qFile ? JSON.parse(readFileSync(join(srv.dir, qFile), 'utf8')) as Array<{ def: { id: string } }> : [];
+        check('p4: invalid entry preserved in a .invalid- quarantine file (never deleted)',
+          !!qFile && qEntries.length === 1 && qEntries[0].def.id === badId, files.join(','));
+        await wait(600); // post-quarantine save lands
+        const mainNow = JSON.parse(readFileSync(join(srv.dir, 'published-tracks.json'), 'utf8')) as Array<{ def: { id: string } }>;
+        check('p4: pruned registry persisted without the invalid entry',
+          mainNow.length === 1 && mainNow[0].def.id === goodId);
+        // Raceability: the checked good track resolves; the quarantined id
+        // must NOT resurrect — it falls back to the first official track.
+        const host = await connectP4(srv.sUrl, 'p4g2-host');
+        socks.push(host);
+        const lobbyTrack = async (trackId: string): Promise<string | null> => {
+          const p = once(host, 'room-created', 4000) as Promise<{ code: string } | null>;
+          host.emit('create-room', { name: 'P4G2', levels: [0, 0, 0, 0], trackId });
+          const created = await p;
+          if (!created?.code) return null;
+          const lp = once(host, 'lobby', 4000) as Promise<{ trackId: string } | null>;
+          host.emit('request-lobby');
+          return (await lp)?.trackId ?? null;
+        };
+        check('p4: validated registry track is raceable by id', await lobbyTrack(goodId) === goodId);
+        check('p4: quarantined track id does not resurrect into a race', await lobbyTrack(badId) === officialTracks()[0].id);
+      }
+    } finally {
+      for (const s of socks) { try { s.disconnect(); } catch { /* gone */ } }
+      await killP4(srv.child);
+      rmSync(srv.dir, { recursive: true, force: true });
+    }
+  }
+
+  // Server H: exclusive data-dir lock — a second live writer is refused,
+  // stale locks (dead pid / garbage) are taken over, the pidfile carries the
+  // REAL server pid, and a clean shutdown releases both files.
+  {
+    const srv = await spawnP4({ ADMIN_TOKEN: 'p4h-admin-token' }, (dir) => {
+      writeFileSync(join(dir, 'published-tracks.json'), '[]'); // main exists so byte-comparison below is meaningful
+    });
+    check('p4 server H (lock holder) starts', srv.up);
+    let child2: ReturnType<typeof spawn> | null = null;
+    let srv3: Awaited<ReturnType<typeof spawnP4>> | null = null;
+    let srv4: Awaited<ReturnType<typeof spawnP4>> | null = null;
+    try {
+      if (srv.up) {
+        const lockPid = Number.parseInt(readFileSync(join(srv.dir, 'server.lock'), 'utf8').trim(), 10);
+        const pidFile = Number.parseInt(readFileSync(join(srv.dir, 'server.pid'), 'utf8').trim(), 10);
+        let alive = false;
+        try { process.kill(lockPid, 0); alive = true; } catch { /* dead */ }
+        check('p4: lock + server-written pidfile carry the same live server pid',
+          alive && lockPid === pidFile && lockPid !== srv.child.pid, `lock=${lockPid} pidfile=${pidFile} launcher=${srv.child.pid}`);
+        const mainBefore = readFileSync(join(srv.dir, 'published-tracks.json'), 'utf8').toString();
+
+        // Second server on the SAME data dir must refuse to start.
+        const port2 = 20000 + Math.floor(Math.random() * 20000);
+        let out2 = '';
+        child2 = spawn(join(rootP4, 'node_modules', '.bin', 'tsx'), [join(rootP4, 'server', 'server.ts')],
+          { cwd: rootP4, env: { ...process.env, PORT: String(port2), APEX_DATA_DIR: srv.dir, ADMIN_TOKEN: 'p4h-admin-token' }, stdio: ['ignore', 'pipe', 'pipe'] });
+        child2.stdout?.on('data', (d: Buffer) => { out2 += d.toString(); });
+        child2.stderr?.on('data', (d: Buffer) => { out2 += d.toString(); });
+        const exited = await new Promise<boolean>((resolve) => {
+          const t = setTimeout(() => resolve(false), 15000);
+          child2!.once('exit', () => { clearTimeout(t); resolve(true); });
+        });
+        check('p4: second server on the same data dir refuses to start (exit != 0)',
+          exited && child2.exitCode !== null && child2.exitCode !== 0, `exited=${exited} code=${child2.exitCode}`);
+        check('p4: refusal names the lock and the holding pid', /REFUSING TO START/.test(out2) && /lock/.test(out2) && out2.includes(String(lockPid)), out2.slice(-300));
+        check('p4: lock holder unaffected by the refused second server',
+          (await fetch(new URL('/health', srv.sUrl))).ok
+          && readFileSync(join(srv.dir, 'published-tracks.json'), 'utf8').toString() === mainBefore);
+        check('p4: refused boot strands no temp lock file',
+          !readdirSync(srv.dir).some((f) => f.includes('.tmp-')), readdirSync(srv.dir).join(','));
+
+        // Clean shutdown releases lock + pidfile.
+        await killP4(srv.child);
+        await wait(300);
+        check('p4: clean shutdown releases lock and pidfile',
+          !readdirSync(srv.dir).includes('server.lock') && !readdirSync(srv.dir).includes('server.pid'), readdirSync(srv.dir).join(','));
+
+        // Stale lock with a DEAD pid → taken over.
+        const dead = spawnSync(process.execPath, ['-e', '']); // exits immediately; pid cannot be reused this fast
+        writeFileSync(join(srv.dir, 'server.lock'), `${dead.pid}\n`);
+        srv3 = await spawnP4({ ADMIN_TOKEN: 'p4h-admin-token' }, undefined, undefined, srv.dir);
+        check('p4: stale lock (dead pid) is taken over — server starts', srv3.up);
+        if (srv3.up) {
+          const newPid = Number.parseInt(readFileSync(join(srv.dir, 'server.lock'), 'utf8').trim(), 10);
+          check('p4: taken-over lock now carries the new server pid', newPid !== dead.pid && newPid > 0);
+        }
+        await killP4(srv3.child);
+        await wait(300);
+
+        // Garbage lock content → treated as stale, taken over.
+        writeFileSync(join(srv.dir, 'server.lock'), 'not-a-pid\n');
+        srv4 = await spawnP4({ ADMIN_TOKEN: 'p4h-admin-token' }, undefined, undefined, srv.dir);
+        check('p4: unreadable stale lock is taken over — server starts', srv4.up);
+      }
+    } finally {
+      try { if (child2 && child2.exitCode === null) child2.kill('SIGKILL'); } catch { /* gone */ }
+      if (srv3) await killP4(srv3.child);
+      if (srv4) await killP4(srv4.child);
+      await killP4(srv.child);
+      rmSync(srv.dir, { recursive: true, force: true });
+    }
+  }
+
+  // Relative APEX_DATA_DIR resolves against the REPO ROOT, not the launcher
+  // cwd (a service started elsewhere must not fork a second empty registry).
+  {
+    const relDir = `server-data-p4-rel-${stampP4}`;
+    const otherCwd = mkdtempSync(join(tmpdir(), 'apexslots-p4-cwd-'));
+    const port = 20000 + Math.floor(Math.random() * 20000);
+    const sUrl = `http://127.0.0.1:${port}`;
+    const child = spawn(join(rootP4, 'node_modules', '.bin', 'tsx'), [join(rootP4, 'server', 'server.ts')],
+      { cwd: otherCwd, env: { ...process.env, PORT: String(port), APEX_DATA_DIR: relDir, ADMIN_TOKEN: 'p4rel-admin-token' }, stdio: 'ignore' });
+    try {
+      let up = false;
+      for (let i = 0; i < 50 && !up; i++) {
+        try { up = (await fetch(new URL('/health', sUrl))).ok; } catch { /* not up yet */ }
+        if (!up) await wait(200);
+      }
+      check('p4: relative APEX_DATA_DIR server starts', up);
+      check('p4: relative APEX_DATA_DIR resolved against repo root, not cwd',
+        readdirSync(rootP4).includes(relDir) && !readdirSync(otherCwd).includes(relDir));
+    } finally {
+      await killP4(child);
+      rmSync(join(rootP4, relDir), { recursive: true, force: true });
+      rmSync(otherCwd, { recursive: true, force: true });
     }
   }
 }

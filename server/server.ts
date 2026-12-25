@@ -5,10 +5,10 @@
 // Players who drop out are taken over by AI drivers so races never stall.
 
 import { createServer } from 'node:http';
-import { closeSync, copyFileSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { closeSync, copyFileSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { promises as fsp } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Server, type Socket } from 'socket.io';
 import { TrackSpline, fullValidation } from '../shared/spline.js';
@@ -372,14 +372,42 @@ function approvedTrackCount(): number {
 // Fixed data dir anchored at this file (server/../server-data), NOT cwd: a
 // service started from another directory must not silently come up with an
 // empty registry next to a healthy one. APEX_DATA_DIR overrides (tests and
-// the systemd unit pin it explicitly).
+// the systemd unit pin it explicitly); a RELATIVE override resolves against
+// the repo root for the same reason (Phase 4) — never against whatever cwd
+// the launcher happened to have.
+const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const DATA_DIR = process.env.APEX_DATA_DIR
-  ? resolve(process.env.APEX_DATA_DIR)
-  : join(dirname(fileURLToPath(import.meta.url)), '..', 'server-data');
+  ? resolve(REPO_ROOT, process.env.APEX_DATA_DIR)
+  : join(REPO_ROOT, 'server-data');
 const DATA_FILE = join(DATA_DIR, 'published-tracks.json');
 const BAK_FILE = `${DATA_FILE}.bak`;
+const LOCK_FILE = join(DATA_DIR, 'server.lock');
+const PID_FILE = join(DATA_DIR, 'server.pid');
 let saveBlocked = false; // set only when a corrupt file could not be quarantined: saves then refuse to overwrite it
 let serverReady = false; // readiness (/health): true only after the registry load settled without blocking saves
+// Ongoing save health (Phase 4): /health must reflect CURRENT save failures,
+// not just load-time blockage. Set on any failed write (incl. dir-fsync),
+// cleared by the next successful one; the retry loop keeps attempting.
+let lastSaveError: string | null = null;
+let lastSaveErrorAt = 0;
+function noteSaveFailure(e: unknown) { lastSaveError = String(e); lastSaveErrorAt = Date.now(); }
+function noteSaveSuccess() { lastSaveError = null; lastSaveErrorAt = 0; }
+// .bak anti-poisoning (Phase 4): the last-good backup is only ever rotated
+// from a main file we KNOW is good — either we wrote it ourselves (digest
+// matches the payload) or it is the boot-loaded file after every loaded
+// entry passed fullValidation. An externally modified/corrupted main never
+// overwrites .bak; the save still writes a fresh main from memory.
+let mainDigest: string | null = null; // sha256 of the known-good main contents
+let mainTrusted = false;
+let bootMainDigest: string | null = null; // digest of the main file as loaded at boot
+let bootQuarantined = 0; // entries quarantined by the boot validation pass
+const sha256 = (data: string | Buffer): string => createHash('sha256').update(data).digest('hex');
+// Exclusive-writer lock (Phase 4): two servers on one data dir would clobber
+// each other's registry (each holds its own in-memory copy and rewrites the
+// whole file). The lock carries the holder's pid; a dead holder's lock is
+// stale and taken over. deploy.sh's nohup fallback SIGTERMs the REAL server
+// process via the server-written pidfile (wrapper pids don't relay signals).
+let lockHeld = false;
 
 function tokenHash(v: unknown): string | null {
   if (typeof v !== 'string' || v.length < 8 || v.length > 128) return null;
@@ -412,9 +440,9 @@ function sanitizeRatings(v: unknown): Record<string, number> {
   return out;
 }
 
-/** Parse + validate one registry file. Throws on unreadable/non-array JSON. */
-function parseRegistryFile(path: string): PublishedTrack[] {
-  const arr = JSON.parse(readFileSync(path, 'utf8')) as unknown;
+/** Parse + validate one registry payload. Throws on unreadable/non-array JSON. */
+function parseRegistryContents(raw: string, path: string): PublishedTrack[] {
+  const arr = JSON.parse(raw) as unknown;
   if (!Array.isArray(arr)) throw new Error('registry file is not a JSON array');
   const out: PublishedTrack[] = [];
   let skipped = 0;
@@ -463,17 +491,16 @@ function quarantineFile(path: string): boolean {
   }
 }
 function loadRegistry() {
-  try {
-    mkdirSync(DATA_DIR, { recursive: true });
-  } catch (err) {
-    console.error(`[apexslots] cannot create registry data dir ${DATA_DIR} — saves blocked`, err);
-    saveBlocked = true;
-  }
+  const bootT0 = Date.now();
   if (existsSync(DATA_FILE)) {
     try {
-      const entries = parseRegistryFile(DATA_FILE);
+      const raw = readFileSync(DATA_FILE, 'utf8');
+      const entries = parseRegistryContents(raw, DATA_FILE);
       for (const en of entries) registry.set(en.def.id, en);
-      console.log(`[apexslots] registry loaded: ${entries.length} tracks from ${DATA_FILE}`);
+      bootMainDigest = sha256(raw);
+      mainDigest = bootMainDigest; // trust deferred until the validation pass confirms it
+      console.log(`[apexslots] registry loaded: ${entries.length} tracks from ${DATA_FILE} (parse+sanitize ${Date.now() - bootT0} ms)`);
+      startLoadValidation(entries);
       return;
     } catch (err) {
       console.error(`[apexslots] registry file ${DATA_FILE} is corrupt/unreadable: ${String(err)}`, err);
@@ -483,9 +510,10 @@ function loadRegistry() {
   }
   if (existsSync(BAK_FILE)) {
     try {
-      const entries = parseRegistryFile(BAK_FILE);
+      const entries = parseRegistryContents(readFileSync(BAK_FILE, 'utf8'), BAK_FILE);
       for (const en of entries) registry.set(en.def.id, en);
-      console.error(`[apexslots] registry recovered from last-good backup ${BAK_FILE}: ${entries.length} tracks`);
+      console.error(`[apexslots] registry recovered from last-good backup ${BAK_FILE}: ${entries.length} tracks (parse+sanitize ${Date.now() - bootT0} ms)`);
+      startLoadValidation(entries);
       return;
     } catch (err) {
       console.error(`[apexslots] backup registry ${BAK_FILE} is also corrupt/unreadable: ${String(err)}`, err);
@@ -494,12 +522,186 @@ function loadRegistry() {
   }
   console.log('[apexslots] no usable registry file — starting empty (any corrupt file was quarantined above, never overwritten)');
 }
+// ── Boot geometry validation (Phase 4) ──────────────────────────────────────
+// Structural sanitising on load is not enough: a tampered file can carry
+// well-shaped but geometrically impossible tracks (open loops, impossible
+// curvature) that would resurrect into races. Every loaded entry therefore
+// goes through the SAME fullValidation gate as publishing. Measured cost at
+// the 2,000-track cap: ~7–20 ms per track (~14 s total) — far too slow to
+// block boot, so validation runs ASYNCHRONOUSLY in time-budgeted chunks and
+// loaded tracks are UNAVAILABLE (not listed, not raceable, not quick-match
+// pool, not rateable) until checked. Invalid entries are quarantined to a
+// preserved .invalid- file exactly like corrupt files, never just dropped.
+// Entries published at runtime already passed fullValidation in the handler
+// and are marked available immediately.
+const validatedIds = new Set<string>();
+let validationQueue: PublishedTrack[] = [];
+let validationPending = 0;
+let validationStartedAt = 0;
+function startLoadValidation(entries: PublishedTrack[]) {
+  validationQueue = entries.slice();
+  validationPending = validationQueue.length;
+  validationStartedAt = Date.now();
+  if (!validationQueue.length) { completeBootValidation(); return; }
+  console.log(`[apexslots] background fullValidation of ${validationQueue.length} loaded tracks started — they stay unavailable until checked`);
+  setImmediate(validateChunk);
+}
+function validateChunk() {
+  const t0 = Date.now();
+  const invalid: PublishedTrack[] = [];
+  // Time-budgeted chunk (~40 ms) so a cap-sized registry never wedges the
+  // event loop: sockets, races and /health stay responsive during the pass.
+  while (validationQueue.length && Date.now() - t0 < 40) {
+    const en = validationQueue.shift()!;
+    validationPending--;
+    // A publish/delete may have replaced this entry while it sat in the
+    // queue — the live entry was already validated by the publish handler.
+    if (registry.get(en.def.id) !== en) continue;
+    let ok = false;
+    try { ok = fullValidation(en.def).ok; } catch { ok = false; }
+    if (ok) validatedIds.add(en.def.id);
+    else { registry.delete(en.def.id); invalid.push(en); }
+  }
+  if (invalid.length) quarantineInvalidEntries(invalid);
+  if (validationQueue.length) { setImmediate(validateChunk); return; }
+  completeBootValidation();
+}
+function completeBootValidation() {
+  // The boot-loaded main becomes known-good (eligible for .bak rotation)
+  // only if every loaded entry passed AND no save has replaced it since.
+  if (bootMainDigest !== null && mainDigest === bootMainDigest && bootQuarantined === 0) mainTrusted = true;
+  invalidatePublishedListCache();
+  if (validatedIds.size || bootQuarantined) {
+    console.log(`[apexslots] registry validation complete in ${Date.now() - validationStartedAt} ms: ${validatedIds.size} tracks available, ${bootQuarantined} quarantined`);
+    broadcastTracks(); // newly available (or removed) tracks reach every client
+  }
+}
+/** Preserve geometrically invalid entries for the operator; never delete. */
+function quarantineInvalidEntries(entries: PublishedTrack[]) {
+  let q = `${DATA_FILE}.invalid-${Date.now()}`;
+  for (let n = 1; existsSync(q); n++) q = `${DATA_FILE}.invalid-${Date.now()}-${n}`;
+  try {
+    writeFileSync(q, JSON.stringify(entries, null, 1));
+    bootQuarantined += entries.length;
+    console.error(`[apexslots] ${entries.length} geometrically invalid registry entr${entries.length === 1 ? 'y' : 'ies'} quarantined (preserved, not overwritten): ${q}`);
+    saveRegistry(); // persist the pruned registry
+  } catch (err) {
+    console.error(`[apexslots] invalid registry entries could NOT be quarantined (${String(err)}); saves are BLOCKED rather than overwriting unpreserved data`, err);
+    saveBlocked = true;
+  }
+}
+// ── Exclusive-writer lock & pidfile (Phase 4) ───────────────────────────────
+function pidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; }
+  catch (e) { return (e as NodeJS.ErrnoException).code === 'EPERM'; } // alive, owned by another user
+}
+function readPidFile(path: string): number | null {
+  try {
+    const n = Number.parseInt(readFileSync(path, 'utf8').trim().split('\n')[0], 10);
+    return Number.isInteger(n) && n > 0 ? n : null;
+  } catch { return null; }
+}
+/**
+ * Acquire the exclusive writer lock on DATA_DIR. A live holder → refuse to
+ * start (exit 1): a second server would clobber the registry. A dead holder
+ * (crash/SIGKILL) → stale lock, taken over. Creation is atomic via link(2)
+ * of a unique temp file; after winning, the lock content is re-verified so
+ * a stale-takeover race between two booting servers leaves exactly one
+ * survivor. An unwritable dir (permissions) degrades to saveBlocked/503 —
+ * the same semantics as an unquarantinable corrupt file — instead of dying.
+ */
+function acquireDataDirLock() {
+  try {
+    mkdirSync(DATA_DIR, { recursive: true });
+  } catch (err) {
+    console.error(`[apexslots] cannot create registry data dir ${DATA_DIR} — saves blocked`, err);
+    saveBlocked = true;
+    return;
+  }
+  const tmp = `${LOCK_FILE}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
+  // process.exit() skips finally blocks — every refusal path must drop the
+  // temp lock itself so a refused boot never strands a .tmp- file.
+  const dropTmp = () => { try { unlinkSync(tmp); } catch { /* already gone */ } };
+  try {
+    writeFileSync(tmp, `${process.pid}\n`);
+  } catch (err) {
+    console.error(`[apexslots] cannot write lock file in ${DATA_DIR} — saves blocked (directory ownership/permissions?)`, err);
+    saveBlocked = true;
+    return;
+  }
+  try {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        linkSync(tmp, LOCK_FILE); // atomic: EEXIST when another server holds it
+        if (readPidFile(LOCK_FILE) !== process.pid) {
+          console.error('[apexslots] REFUSING TO START: lost the data-dir lock race to another booting server');
+          dropTmp();
+          process.exit(1);
+        }
+        lockHeld = true;
+        return;
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+        const holder = readPidFile(LOCK_FILE);
+        if (holder !== null && pidAlive(holder)) {
+          console.error(`[apexslots] REFUSING TO START: another server (pid ${holder}) holds the lock on ${DATA_DIR} — two writers would clobber the registry. Stop it first, or use a different APEX_DATA_DIR.`);
+          dropTmp();
+          process.exit(1);
+        }
+        // Stale lock (dead/unreadable pid): remove and retry. The post-link
+        // verification above arbitrates any race with another booting server.
+        try { unlinkSync(LOCK_FILE); } catch { /* another process raced us */ }
+      }
+    }
+    console.error(`[apexslots] REFUSING TO START: could not acquire the data-dir lock on ${DATA_DIR} after retries`);
+    dropTmp();
+    process.exit(1);
+  } catch (err) {
+    console.error(`[apexslots] cannot create lock file in ${DATA_DIR} — saves blocked`, err);
+    saveBlocked = true;
+  } finally {
+    dropTmp();
+  }
+}
+/** Server-written pidfile: the REAL server pid (tsx/npm wrappers spawn children). */
+function writePidFile() {
+  try {
+    const tmp = `${PID_FILE}.tmp-${process.pid}`;
+    writeFileSync(tmp, `${process.pid}\n`);
+    renameSync(tmp, PID_FILE);
+  } catch (err) {
+    console.error('[apexslots] could not write pidfile (non-fatal)', err);
+  }
+}
+function releaseDataDirLock() {
+  if (!lockHeld) return;
+  lockHeld = false;
+  try { if (readPidFile(LOCK_FILE) === process.pid) unlinkSync(LOCK_FILE); } catch { /* gone */ }
+  try { if (readPidFile(PID_FILE) === process.pid) unlinkSync(PID_FILE); } catch { /* gone */ }
+}
+/** Stranded temp files from a crashed writer (the lock guarantees we're alone). */
+function cleanStrandedTemps() {
+  const prefixes = [`${basename(DATA_FILE)}.tmp-`, `${basename(BAK_FILE)}.tmp-`, `${basename(LOCK_FILE)}.tmp-`, `${basename(PID_FILE)}.tmp-`];
+  try {
+    for (const f of readdirSync(DATA_DIR)) {
+      if (!prefixes.some((p) => f.startsWith(p))) continue;
+      try {
+        unlinkSync(join(DATA_DIR, f));
+        console.error(`[apexslots] cleaned stranded temp file from a previous run: ${f}`);
+      } catch { /* raced/unwritable — non-fatal */ }
+    }
+  } catch { /* dir unreadable — saveBlocked path already reports it */ }
+}
 // ── Serialized persistence ──────────────────────────────────────────────────
 // One chained async writer at a time; each write goes to a UNIQUE temp file,
 // is fsynced, the previous main file is preserved as last-good .bak (also
-// temp+rename+fsync), then rename over the main file and fsync the dir.
-// Save errors are logged loudly and retried, never swallowed. A synchronous
-// variant serves the SIGTERM/SIGINT flush. Debounce kept (≤ ~4 writes/s).
+// temp+rename+fsync) ONLY while it still matches the last known-good digest
+// (Phase 4 anti-poisoning), then rename over the main file and fsync the dir.
+// Save errors — including a failed dir fsync — are logged loudly, feed
+// /health (503 until the next success) and are retried, never swallowed. A
+// synchronous variant serves the SIGTERM/SIGINT flush. Debounce kept
+// (≤ ~4 writes/s).
 let saveTimer: NodeJS.Timeout | null = null;
 let saveDirty = false;
 let saveChain: Promise<void> = Promise.resolve();
@@ -514,13 +716,16 @@ function saveRegistry() {
   if (saveTimer || shuttingDown) return;
   saveTimer = setTimeout(() => { saveTimer = null; void flushSaveAsync(); }, 250);
 }
+// Write honesty (Phase 4): a failed directory fsync means the rename may not
+// survive a crash — that IS a save failure, so it propagates to the caller
+// (feeds lastSaveError → /health 503) instead of being logged and swallowed.
 function fsyncDirSync(dir: string) {
-  try { const fd = openSync(dir, 'r'); try { fsyncSync(fd); } finally { closeSync(fd); } }
-  catch (e) { console.error('[apexslots] could not fsync registry directory', dir, e); }
+  const fd = openSync(dir, 'r');
+  try { fsyncSync(fd); } finally { closeSync(fd); }
 }
 async function fsyncDirAsync(dir: string) {
-  try { const fh = await fsp.open(dir, 'r'); try { await fh.sync(); } finally { await fh.close(); } }
-  catch (e) { console.error('[apexslots] could not fsync registry directory', dir, e); }
+  const fh = await fsp.open(dir, 'r');
+  try { await fh.sync(); } finally { await fh.close(); }
 }
 async function fsyncFileAsync(path: string) {
   const fh = await fsp.open(path, 'r+');
@@ -530,20 +735,76 @@ function fsyncFileSync(path: string) {
   const fd = openSync(path, 'r+');
   try { fsyncSync(fd); } finally { closeSync(fd); }
 }
-/** Synchronous flush payload (shutdown path): same temp+fsync+.bak+rename dance. */
-function writeRegistrySync() {
-  mkdirSync(DATA_DIR, { recursive: true });
-  const tmp = `${DATA_FILE}.tmp-${process.pid}-${++saveSeq}`;
-  writeFileSync(tmp, JSON.stringify([...registry.values()], null, 1));
-  fsyncFileSync(tmp);
-  if (existsSync(DATA_FILE)) {
-    const bakTmp = `${BAK_FILE}.tmp-${process.pid}-${++saveSeq}`;
+/**
+ * Rotate main→.bak ONLY from a known-good main (Phase 4 anti-poisoning):
+ * the on-disk bytes must still hash to the last state we validated/wrote.
+ * An externally corrupted or modified main is NEVER copied over the
+ * last-good backup — the save proceeds and replaces main from memory.
+ * Returns the temp path used (for cleanup on later failure), or null.
+ */
+async function rotateBakIfGoodAsync(): Promise<string | null> {
+  if (!existsSync(DATA_FILE)) return null;
+  if (!mainTrusted || mainDigest === null) {
+    console.error('[apexslots] .bak rotation skipped: main file is not yet a validated known-good state — last-good backup preserved');
+    return null;
+  }
+  if (sha256(await fsp.readFile(DATA_FILE)) !== mainDigest) {
+    console.error('[apexslots] .bak rotation skipped: main file changed on disk since the last good write (external corruption/modification?) — last-good backup preserved');
+    return null;
+  }
+  const bakTmp = `${BAK_FILE}.tmp-${process.pid}-${++saveSeq}`;
+  try {
+    await fsp.copyFile(DATA_FILE, bakTmp);
+    await fsyncFileAsync(bakTmp);
+    await fsp.rename(bakTmp, BAK_FILE);
+  } catch (e) {
+    try { await fsp.rm(bakTmp, { force: true }); } catch { /* never leave a stranded .bak temp */ }
+    throw e;
+  }
+  return bakTmp;
+}
+function rotateBakIfGoodSync(): string | null {
+  if (!existsSync(DATA_FILE)) return null;
+  if (!mainTrusted || mainDigest === null) {
+    console.error('[apexslots] .bak rotation skipped: main file is not yet a validated known-good state — last-good backup preserved');
+    return null;
+  }
+  if (sha256(readFileSync(DATA_FILE)) !== mainDigest) {
+    console.error('[apexslots] .bak rotation skipped: main file changed on disk since the last good write (external corruption/modification?) — last-good backup preserved');
+    return null;
+  }
+  const bakTmp = `${BAK_FILE}.tmp-${process.pid}-${++saveSeq}`;
+  try {
     copyFileSync(DATA_FILE, bakTmp);
     fsyncFileSync(bakTmp);
     renameSync(bakTmp, BAK_FILE);
+  } catch (e) {
+    try { unlinkSync(bakTmp); } catch { /* never leave a stranded .bak temp */ }
+    throw e;
   }
-  renameSync(tmp, DATA_FILE);
-  fsyncDirSync(DATA_DIR);
+  return bakTmp;
+}
+/** Synchronous flush payload (shutdown path): same temp+fsync+.bak+rename dance. */
+function writeRegistrySync() {
+  mkdirSync(DATA_DIR, { recursive: true });
+  const payload = JSON.stringify([...registry.values()], null, 1);
+  const tmp = `${DATA_FILE}.tmp-${process.pid}-${++saveSeq}`;
+  let bakTmp: string | null = null;
+  try {
+    writeFileSync(tmp, payload);
+    fsyncFileSync(tmp);
+    bakTmp = rotateBakIfGoodSync();
+    renameSync(tmp, DATA_FILE);
+    fsyncDirSync(DATA_DIR);
+    mainDigest = sha256(payload);
+    mainTrusted = true;
+    noteSaveSuccess();
+  } catch (e) {
+    noteSaveFailure(e);
+    try { unlinkSync(tmp); } catch { /* temp may not exist */ }
+    if (bakTmp) { try { unlinkSync(bakTmp); } catch { /* already renamed/gone */ } }
+    throw e;
+  }
 }
 async function flushSaveAsync(): Promise<void> {
   if (saveBlocked) return;
@@ -552,21 +813,22 @@ async function flushSaveAsync(): Promise<void> {
       saveDirty = false;
       const payload = JSON.stringify([...registry.values()], null, 1);
       const tmp = `${DATA_FILE}.tmp-${process.pid}-${++saveSeq}`;
+      let bakTmp: string | null = null;
       try {
         await fsp.mkdir(DATA_DIR, { recursive: true });
         await fsp.writeFile(tmp, payload);
         await fsyncFileAsync(tmp);
-        if (existsSync(DATA_FILE)) {
-          const bakTmp = `${BAK_FILE}.tmp-${process.pid}-${++saveSeq}`;
-          await fsp.copyFile(DATA_FILE, bakTmp);
-          await fsyncFileAsync(bakTmp);
-          await fsp.rename(bakTmp, BAK_FILE);
-        }
+        bakTmp = await rotateBakIfGoodAsync();
         await fsp.rename(tmp, DATA_FILE);
         await fsyncDirAsync(DATA_DIR);
+        mainDigest = sha256(payload);
+        mainTrusted = true;
+        noteSaveSuccess(); // /health recovers on the next successful write
       } catch (e) {
-        console.error(`[apexslots] FAILED to save track registry to ${DATA_FILE} — changes since the last good write are at risk; will retry`, e);
+        console.error(`[apexslots] FAILED to save track registry to ${DATA_FILE} — changes since the last good write are at risk; will retry (/health reports 503 until a save succeeds)`, e);
+        noteSaveFailure(e);
         try { await fsp.rm(tmp, { force: true }); } catch { /* temp may not exist */ }
+        if (bakTmp) { try { await fsp.rm(bakTmp, { force: true }); } catch { /* already renamed/gone */ } }
         saveDirty = true;
         if (!shuttingDown && !saveTimer) {
           saveTimer = setTimeout(() => { saveTimer = null; void flushSaveAsync(); }, 2000);
@@ -577,16 +839,15 @@ async function flushSaveAsync(): Promise<void> {
   });
   await saveChain;
 }
-loadRegistry();
-serverReady = !saveBlocked;
-if (!serverReady) console.error('[apexslots] NOT READY: /health will report 503 until the registry save blockage above is resolved by an operator');
 
 function computePublishedListFor(ownerHash: string | null, isAdmin = false) {
   // Personalised visibility: everyone sees approved tracks; owners also see
   // their own pending/rejected/hidden submissions; admins see everything.
-  // Token/hash/ratings are never included — only the `mine`/`isAdmin` flags.
+  // Boot-loaded tracks stay invisible to EVERYONE until the background
+  // fullValidation pass checked them (Phase 4). Token/hash/ratings are never
+  // included — only the `mine`/`isAdmin` flags.
   return [...registry.values()]
-    .filter((e) => isAdmin || e.status === 'approved' || (!!ownerHash && e.ownerHash === ownerHash))
+    .filter((e) => validatedIds.has(e.def.id) && (isAdmin || e.status === 'approved' || (!!ownerHash && e.ownerHash === ownerHash)))
     .map((e) => ({
       def: e.def, plays: e.plays, publishedAt: e.publishedAt,
       status: e.status, submittedAt: e.submittedAt, updatedAt: e.updatedAt, version: e.version,
@@ -603,12 +864,24 @@ type PublishedList = ReturnType<typeof computePublishedListFor>;
 // mutations are always followed synchronously by one of those calls, so a
 // cached list never outlives the change that should have replaced it.
 const publishedListCache = new Map<string, PublishedList>();
+// Bounded (Phase 4): distinct owner identities are self-minted, so between
+// invalidations an unbounded cache would grow with every connecting owner.
+// LRU cap — an evicted personalisation only costs one recompute.
+const PUBLISHED_LIST_CACHE_MAX = 256;
 function publishedListFor(ownerHash: string | null, isAdmin = false): PublishedList {
   const key = `${ownerHash ?? ''}\0${isAdmin ? '1' : '0'}`;
   const hit = publishedListCache.get(key);
-  if (hit) return hit;
+  if (hit) {
+    publishedListCache.delete(key); // refresh recency
+    publishedListCache.set(key, hit);
+    return hit;
+  }
   const list = computePublishedListFor(ownerHash, isAdmin);
   publishedListCache.set(key, list);
+  if (publishedListCache.size > PUBLISHED_LIST_CACHE_MAX) {
+    const oldest = publishedListCache.keys().next().value;
+    if (oldest !== undefined) publishedListCache.delete(oldest);
+  }
   return list;
 }
 function invalidatePublishedListCache() {
@@ -686,11 +959,12 @@ function resolveTrack(payload: { trackId?: unknown; trackDef?: unknown }, viewer
   }
   const trackId = typeof payload.trackId === 'string' ? payload.trackId : undefined;
   // A registry track addressed by id is only raceable when visible to the
-  // caller (approved for everyone; own/admin for the rest) — moderation
-  // must not be bypassable by guessing an id. (Listing-driven clients send
-  // trackDef, which is validated above whatever the status.)
+  // caller (approved for everyone; own/admin for the rest) AND checked by the
+  // boot validation pass — moderation must not be bypassable by guessing an
+  // id, and an unchecked geometry must never enter a race. (Listing-driven
+  // clients send trackDef, which is validated above whatever the status.)
   const reg = trackId ? registry.get(trackId) : undefined;
-  const regVisible = reg && (isAdmin || reg.status === 'approved' || (!!viewerHash && reg.ownerHash === viewerHash));
+  const regVisible = reg && validatedIds.has(reg.def.id) && (isAdmin || reg.status === 'approved' || (!!viewerHash && reg.ownerHash === viewerHash));
   return officialTracks().find((t) => t.id === trackId)
     ?? (regVisible ? reg?.def : undefined)
     ?? officialTracks()[0];
@@ -716,6 +990,7 @@ function registerTrack(def: TrackDefinition, ownerHash: string, isAdmin = false)
     reports: existing?.reports ?? 0,
   };
   registry.set(def.id, entry);
+  validatedIds.add(def.id); // the publish handler already ran fullValidation
   saveRegistry();
   return entry;
 }
@@ -729,16 +1004,21 @@ function freshTrackId(): string {
 const httpServer = createServer((req, res) => {
   const path = (req.url ?? '').split('?')[0];
   if (path === '/health') {
-    // Readiness-aware (Session 6): 200 only once the registry load has
-    // settled and saves are not blocked; a quarantined-but-unrecoverable
-    // registry answers 503 so deploys/load balancers stop routing here
-    // instead of falsely reporting healthy. Live counts aid operators.
+    // Readiness-aware (Session 6) AND ongoing-save-aware (Phase 4): 200 only
+    // once the registry load settled, saves are not blocked, and the most
+    // recent save attempt SUCCEEDED. A failing write path (disk full,
+    // permissions, fsync failure) answers 503 until the retry loop lands a
+    // good write, so deploys/load balancers stop routing here instead of
+    // falsely reporting healthy. Live counts aid operators.
+    const ok = serverReady && !saveBlocked && lastSaveError === null;
     const body = {
-      ok: serverReady, ready: serverReady,
+      ok, ready: ok,
       rooms: rooms.size, sockets: io.sockets.sockets.size, tracks: registry.size,
-      ...(serverReady ? {} : { reason: 'registry-unavailable' }),
+      pendingValidation: validationPending, // loaded tracks not yet fullValidation-checked (unavailable)
+      ...(ok ? {} : { reason: (!serverReady || saveBlocked) ? 'registry-unavailable' : 'save-failing' }),
+      ...(lastSaveError !== null ? { saveError: lastSaveError, saveErrorAt: lastSaveErrorAt } : {}),
     };
-    res.writeHead(serverReady ? 200 : 503, { 'content-type': 'application/json' });
+    res.writeHead(ok ? 200 : 503, { 'content-type': 'application/json' });
     res.end(JSON.stringify(body));
     return;
   }
@@ -1140,6 +1420,20 @@ function migrateHostIfNeeded(room: Room, goneSocketId: string) {
   // finish path retires the room (via grace).
 }
 
+/**
+ * Net room count for cap checks (Phase 4): when this socket replaces its OWN
+ * room and the detach will close it (lobby/finished with no other seated
+ * socket), the replacement is net-zero — at-cap must not block a host from
+ * re-creating their own lobby. A room that survives the detach (racing, or
+ * other players seated) still counts against the cap.
+ */
+function roomCountAfterDetach(myRoom: Room | null, socketId: string): number {
+  const closesOwn = !!myRoom && rooms.has(myRoom.code)
+    && (myRoom.state === 'lobby' || myRoom.state === 'finished')
+    && myRoom.seats.every((s) => !s.socketId || s.socketId === socketId);
+  return rooms.size - (closesOwn ? 1 : 0);
+}
+
 io.on('connection', (socket) => {
   let myRoom: Room | null = null;
   const handshakeAuth = socket.handshake.auth as { ownerId?: unknown; adminToken?: unknown } | undefined;
@@ -1203,7 +1497,7 @@ io.on('connection', (socket) => {
     if (!weather || laps === null || !levels || pitRule === null) { socket.emit('error-msg', 'Invalid room options (weather/laps/upgrades).'); return; }
     const track = resolveTrack(raw, (socket.data.ownerHash as string | null) ?? null, socket.data.isAdmin === true);
     if (!track) { socket.emit('error-msg', 'That custom track failed validation on the server.'); return; }
-    if (rooms.size >= MAX_ROOMS) { socket.emit('error-msg', 'Server is full — try again shortly.'); return; }
+    if (roomCountAfterDetach(myRoom, socket.id) >= MAX_ROOMS) { socket.emit('error-msg', 'Server is full — try again shortly.'); return; }
     if (!ipBucketAllow(myIp, 'room')) { socket.emit('error-msg', 'Creating rooms too fast — try again shortly.'); return; }
     const room: Room = {
       code: makeCode(), hostId: socket.id, hostOwnerHash: (socket.data.ownerHash as string | null) ?? null,
@@ -1380,9 +1674,9 @@ io.on('connection', (socket) => {
     if (open && addHumanSeat(open, socket.id, name, levels, validBodyId(payload.bodyId), (socket.data.ownerHash as string | null) ?? null)) {
       room = open;
     } else {
-      if (rooms.size >= MAX_ROOMS) { socket.emit('error-msg', 'Server is full — try again shortly.'); return; }
+      if (roomCountAfterDetach(myRoom, socket.id) >= MAX_ROOMS) { socket.emit('error-msg', 'Server is full — try again shortly.'); return; }
       if (!ipBucketAllow(myIp, 'room')) { socket.emit('error-msg', 'Creating rooms too fast — try again shortly.'); return; }
-      const pool = [...officialTracks(), ...[...registry.values()].filter((e) => e.status === 'approved').map((e) => e.def)];
+      const pool = [...officialTracks(), ...[...registry.values()].filter((e) => e.status === 'approved' && validatedIds.has(e.def.id)).map((e) => e.def)];
       room = {
         code: makeCode(), hostId: socket.id, hostOwnerHash: (socket.data.ownerHash as string | null) ?? null,
         seats: [{ socketId: socket.id, ownerHash: (socket.data.ownerHash as string | null) ?? null, name, color: COLORS[0], levels, bodyId: validBodyId(payload.bodyId), ready: true, carId: null, isAI: false }],
@@ -1518,7 +1812,7 @@ io.on('connection', (socket) => {
     if (!ownerHash) { fail('Connect with a client identity to rate tracks.'); return; }
     const entry = typeof payload.id === 'string' ? registry.get(payload.id) : undefined;
     if (!entry) { fail('Unknown track.'); return; }
-    if (!(socket.data.isAdmin === true || entry.status === 'approved' || entry.ownerHash === ownerHash)) {
+    if (!validatedIds.has(entry.def.id) || !(socket.data.isAdmin === true || entry.status === 'approved' || entry.ownerHash === ownerHash)) {
       fail('That track is not available to rate.'); return;
     }
     if (typeof payload.stars !== 'number' || !Number.isFinite(payload.stars)) { fail('Stars must be a number from 1 to 5.'); return; }
@@ -1691,6 +1985,17 @@ io.on('connection', (socket) => {
   });
 });
 
+// Boot sequence (Phase 4): lock the data dir exclusively BEFORE touching the
+// registry, clean stranded temps from any crashed predecessor, publish our
+// real pid, then load + start the background geometry validation. Runs after
+// all module definitions so the empty-registry completion path can safely
+// touch the list cache.
+acquireDataDirLock(); // exits when another live server owns this data dir
+if (lockHeld) { cleanStrandedTemps(); writePidFile(); }
+loadRegistry();
+serverReady = !saveBlocked;
+if (!serverReady) console.error('[apexslots] NOT READY: /health will report 503 until the registry save blockage above is resolved by an operator');
+
 httpServer.listen(PORT, HOST, () => {
   console.log(`[apexslots] authoritative server on ${HOST ?? '*'}:${PORT}`);
 });
@@ -1727,7 +2032,12 @@ async function shutdown(signal: string) {
   clearTimeout(force);
   try { io.close(); } catch { /* already closed */ }
   try { httpServer.close(); } catch { /* already closed */ }
+  releaseDataDirLock(); // next instance may boot immediately after we exit
   process.exit(0);
 }
 process.on('SIGTERM', () => { void shutdown('SIGTERM'); });
 process.on('SIGINT', () => { void shutdown('SIGINT'); });
+// Best-effort lock/pidfile release on any exit path (incl. the forced-exit
+// timeout above). A SIGKILL/crash leaves a stale lock, which the next boot
+// detects via the dead pid and takes over.
+process.on('exit', releaseDataDirLock);

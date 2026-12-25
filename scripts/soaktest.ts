@@ -2,11 +2,13 @@
 // small env caps) with many rooms, junk publishes, repeated create-room and
 // reconnect storms, and asserts the admission caps hold, the registry can
 // never deadlock (admin purge frees space), the server stays healthy, and
-// the persisted registry stays valid JSON after a SIGTERM flush.
+// the persisted registry stays valid JSON after a SIGTERM flush. Phase 4
+// adds ops-durability coverage: data-dir lock refusal, save-failure health
+// flips (503 → 200) and corrupt-main/.bak anti-poisoning.
 //   npm run test:soak
 import { io, type Socket } from 'socket.io-client';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -234,6 +236,68 @@ try {
     }
   }
   check('main soak server healthy after proxy-identity phase', await healthy());
+
+  // ── Phase 5 (Phase-4 ops): lock refusal, save-failure health flip,
+  // corrupt-main/.bak survival — on the MAIN soak server's data dir ──
+  console.log('\n-- phase 5: data-dir lock, save health, .bak anti-poisoning --');
+  {
+    // A second server on the SAME data dir must refuse to start (lock).
+    let portL = 20000 + Math.floor(Math.random() * 20000);
+    while (portL === port) portL++;
+    let outL = '';
+    const childL = spawn(join(root, 'node_modules', '.bin', 'tsx'), [join(root, 'server', 'server.ts')], {
+      cwd: root, stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, PORT: String(portL), APEX_DATA_DIR: dataDir, ADMIN_TOKEN: ADMIN },
+    });
+    childL.stdout?.on('data', (d: Buffer) => { outL += d.toString(); });
+    childL.stderr?.on('data', (d: Buffer) => { outL += d.toString(); });
+    const exitedL = await new Promise<boolean>((resolve) => {
+      const t = setTimeout(() => resolve(false), 15000);
+      childL.once('exit', () => { clearTimeout(t); resolve(true); });
+    });
+    check('second server on the same data dir refuses to start (exclusive lock)',
+      exitedL && childL.exitCode !== null && childL.exitCode !== 0 && /REFUSING TO START/.test(outL), `code=${childL.exitCode}`);
+    try { if (childL.exitCode === null) childL.kill('SIGKILL'); } catch { /* gone */ }
+    check('lock holder still healthy after the refusal', await healthy());
+  }
+  {
+    // Disk failure: read-only data dir → the next save fails → /health 503;
+    // writable again → the retry loop recovers → 200. The admin socket rates
+    // (pending junk is only rateable by its owner or an admin).
+    chmodSync(dataDir, 0o555);
+    const rp = once(adm, 'rate-result', 4000);
+    adm.emit('rate-track', { id: accepted[10], stars: 4 });
+    await rp; // in-memory rating succeeds; the debounced save fails
+    let failStatus = 0; let failBody: { reason?: string } = {};
+    for (let i = 0; i < 40; i++) {
+      try {
+        const r = await fetch(new URL('/health', url));
+        failStatus = r.status; failBody = await r.json() as { reason?: string };
+        if (failStatus === 503) break;
+      } catch { /* keep polling */ }
+      await wait(150);
+    }
+    check('ongoing save failure flips /health to 503 (reason save-failing)',
+      failStatus === 503 && failBody.reason === 'save-failing', JSON.stringify(failBody));
+    chmodSync(dataDir, 0o755);
+    let recOk = false;
+    for (let i = 0; i < 40 && !recOk; i++) { recOk = await healthy(); if (!recOk) await wait(150); }
+    check('/health recovers to 200 on the next successful save', recOk);
+  }
+  {
+    // .bak poisoning: externally corrupt main, then save — the last-good
+    // backup must survive byte-for-byte; main is rewritten valid from memory.
+    const bakBefore = readFileSync(join(dataDir, 'published-tracks.json.bak'));
+    writeFileSync(join(dataDir, 'published-tracks.json'), 'soak external corruption');
+    const rp = once(adm, 'rate-result', 4000);
+    adm.emit('rate-track', { id: accepted[11], stars: 3 });
+    await rp;
+    await wait(700); // debounced save lands
+    const bakAfter = readFileSync(join(dataDir, 'published-tracks.json.bak'));
+    const mainNow = JSON.parse(readFileSync(join(dataDir, 'published-tracks.json'), 'utf8')) as unknown[];
+    check('corrupt-main + save leaves .bak intact (no poisoning)',
+      bakAfter.equals(bakBefore) && Array.isArray(mainNow) && mainNow.length > 0, `bak ${bakBefore.length}B -> ${bakAfter.length}B`);
+  }
 
   // Final publish is in-flight inside the 250 ms debounce when cleanup()
   // SIGTERMs the server — the shutdown flush must still persist it. Free

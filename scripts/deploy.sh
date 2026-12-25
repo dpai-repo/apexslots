@@ -152,10 +152,19 @@ install_and_build() {
   command -v node >/dev/null || die "node not found (expected on PATH for the service user too)"
   command -v npm  >/dev/null || die "npm not found"
   # Node is pinned (package.json engines + .nvmrc, used by CI): warn loudly
-  # off-range instead of silently deploying on an untested runtime.
-  case "$(node -v)" in
-    v22.*|v24.*) ;;
-    *) warn "node $(node -v) is outside the pinned range (.nvmrc: 24; engines: ^22.12 || ^24) — use a pinned LTS" ;;
+  # off-range instead of silently deploying on an untested runtime. The
+  # warn-range matches engines EXACTLY (^22.12.0 || ^24.0.0, Phase 4):
+  # v22.0–v22.11 are below the floor and must warn like any other version.
+  local node_ver node_minor
+  node_ver="$(node -v)"
+  case "$node_ver" in
+    v22.*)
+      node_minor="${node_ver#v22.}"; node_minor="${node_minor%%.*}"
+      if [[ "$node_minor" =~ ^[0-9]+$ ]] && [ "$node_minor" -ge 12 ]; then :; else
+        warn "node $node_ver is outside the pinned range (.nvmrc: 24; engines: ^22.12 || ^24) — use a pinned LTS"
+      fi ;;
+    v24.*) ;;
+    *) warn "node $node_ver is outside the pinned range (.nvmrc: 24; engines: ^22.12 || ^24) — use a pinned LTS" ;;
   esac
   if [ "$SKIP_INSTALL" = 0 ]; then log "npm ci"; npm ci || die "npm ci failed"; fi
   if [ "$SKIP_BUILD" = 0 ]; then
@@ -331,13 +340,38 @@ install_game_service() {
   else
     warn "systemd not available — falling back to a nohup process (not persistent across reboot)"
     local pidfile="$REPO_DIR/.deploy-backup/apexslots.pid"
+    local data_dir="$REPO_DIR/server-data"
     mkdir -p "$(dirname "$pidfile")"
-    [ -f "$pidfile" ] && kill "$(cat "$pidfile")" 2>/dev/null || true
-    (cd "$REPO_DIR" && export HOST="$GAME_HOST" PORT="$GAME_PORT" APEX_DATA_DIR="$REPO_DIR/server-data" \
+    # Stop the previous instance via the pid the SERVER wrote (Phase 4):
+    # npm (and tsx) wrappers spawn children, so SIGTERM to a wrapper pid may
+    # never reach the real server — an orphan would race the new instance on
+    # the same data dir (the server-side lock now refuses that outright).
+    # Prefer server-data/server.pid; fall back to the legacy recorded pid.
+    local oldpid=""
+    if [ -f "$data_dir/server.pid" ]; then oldpid="$(cat "$data_dir/server.pid" 2>/dev/null || true)"; fi
+    if [ -z "$oldpid" ] && [ -f "$pidfile" ]; then oldpid="$(cat "$pidfile" 2>/dev/null || true)"; fi
+    if [ -n "$oldpid" ] && kill -0 "$oldpid" 2>/dev/null; then
+      kill "$oldpid" 2>/dev/null || true
+      local _i
+      for _i in $(seq 1 20); do kill -0 "$oldpid" 2>/dev/null || break; sleep 0.5; done
+      if kill -0 "$oldpid" 2>/dev/null; then
+        warn "old server (pid $oldpid) did not exit after SIGTERM — sending SIGKILL"
+        kill -9 "$oldpid" 2>/dev/null || true
+        sleep 0.5
+      fi
+    fi
+    # Launch node+tsx directly (no npm wrapper): the recorded pid is the
+    # process-tree root, and the authoritative kill target stays the
+    # server-written pidfile, which is the process that flushes on SIGTERM.
+    local node_bin tsx_cli
+    node_bin="$(command -v node)"
+    tsx_cli="$REPO_DIR/node_modules/tsx/dist/cli.mjs"
+    [ -f "$tsx_cli" ] || die "tsx CLI not found at $tsx_cli (run npm ci first)"
+    (cd "$REPO_DIR" && export HOST="$GAME_HOST" PORT="$GAME_PORT" APEX_DATA_DIR="$data_dir" \
        && if [ -r "$ADMIN_ENV_FILE" ]; then set -a; . "$ADMIN_ENV_FILE"; set +a; \
           elif [ -n "$ADMIN_TOKEN" ]; then export ADMIN_TOKEN="$ADMIN_TOKEN"; fi \
-       && nohup npm run server >"$REPO_DIR/.deploy-backup/apexslots.log" 2>&1 & echo $! > "$pidfile")
-    log "game server started in background (pid $(cat "$pidfile")), log: .deploy-backup/apexslots.log"
+       && nohup "$node_bin" "$tsx_cli" "$REPO_DIR/server/server.ts" >"$REPO_DIR/.deploy-backup/apexslots.log" 2>&1 & echo $! > "$pidfile")
+    log "game server started in background (launcher pid $(cat "$pidfile"); real server pid: $data_dir/server.pid), log: .deploy-backup/apexslots.log"
   fi
   rm -f "$tmp"
 }

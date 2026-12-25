@@ -309,6 +309,46 @@ backup into `ownerId` and move the token into `adminToken` as above.
 Test the old token in a separate browser profile to confirm it no longer
 shows admin controls.
 
+## Operations: registry durability, health & the data-dir lock
+
+**Data directory.** `APEX_DATA_DIR` overrides the default `server-data/`;
+a *relative* value resolves against the **repo root**, never the launcher's
+cwd. The directory is exclusively locked by one server (`server.lock`,
+holder pid + stale detection): a second server on the same data dir
+**refuses to start** instead of clobbering the registry, and a lock left by
+a crashed (dead-pid) process is taken over automatically. The server also
+writes its real pid to `server.pid` — `scripts/deploy.sh`'s nohup fallback
+and any manual stop should SIGTERM **that** pid (npm/tsx wrapper pids do not
+reliably deliver signals to the server child). A clean shutdown flushes the
+registry, then releases both files.
+
+**`/health` truthfulness.** 200 only while the registry load settled, saves
+are not blocked, **and the most recent save succeeded**. An ongoing write
+failure (disk full, permissions, failed fsync — including the directory
+fsync) flips it to 503 with `reason: "save-failing"` plus `saveError` /
+`saveErrorAt`; the writer retries every 2 s and health recovers on the next
+good write. Load-time blockage reports `reason: "registry-unavailable"`.
+`pendingValidation` counts loaded tracks not yet geometry-checked (below).
+
+**Boot geometry validation.** Every loaded registry entry passes the same
+`fullValidation` gate as publishing; geometrically invalid entries are
+quarantined to a preserved `published-tracks.json.invalid-<ts>` file, never
+silently dropped or overwritten. Measured at the 2,000-track cap
+(Node 24, dev host): parse+sanitize ≈ **170 ms**, full validation ≈ **15–16 s**
+(~7–8 ms/track) — too slow to block boot, so it runs **asynchronously** in
+~40 ms time-budgeted chunks: the server accepts connections and races
+immediately (boot ≈ 0.8 s including tsx startup), while loaded tracks stay
+**unavailable** (not listed, raceable, quick-matched or rateable) until
+checked. Runtime publishes are validated synchronously in the handler and
+are available immediately.
+
+**Last-good backup.** `published-tracks.json.bak` is only ever rotated from
+a main file that is digest-verified known-good (written by this server, or
+boot-loaded and fully validated). An externally corrupted or modified main
+is never copied over the backup — the save rewrites main from the in-memory
+registry and `.bak` survives byte-for-byte. Stranded `*.tmp-*` files from a
+crashed writer are cleaned at boot (the lock guarantees a single writer).
+
 ## Development
 
 ```bash
