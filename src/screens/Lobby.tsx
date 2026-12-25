@@ -55,6 +55,11 @@ export default function Lobby(props: Props) {
   const [myReady, setMyReady] = useState(false);
   const mySocketId = useRef<string>('');
   const codeRef = useRef<string>(''); // room code mirror for reconnect rejoin (handlers close over refs, not state)
+  // Phase 6: mirror the render-time `spectatingRoom` flag in a ref so the
+  // reconnect handler (which closes over refs, not state) can tell the server
+  // this tab is WATCHING, not driving — a spectator rejoin must never
+  // live-take-over the same owner's driving tab.
+  const spectatingRef = useRef(false);
 
   useEffect(() => {
     const socket = props.existingSocket ?? io(SOCKET_URL, { transports: ['websocket', 'polling'], timeout: 6000, auth: { ownerId: props.save.ownerId, adminToken: props.save.adminToken || undefined } });
@@ -74,7 +79,9 @@ export default function Lobby(props: Props) {
       // Reconnect after a drop: reclaim our seat in the room we were in
       // (server matches the handshake ownerId) instead of orphaning it.
       // Skipped once a race has started — GameCanvas owns rejoin from there.
-      if (codeRef.current && !startedRef.current) socket.emit('rejoin-room', { code: codeRef.current });
+      // Phase 6: a spectating tab flags spectator:true so the server keeps it
+      // on the gantry and never kicks the same owner's driving tab.
+      if (codeRef.current && !startedRef.current) socket.emit('rejoin-room', { code: codeRef.current, spectator: spectatingRef.current });
     };
     const onConnectError = () => setStatus('offline');
     const onDisconnect = () => { if (!startedRef.current) setStatus('offline'); };
@@ -93,6 +100,9 @@ export default function Lobby(props: Props) {
       setLobby(data);
       setCode(data.code);
       codeRef.current = data.code;
+      // Keep the spectator mirror current for the reconnect rejoin (Phase 6):
+      // no `you` seat among the seats means this tab is watching from the gantry.
+      spectatingRef.current = !data.seats.some((s) => s.you);
       setTrackKey((prev) => {
         if (OFFICIAL.some((t) => t.id === data.trackId)) return data.trackId;
         return prev;

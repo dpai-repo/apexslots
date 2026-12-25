@@ -1874,6 +1874,7 @@ check('host rematch resets room to lobby', !!fLobby && fLobby.code === finCreate
 
 // ── Phase 6: online protocol security & edges ──
 // A) SECURITY-1 join-room resume throttle (isolated servers, tiny caps).
+// B) spectating-tab no-kick + pure spectator keeps channel.
 {
   const rootP6 = join(dirname(fileURLToPath(import.meta.url)), '..');
   const spawnP6 = async (extra: Record<string, string>) => {
@@ -2022,6 +2023,42 @@ check('host rematch resets room to lobby', !!fLobby && fLobby.code === finCreate
       await killP6(srv.child);
       rmSync(srv.dir, { recursive: true, force: true });
     }
+  }
+
+  // B) Spectating-tab guard: a same-owner rejoin never kicks the live driver;
+  //    a spectator rejoin keeps the channel.
+  {
+    const OWNER = 'p6b-shared';
+    const driver = await connect(OWNER);
+    let driverDropped = false;
+    driver.on('disconnect', () => { driverDropped = true; });
+    driver.emit('create-room', { name: 'P6Drive', levels: [2, 2, 2, 2], laps: 2 });
+    const dc = await once(driver, 'room-created') as { code: string } | null;
+    const dsP = once(driver, 'race-start', 6000);
+    driver.emit('add-bots', 4);
+    driver.emit('start-race');
+    const ds = await dsP as { mySlot: number; myCarId: string } | null;
+    check('p6 B: driver racing in slot 0', ds?.mySlot === 0 && !!ds?.myCarId, JSON.stringify(ds));
+    // Same-owner second tab rejoin WITHOUT spectator must NOT live-take-over.
+    const tab2 = await connect(OWNER);
+    tab2.emit('rejoin-room', { code: dc!.code });
+    await wait(700);
+    check('p6 B: same-owner non-spectator rejoin never kicks the live driving tab',
+      !driverDropped && driver.connected, JSON.stringify({ driverDropped, connected: driver.connected }));
+    tab2.disconnect();
+    // Spectating rejoin (spectator:true) keeps the channel, driver untouched.
+    const spec = await connect(OWNER);
+    const specRejP = once(spec, 'room-rejoined', 5000);
+    let specSnaps = 0;
+    spec.on('snapshot', () => { specSnaps++; });
+    spec.emit('rejoin-room', { code: dc!.code, spectator: true });
+    const specRej = await specRejP as { spectating: boolean; mySlot: number } | null;
+    await wait(600);
+    check('p6 B: spectator rejoin spectates + keeps the channel, driver untouched',
+      specRej?.spectating === true && specRej?.mySlot === -1 && specSnaps > 0 && !driverDropped && driver.connected,
+      JSON.stringify({ specRej, specSnaps, driverDropped }));
+    driver.disconnect(); spec.disconnect();
+    await wait(200);
   }
 }
 

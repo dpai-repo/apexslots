@@ -1115,11 +1115,13 @@ function snapshotPayload(room: Room) {
  * ownerId (stored only as a server-side hash), not to one socket id, so a
  * dropped client can reclaim the SAME seat on a fresh socket. Preference:
  * a cleanly disconnected seat, then a zombie seat (stale socket id no
- * longer connected), then — only for an explicit rejoin-room — a live seat
- * whose old socket is taken over (kicked). join-room never steals a live
- * seat, so a second window of the same install can still join normally.
+ * longer connected). Phase 6: a LIVE seat is NEVER taken over — the old
+ * "kick the live socket" fallback let a same-owner spectating/second tab
+ * evict the driving tab, so rejoin-room now only reclaims disconnected or
+ * zombie seats (a driver whose old socket is still live server-side gets a
+ * visible, ack-gated rejection and retries once the server reaps it).
  */
-function findResumableSeat(room: Room, ownerHash: string | null, allowLiveTakeover: boolean, match?: { slot?: number; carId?: string }): Seat | undefined {
+function findResumableSeat(room: Room, ownerHash: string | null, match?: { slot?: number; carId?: string }): Seat | undefined {
   if (!ownerHash) return undefined;
   let mine = room.seats.filter((s) => s.ownerHash === ownerHash);
   // Optional seat discriminator (Phase 2): a multi-seat owner resumes the
@@ -1131,8 +1133,7 @@ function findResumableSeat(room: Room, ownerHash: string | null, allowLiveTakeov
       && (match.carId === undefined || s.carId === match.carId));
   }
   return mine.find((s) => !s.socketId)
-    ?? mine.find((s) => !!s.socketId && !io.sockets.sockets.has(s.socketId))
-    ?? (allowLiveTakeover ? mine.find((s) => !!s.socketId) : undefined);
+    ?? mine.find((s) => !!s.socketId && !io.sockets.sockets.has(s.socketId));
 }
 
 /**
@@ -1555,7 +1556,7 @@ io.on('connection', (socket) => {
     // Seat-bound resume first (Session 4): a returning client whose
     // handshake ownerId owns a disconnected seat in this room reclaims
     // THAT seat (same slot/car) instead of spectating or taking a new one.
-    const resumable = findResumableSeat(room, joinOwnerHash, false);
+    const resumable = findResumableSeat(room, joinOwnerHash);
     if (resumable) {
       if (myRoom && myRoom !== room) detachFromCurrentRoom();
       myRoom = room;
@@ -1648,10 +1649,14 @@ io.on('connection', (socket) => {
       if (typeof payload.carId === 'string') match.carId = payload.carId;
     }
     const spectator = payload.spectator === true;
-    // A spectating rejoin must NEVER take over a driven seat (Phase 2): it
-    // spectates, leaving any live seat — e.g. the same owner's driving tab —
-    // untouched. Only a driver rejoin (spectator absent/false) may reclaim.
-    const seat = spectator ? undefined : findResumableSeat(room, ownerHash, true, match);
+    // A rejoin must NEVER live-take-over a live driving socket (Phase 6): it
+    // may only reclaim a cleanly disconnected seat or a zombie seat (stale
+    // socket id the server no longer holds). allowLiveTakeover=false removes
+    // the old "kick the live seat" fallback, which let a same-owner spectating
+    // / second tab evict the driving tab. A spectating rejoin (spectator:true)
+    // never even looks for a seat; a driver rejoin with no disconnected seat
+    // is rejected (ack-gate intact) rather than kicking a live driver.
+    const seat = spectator ? undefined : findResumableSeat(room, ownerHash, match);
     if (seat) {
       if (myRoom && myRoom !== room) detachFromCurrentRoom();
       myRoom = room;
